@@ -14,6 +14,7 @@ version = "0.1.0"
 dependencies = [
  "miniz_oxide",
  "noto-sans-mono-bitmap",
+ "ruzstd",
  "spin",
 ]
 
@@ -40,6 +41,12 @@ name = "noto-sans-mono-bitmap"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f102c477fd4ec864c149803bf606ecc23bc9329602ec0f99073a728abf454abc"
+
+[[package]]
+name = "ruzstd"
+version = "0.8.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a7c1c839d570d835527c9a5e4db7cb2198683a988cb9d7293fc8674e6bd58fc8"
 
 [[package]]
 name = "scopeguard"

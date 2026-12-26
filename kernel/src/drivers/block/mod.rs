@@ -10,7 +10,7 @@ pub mod aes;
 pub mod ahci;
 mod ask;
 pub mod dm;
-mod kdf;
+pub mod kdf;
 pub mod luks;
 pub mod mmc;
 pub mod nvme;

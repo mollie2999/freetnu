@@ -1,0 +1,8 @@
+#!/bin/busybox.static sh
+/bin/busybox.static mkdir -p /bin /sbin /usr/bin /usr/sbin
+/bin/busybox.static --install -s 2>/dev/null
+export PATH=/usr/sbin:/sbin:/usr/bin:/bin
+mount -t proc proc /proc; mount -t sysfs sys /sys; mount -t devtmpfs dev /dev
+for m in crc32c_generic xxhash_generic blake2b_generic libcrc32c xor raid6_pq virtio_blk btrfs xfs ntfs3; do insmod /modules/$m.ko || echo "insmod $m failed"; done
+sleep 1
+sh /job.sh; echo "JOB DONE"; sync; poweroff -f

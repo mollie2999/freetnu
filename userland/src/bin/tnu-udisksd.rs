@@ -67,9 +67,15 @@ fn probe(name: &str) -> (String, String, String) {
     if fd < 0 { return Default::default(); }
     let mut b = vec![0u8; 4096];
     let n = sys::read(fd as i32, &mut b);
+    let mut bt = vec![0u8; 4096];
+    sys::lseek(fd as i32, 65536, 0);
+    let nb = sys::read(fd as i32, &mut bt);
     sys::close(fd as i32);
     if n < 2048 { return Default::default(); }
     let txt = |x: &[u8]| String::from_utf8_lossy(&x[..x.iter().position(|&c| c == 0).unwrap_or(x.len())]).trim().to_string();
+    let id = |u: &[u8]| { let h: String = u.iter().map(|x| format!("{:02x}", x)).collect(); format!("{}-{}-{}-{}-{}", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..]) };
+    if &b[..4] == b"XFSB" { return (String::from("xfs"), txt(&b[108..120]), id(&b[32..48])); }
+    if nb >= 4096 && &bt[64..72] == b"_BHRfS_M" { return (String::from("btrfs"), txt(&bt[299..555]), id(&bt[32..48])); }
     if le16(&b, 1024 + 56) == 0xEF53 {
         let (compat, incompat) = (le32(&b, 1024 + 92), le32(&b, 1024 + 96));
         let t = if incompat & 0x2c0 != 0 { "ext4" } else if compat & 4 != 0 { "ext3" } else { "ext2" };
@@ -189,7 +195,7 @@ fn block_ifaces(devs: &[Dev], d: &Dev) -> Vec<(&'static str, Vec<(&'static str, 
 }
 
 fn mgr_props() -> Vec<(&'static str, Val)> {
-    vec![("Version", s("2.10.1")), ("SupportedFilesystems", as_(&["vfat", "exfat", "ext2", "ext3", "ext4", "ntfs"])),
+    vec![("Version", s("2.10.1")), ("SupportedFilesystems", as_(&["vfat", "exfat", "ext2", "ext3", "ext4", "ntfs", "xfs", "btrfs"])),
         ("SupportedEncryptionTypes", as_(&[])), ("DefaultEncryptionType", s(""))]
 }
 

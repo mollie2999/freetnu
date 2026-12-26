@@ -179,7 +179,7 @@ static SIGMA: [[u8; 16]; 10] = [
     [6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5], [10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0]];
 
 /// BLAKE2b without a key; `len` bytes of output.
-fn blake2b(data: &[u8], len: usize) -> Vec<u8> {
+pub fn blake2b(data: &[u8], len: usize) -> Vec<u8> {
     let iv = &T64.1;
     let mut h = *iv;
     h[0] ^= 0x0101_0000 ^ len as u64;
