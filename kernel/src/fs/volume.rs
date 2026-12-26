@@ -280,6 +280,7 @@ fn contents(vol: u16, dev: usize) {
             g.disk = start;
             g.disk_size = if to >= len { len as u64 } else { g.disk_size.max(to as u64) };
             g.dirty_from = if to >= len { CLEAN } else { to };
+            for c in f.emptied.drain(..) { v.seen.remove(&c); }
             if start != 0 { v.seen.insert(start); }
             drop(g); drop(vols);
             some += to.min(len) - from.min(len);
@@ -465,6 +466,9 @@ struct Fat {
     label: String,
     /// Cluster chain of the file read last (page cache reads).
     chain_cache: Option<(u32, Vec<u32>)>,
+    /// First clusters of files that became empty: free already, and maybe
+    /// somebody else's by now. `Vol::seen` must forget them.
+    emptied: Vec<u32>,
     /// exFAT: allocation bitmap, up-case table, contiguous files
     ex: Option<alloc::boxed::Box<ExFat>>,
 }
@@ -523,7 +527,7 @@ impl Fat {
             fsinfo: if bits == 32 && le16(b, 48) != 0 && le16(b, 48) != 0xFFFF { le16(b, 48) as u64 * bps64 } else { 0 },
             raw, dirty: BTreeSet::new(), next_free: 2, free: 0,
             label: if label == "NO NAME" { String::new() } else { label },
-            chain_cache: None, ex: None,
+            chain_cache: None, emptied: Vec::new(), ex: None,
         };
         f.free = (2..clusters + 2).filter(|&c| f.get(c) == 0).count() as u32;
         Ok(f)
@@ -550,7 +554,7 @@ impl Fat {
         let mut f = Fat {
             dev, cs, bps, fat_start: fat_off, fat_bytes, nfats: 1.min(nfats), root_start: 0, root_bytes: 0,
             data_start: heap, clusters, bits: 32, root_clus: root, fsinfo: 0, raw, dirty: BTreeSet::new(),
-            next_free: 2, free: 0, label: String::new(), chain_cache: None,
+            next_free: 2, free: 0, label: String::new(), chain_cache: None, emptied: Vec::new(),
             ex: Some(alloc::boxed::Box::new(ExFat { bitmap: Vec::new(), bitmap_clus: 0, bitmap_dirty: BTreeSet::new(), upcase: Vec::new(), contig: BTreeMap::new(), root_special: Vec::new() })),
         };
         // the root directory: bitmap (0x81), up-case table (0x82), label (0x83)
@@ -791,7 +795,7 @@ impl Fat {
     fn write_some(&mut self, start: u32, data: &[u8], from: usize, to: usize) -> R<u32> {
         let need = (data.len() + self.cs - 1) / self.cs;
         let mut ch = if start != 0 { self.chain(start) } else { Vec::new() };
-        if need == 0 { if start != 0 { self.free_chain(start); } return Ok(0); }
+        if need == 0 { if start != 0 { self.free_chain(start); self.emptied.push(start); } return Ok(0); }
         // exFAT: a contiguous (NoFatChain) file gets a real FAT chain
         if start != 0 && self.ex.as_mut().map_or(false, |e| e.contig.remove(&start).is_some()) {
             for w in ch.windows(2) { self.set(w[0], w[1]); }
@@ -1143,9 +1147,13 @@ fn sync_vol(v: &mut Vol) -> R<bool> {
     let mut seen = BTreeSet::new();
     let root = v.root.clone();
     let root_clus = f.root_clus;
-    wrote |= sync_tree(f, &root, v.id, &mut seen)?;
+    let r = sync_tree(f, &root, v.id, &mut seen);
     if root_clus == 0 { seen.remove(&0); }
+    // (one that is free now would be freed again by the next sync, out of the
+    // middle of the file that has it by then; it may also begin another one)
+    for c in f.emptied.drain(..) { v.seen.remove(&c); }
     v.seen.extend(seen);
+    wrote |= r?;
     if !f.dirty.is_empty() { wrote = true; }
     f.flush_fat()?;
     Ok(wrote)
