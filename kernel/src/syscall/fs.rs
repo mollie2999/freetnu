@@ -447,6 +447,8 @@ pub fn open_how(tf: &mut TrapFrame, dirfd: i64, p: u64, flags: u32, mode: u32, h
     if let Some(Device::Nvidia(n)) = dev {
         if flags & O_PATH == 0 { return crate::compat::nvidia::open(&node, n, flags & !(O_CREAT | O_EXCL | O_TRUNC)); }
     }
+    // a disk for oneself: mkfs and fsck learn like this that it is mounted
+    if let Some(Device::Blk(b)) = dev { if flags & O_EXCL != 0 && flags & O_PATH == 0 && crate::drivers::block::claimed(b as usize) { return -16; } }
     let f = file::open_node(node, path, flags & !(O_CREAT | O_EXCL | O_TRUNC | O_CLOEXEC));
     if let Some(pos) = at.pos() { f.lock().place(pos); }
     alloc_fd(f, flags & O_CLOEXEC != 0)
