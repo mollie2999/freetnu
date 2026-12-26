@@ -278,7 +278,9 @@ pub fn sync_gently() {
 
 /// fsync of a file on such a disk.
 pub fn flush_gently(vol: u16) {
-    if let Some(dev) = VOLS.lock().iter().find(|v| v.id == vol && !v.broken && !v.opts.ro && matches!(v.be, Backend::Fat(_))).map(|v| v.dev) { contents(vol, dev); block::rest(); }
+    // (a name of its own: in the head of the `if let` the lock would be held to its end)
+    let dev = VOLS.lock().iter().find(|v| v.id == vol && !v.broken && !v.opts.ro && matches!(v.be, Backend::Fat(_))).map(|v| v.dev);
+    if let Some(dev) = dev { contents(vol, dev); block::rest(); }
     flush(vol);
 }
 
