@@ -373,6 +373,13 @@ fn read_file(f: &FileRef, buf: &mut [u8]) -> Io {
                         (Io::Done(n), n.max(0) as usize)
                     }
                     Device::Tun | Device::Uhid | Device::Rfkill | Device::DmControl | Device::Snd(_) | Device::Video(_) | Device::Tty | Device::Num(..) => (Io::Done(-22), 0),
+                    Device::Efi(id) => {
+                        drop(g);
+                        match crate::drivers::efi::read(id) {
+                            Ok(v) => { let n = buf.len().min(v.len().saturating_sub(off)); if n > 0 { buf[..n].copy_from_slice(&v[off..off + n]); } (Io::Done(n as i64), n) }
+                            Err(e) => (Io::Done(e), 0),
+                        }
+                    }
                     Device::Attr(id) => {
                         drop(g);
                         let t = crate::drivers::attr_read(id);
@@ -564,6 +571,7 @@ fn write_file(f: &FileRef, data: &[u8]) -> Io {
                 // stirred in; anyone may write, so it counts as nothing more
                 Kind::Dev(Device::Random | Device::Urandom) => { add_entropy(&data[..data.len().min(4096)]); (Io::Done(data.len() as i64), None) }
                 Kind::Dev(Device::Attr(id)) => { let id = *id; drop(g); (Io::Done(crate::drivers::attr_write(id, data)), None) }
+                Kind::Dev(Device::Efi(id)) => { let id = *id; drop(g); (Io::Done(crate::drivers::efi::write(id, data)), None) }
                 Kind::Dev(Device::Fb) => {
                     drop(g);
                     let n = crate::drivers::fbdev::write(cur, data);

@@ -351,6 +351,7 @@ pub fn sanitize_fpu(f: &mut Fpu) {
     }
 }
 pub fn fxsave_current(f: &mut Fpu) { fxsave(f); }
+pub fn fxrstor_current(f: &Fpu) { fxrstor(f); }
 pub fn fxrstor_from(f: &Fpu) { fxrstor(f); }
 
 /// The registers of SSE, which the AES instructions use. (An encrypted root is

@@ -25,6 +25,8 @@ pub enum Device {
     Nvidia(u8),
     /// a sysfs-style attribute file (text read and written whole): drivers::gpu
     Attr(u16),
+    /// a variable of the UEFI firmware (drivers::efi)
+    Efi(u16),
     /// ALSA: 0 /dev/snd/controlC0, 1 /dev/snd/pcmC0D0p, 2 timer, 3 /dev/snd/pcmC0D0c (drivers::sound)
     Snd(u8),
     /// usbfs /dev/bus/usb/BBB/DDD: bus << 8 | device number (drivers::xhci)
@@ -175,7 +177,7 @@ impl Node {
             Kind::File(_) | Kind::Ns(_) | Kind::Proc(_) | Kind::Shm(_) => S_IFREG,
             Kind::Dir(_) => S_IFDIR,
             Kind::Dev(Device::Blk(_) | Device::Num(_, true)) => S_IFBLK,
-            Kind::Dev(Device::BootFile(_)) | Kind::Dev(Device::Attr(_)) => S_IFREG,
+            Kind::Dev(Device::BootFile(_) | Device::Attr(_) | Device::Efi(_)) => S_IFREG,
             Kind::Dev(_) => S_IFCHR,
             Kind::Symlink(_) => S_IFLNK,
             Kind::Socket(_) => 0o140000,
@@ -192,6 +194,7 @@ impl Node {
             Kind::Symlink(s) => s.len() as u64,
             Kind::Dev(Device::Blk(b)) => crate::drivers::block::size(*b as usize),
             Kind::Dev(Device::BootFile(i)) => crate::fs::persist::boot_file(*i).len() as u64,
+            Kind::Dev(Device::Efi(i)) => crate::drivers::efi::read(*i).map_or(0, |v| v.len() as u64),
             Kind::Dev(Device::Attr(_)) => 4096,
             _ => 0,
         }
@@ -496,6 +499,7 @@ pub fn create_in(dir: &Arc<Node>, name: &str, kind: Kind, mode: u32, uid: u32, g
     if name.is_empty() { return Err(-17); }
     if name.len() > 255 { return Err(-36); }
     if let Some(r) = crate::cgroup::make(dir, name, &kind, uid, gid) { return r; }
+    if let Some(r) = crate::drivers::efi::make(dir, name, &kind) { return r; }
     ensure_dir(dir);
     let kind = match kind {
         Kind::File(d) if dir.ino == SHM_DIR_INO.load(Ordering::Relaxed) => match crate::mm::shm::ShmObj::from_bytes(&d) {
@@ -679,6 +683,7 @@ pub fn unlink_in(dir: &Arc<Node>, name: &str, want_dir: bool) -> Result<(), i64>
     crate::fs::persist::touch();
     if name.is_empty() { return Err(-16); } // EBUSY (root)
     if let Some(r) = crate::cgroup::remove(dir, name, want_dir) { return r; }
+    if let Some(r) = crate::drivers::efi::remove(dir, name, want_dir) { return r; }
     ensure_dir(dir);
     if dir.inner.lock().vol == super::overlay::OVERLAY { return super::overlay::unlink(dir, name, want_dir).inspect(|_| crate::fs::anonfd::notify(dir.ino, name, crate::fs::anonfd::IN_DELETE | if want_dir { crate::fs::anonfd::IN_ISDIR } else { 0 })); }
     { let v = dir.inner.lock().vol; if v != 0 && crate::fs::volume::read_only(v) { return Err(-30); } }
@@ -715,7 +720,7 @@ pub fn unlink_in(dir: &Arc<Node>, name: &str, want_dir: bool) -> Result<(), i64>
 pub fn rename_in(fdir: &Arc<Node>, fname: &str, tdir: &Arc<Node>, tname: &str) -> Result<(), i64> {
     crate::fs::persist::touch();
     if fname.is_empty() || tname.is_empty() { return Err(-16); }
-    if crate::cgroup::holds(fdir) || crate::cgroup::holds(tdir) { return Err(-1); }
+    if crate::cgroup::holds(fdir) || crate::cgroup::holds(tdir) || crate::drivers::efi::holds(fdir) || crate::drivers::efi::holds(tdir) { return Err(-1); }
     if tname.len() > 255 { return Err(-36); }
     if !tdir.is_dir() { return Err(-20); }
     ensure_dir(fdir);
