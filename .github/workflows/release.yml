@@ -67,7 +67,7 @@ jobs:
           # answer 403: only Ubuntu's own archive is needed here
           sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
           sudo apt-get update || sudo apt-get update -o APT::Update::Error-Mode=any || true
-          sudo apt-get install -y --no-install-recommends xorriso musl-tools qemu-system-x86 build-essential clang lld llvm
+          sudo apt-get install -y --no-install-recommends xorriso musl-tools qemu-system-x86 build-essential clang lld llvm dosfstools
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -107,7 +107,9 @@ jobs:
       - name: Boot test (QEMU)
         run: |
           if [ -w /dev/kvm ]; then extra="-enable-kvm -cpu host"; else extra="-cpu max"; fi
-          python3 tools/qemu_script.py "$(ls build/FreeTNU-*-x86_64-minimal.iso | head -1)" tools/ci/smoke.txt --out build/smoke.log --qemu-args "$extra"
+          truncate -s 200M build/smoke-fat.img; mkfs.vfat -F 32 build/smoke-fat.img
+          python3 tools/qemu_script.py "$(ls build/FreeTNU-*-x86_64-minimal.iso | head -1)" tools/ci/smoke.txt --out build/smoke.log --qemu-args "$extra -boot d -drive file=build/smoke-fat.img,format=raw,if=virtio"
+          fsck.vfat -n build/smoke-fat.img
 
       - name: Boot log
         if: always()
