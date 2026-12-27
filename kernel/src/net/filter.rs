@@ -65,6 +65,15 @@ impl Filter {
     }
 }
 
+fn group_of(port: u16, v6: bool) -> Option<IpAddr> {
+    Some(match (port, v6) {
+        (5353, false) => IpAddr::V4([224, 0, 0, 251]),
+        (5353, true) => IpAddr::V6([0xff, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xfb]),
+        (1900, false) => IpAddr::V4([239, 255, 255, 250]),
+        _ => return None,
+    })
+}
+
 fn std_ip(a: &IpAddr) -> core::net::IpAddr {
     match a { IpAddr::V4(v) => core::net::IpAddr::V4((*v).into()), IpAddr::V6(v) => core::net::IpAddr::V6((*v).into()) }
 }
@@ -84,11 +93,15 @@ pub fn accept(n: &mut NetState, idx: u32, src: &IpAddr, dst: &IpAddr, proto: u8,
                 // DHCP answers go to an address this host does not have yet,
                 // from a server it only asked by broadcast
                 matches!((src, sport, dport), (IpAddr::V4(_), 67, 68) | (IpAddr::V6([0xfe, 0x80, ..]), 547, 546)) || n.filter.udp_known(dport, src, sport)
+                    // asked of a group (mDNS, SSDP): each who knows answers for itself
+                    || group_of(sport, src.is_v6()).is_some_and(|g| n.filter.udp_known(dport, &g, sport))
             }
         }
         // errors about our own packets (the stack checks what they refer to)
         // and answers to our pings
         1 => matches!(d.first(), Some(0 | 3 | 11 | 12)),
+        // a router asks which groups are wanted
+        2 => d.first() == Some(&0x11),
         // the same, multicast listener discovery, and neighbour discovery,
         // which never crosses a router (hop limit 255): IPv6 stops without it
         58 => match d.first() { Some(1..=4 | 129..=132 | 143) => true, Some(133..=137) => hops == 255, _ => false },

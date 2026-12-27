@@ -113,6 +113,7 @@ run on it, from `bash` and `curl` to KDE Plasma 6 and Firefox.
 | **USB audio** | Headsets, microphones, speakers and converters (USB audio class 1 and 2), each as a sound card of its own, with their volume buttons. Tested with a simulated device, not with real ones yet. |
 | **Bluetooth** | Keyboards, mice, headphones and headsets with a microphone (classic and Low Energy, secure pairing, A2DP music and HFP speech at 16 kHz through PipeWire), from KDE or with `bluetooth`. A stack of our own in Rust, `tnu-btd`. Tested with simulated devices, not with real ones yet. |
 | **Sound** | Intel HD Audio codecs: speakers, headphones, line and microphone jacks. The microphones in the lid of Intel laptops (Cannon Lake to Raptor Lake), which are behind the audio DSP: the kernel loads the Sound Open Firmware (package `sof-firmware`, in kde-desktop) and takes their sound. The DSP part is tested against a simulated one, not on a real laptop yet. |
+| **Printers and scanners** | With the package `printing`: IPP over USB and on the network (AirPrint, IPP Everywhere) without drivers, older ones with CUPS's, scanners with SANE. They set themselves up. Tested with simulated printers, not with real ones yet. |
 | **Webcams** | USB cameras (UVC 1.0 to 1.5: YUYV, NV12, MJPEG, H.264, infrared) as `/dev/video*` with the V4L2 interface. Tested with a simulated camera and Firefox, not with a real one yet. |
 | **Input** | PS/2 keyboard and mouse, USB HID, I2C HID touchpads (Windows Precision → Linux multitouch). All FreeBSD console keymaps (`keymap=`, chosen in the installer). |
 | **Wi-Fi** | OpenBSD's drivers: Intel (iwx, iwm, iwn, wpi…), Realtek (rtwn, urtwn…), Atheros (athn, ath), Ralink and MediaTek (ral, run, mwx), Broadcom (bwfm) and more, PCI and USB. WPA2 and WPA3 (which cards: below). Only Intel AX201 has been used on a real computer so far. Not covered: recent Realtek chips (rtw88/rtw89), ath10k and later. |
@@ -274,7 +275,8 @@ are still simpler than Linux's:
   without mirrors, snapshots and thin volumes. Btrfs and XFS can only be read. NTFS is new: it was tested with
   volumes made by `mkntfs`, not yet with a disk that Windows has used.
 - **Devices.** No file transfer over Bluetooth. USB audio and the microphones of
-  Bluetooth headsets are new and have not met a real headset yet.
+  Bluetooth headsets are new and have not met a real headset yet, nor printing a
+  real printer.
 - **Wi-Fi.** The newest Realtek and Qualcomm chips have no driver. WPA3 works with
   Intel's cards from Wi-Fi 5 on and Qualcomm's Wi-Fi 6 and 7, not with the others;
   it was tested with a simulated radio only.

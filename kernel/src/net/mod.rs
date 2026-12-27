@@ -25,6 +25,7 @@ pub mod ip6;
 pub mod nat;
 pub mod conf;
 pub mod ct;
+pub mod mcast;
 pub mod netlink;
 pub mod nft;
 pub mod route;

@@ -67,6 +67,17 @@ locking itself out. More in `tnufw(8)`.
 To let others in: `sudo tnu-setup role add ssh`. For shared folders in a local
 network see the role `files` in [Servers](09-servers.md).
 
+## Names in .local
+
+Small computers, printers and network disks tell their names on the network
+themselves (multicast DNS, "Bonjour"). To use such names in every program:
+
+    sudo tpkg install localdns
+    ssh pi@raspberrypi.local
+
+For this computer to tell its own name, `sudo tpkg install avahi` and
+`sudo bootctl enable --now avahi`.
+
 ## Bluetooth
 
 On the desktop, use the Bluetooth symbol in the panel. In a terminal:

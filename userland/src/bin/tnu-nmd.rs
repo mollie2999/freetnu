@@ -519,7 +519,9 @@ fn props(st: &St, path: &str, iface: &str) -> Vec<(&'static str, Val)> {
         I_IP4 => {
             let Some(d) = id_of(path, &format!("{}/IP4Config", NM)).and_then(|i| st.devs.iter().find(|d| d.n == i)) else { return vec![] };
             let dns: Vec<[u8; 4]> = fs::read_to_string("/etc/resolv.conf").unwrap_or_default().lines()
-                .filter_map(|l| l.strip_prefix("nameserver")).filter_map(|x| net::parse4(x.trim())).collect();
+                
+                // (behind tnu-localdns are the real ones)
+                .filter_map(|l| l.strip_prefix("nameserver").or(l.strip_prefix("# upstream "))).filter_map(|x| net::parse4(x.trim())).filter(|a| *a != [127, 0, 0, 53]).collect();
             let mut addr = Vec::new();
             let mut old = Vec::new();
             if let Some((a, p)) = d.addr {

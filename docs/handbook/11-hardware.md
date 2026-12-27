@@ -65,7 +65,28 @@ package `sof-firmware`, part of the desktop edition.
 
 ## Printers and scanners
 
-Not supported yet.
+    sudo tpkg install printing
+
+From then on they set themselves up:
+
+- **On USB**, a printer has its queue a few seconds after it is plugged in, and
+  its scanner is there too. Printers of the last ten years or so need no driver
+  (IPP over USB). For older ones the best driver among those installed is
+  chosen: PostScript, PCL, Brother, Samsung and Epson.
+- **On the network**, a printer that knows AirPrint or IPP Everywhere shows up in
+  the print dialog of every program.
+
+What there is, and by hand:
+
+    lpstat -e                       # printers found
+    lp -d NAME file.pdf             # print
+    scanimage -L                    # scanners found
+    scanimage --format=png > page.png
+
+`http://localhost:631` manages queues and jobs in the browser (user `root`, or
+one of the group `wheel`). On the desktop install `print-manager` for the page in
+System Settings, and `skanlite` or `simple-scan` to scan. Printers whose maker
+only has a closed driver for Linux with glibc do not work.
 
 ## Webcams
 

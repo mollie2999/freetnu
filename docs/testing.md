@@ -51,6 +51,13 @@ records what the headset says, at 8 and 16 kHz, and the suite checks that both
 arrive clean. `voice1` does it on a controller without the setting for 16 kHz
 (`alts=6`), as many are.
 
+Printers and scanners are `tests/qemu/printing.py build/freetnu.iso`: one on the
+network that is found by its name, one that speaks IPP over USB, and an old
+laser printer (`tests/qemu/devices/dev-testprn.c`, built into QEMU as above).
+Behind them is `ippeveprinter`, which macOS and CUPS have. Packages come from the
+network, or with `PRINT_REPO=http://10.0.2.2:4758` from
+`tests/qemu/repo_server.py 4758 universev2/out`.
+
 The microphones behind Intel's audio DSP have `dev-testsof.c`: copy it to
 `hw/audio/` and include it at the end of `intel-hda.c`. It takes the real
 firmware image, checks every message as the firmware would, and plays a tone on

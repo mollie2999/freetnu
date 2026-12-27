@@ -50,8 +50,7 @@ notice.
 - KVM: FreeTNU runs in virtual machines, not as their host;
 - eBPF beyond filters for sockets and control groups, and perf;
 - the system itself on LVM (on LUKS it can be), and LVM's mirrors, snapshots
-  and thin volumes;
-- printers.
+  and thin volumes.
 
 The [list of known limitations](https://github.com/tnuproject/freetnu#status-and-known-limitations)
 is kept up to date.

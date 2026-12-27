@@ -203,8 +203,9 @@ pub fn input(n: &mut NetState, idx: u32, p: &[u8], seen: Option<Seen>) {
     } else if !ours { return forward(n, Pkt::new(p.to_vec(), idx, None)); }
     let data = &p[hl..];
     if !super::filter::accept(n, idx, &s, &d, proto, p[8], data) { return; }
-    super::socket::raw_input(n, &s, proto, p, data);
+    super::socket::raw_input(n, idx, &s, &d, proto, p, data);
     match proto {
+        2 => super::mcast::igmp_input(n, idx, data),
         PROTO_ICMP => icmp_input(n, idx, &src, &dst, data, &p[..hl]),
         PROTO_TCP => super::tcp::input(n, idx, &s, &d, data),
         PROTO_UDP => super::udp::input(n, idx, &s, &d, data, p),
@@ -212,7 +213,7 @@ pub fn input(n: &mut NetState, idx: u32, p: &[u8], seen: Option<Seen>) {
     }
 }
 
-fn icmp_input(n: &mut NetState, idx: u32, src: &[u8; 4], dst: &[u8; 4], m: &[u8], _iph: &[u8]) {
+fn icmp_input(n: &mut NetState, idx: u32, src: &[u8; 4], dst: &[u8; 4], m: &[u8], iph: &[u8]) {
     n.stats.icmp_in += 1;
     if m.len() < 8 || checksum(m) != 0 { return; }
     match m[0] {
@@ -226,7 +227,7 @@ fn icmp_input(n: &mut NetState, idx: u32, src: &[u8; 4], dst: &[u8; 4], m: &[u8]
             n.stats.icmp_out += 1;
             let _ = output(n, Some(*dst), *src, PROTO_ICMP, &r, OutOpts::default());
         }
-        0 => super::socket::ping_input(n, &IpAddr::V4(*src), u16::from_be_bytes([m[4], m[5]]), m),
+        0 => super::socket::ping_input(n, idx, &IpAddr::V4(*src), &IpAddr::V4(*dst), iph[8], u16::from_be_bytes([m[4], m[5]]), m),
         3 | 11 => {
             // error about a packet we sent: inner IP header + 8 bytes
             if m.len() < 8 + 20 + 8 { return; }

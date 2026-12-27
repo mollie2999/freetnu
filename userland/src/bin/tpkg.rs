@@ -416,6 +416,14 @@ fn remove_files_except(name: &str, verbose: bool, keep: &[String]) -> Result<usi
     Ok(n)
 }
 
+/// The services of a package that goes stop before their files do.
+fn stop_services(name: &str) {
+    for f in fs::read_to_string(&format!("{}/installed/{}/files", STATE, name)).unwrap_or_default().lines() {
+        let Some(u) = f.strip_prefix("/etc/bootd/services/").and_then(|u| u.strip_suffix(".service")) else { continue };
+        tnu::process::output_all(&["bootctl", "disable", "--now", u.trim_start_matches(|c: char| c.is_ascii_digit()).trim_start_matches('-')]);
+    }
+}
+
 fn auto_snapshot(what: &str) {
     let conf = fs::read_to_string("/etc/tpkg/tpkg.conf").unwrap_or_default();
     if conf.lines().any(|l| l.trim() == "AutoSnapshot=yes") {
@@ -702,6 +710,7 @@ fn remove(names: &[String], yes: bool) -> i32 {
     if !confirm(yes, "Do you want to continue?") { println!("Abort."); return 1; }
     auto_snapshot("remove");
     for n in targets {
+        stop_services(n);
         match remove_files(n, false) { Ok(c) => { let _ = fs::remove_all(&format!("{}/installed/{}", STATE, n)); println!("Removing {} ({} files)", n, c); } Err(e) => { eprintln!("E: {}", e); st = 1; } }
     }
     run_triggers();

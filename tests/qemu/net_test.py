@@ -5,6 +5,7 @@ usage: tests/qemu/net_test.py [--iso FILE] [--mke2fs FILE] SUITE...
 
 Suites (default: all but server):
   tcp       TCP on loopback, leaks, many connections, SYN flood (tests/net/nettest.c)
+  groups    multicast on two interfaces
   firewall  tnufw and /proc/net/filter against connections from the host
   lan       two machines on one cable: IPv6, interfaces, spoofed packets, fragments
   sysctl    sysctl, profiles, scheduler latency, write-back on a disk root
@@ -152,6 +153,16 @@ def tcp():
         check(out == "1", "the flood is in the kernel log, once", out)
         time.sleep(45)
         check(vm.run("/mnt/d/nettest rows 7101 3")[1] == "0", "half-open connections are given up")
+        check("panic" not in vm.run("dmesg")[1].lower(), "no kernel trouble")
+    finally: vm.kill()
+
+def groups():
+    vm = boot("groups", PORT, ["-nic", "user,model=e1000", "-nic", "user,model=e1000,net=10.0.3.0/24"])
+    try:
+        for _ in range(30):
+            if vm.run("ifconfig")[1].count("inet 10.0.") == 2: break
+            time.sleep(1)
+        vm.nettest("groups em0 em1")
         check("panic" not in vm.run("dmesg")[1].lower(), "no kernel trouble")
     finally: vm.kill()
 
@@ -388,7 +399,7 @@ if __name__ == "__main__":
     if "--iso" in a: i = a.index("--iso"); ISO = a[i + 1]; del a[i:i + 2]
     if "--mke2fs" in a: i = a.index("--mke2fs"); MKE2FS = a[i + 1]; del a[i:i + 2]
     tools()
-    for name in a or ["tcp", "firewall", "lan", "sysctl", "disk"]:
+    for name in a or ["tcp", "groups", "firewall", "lan", "sysctl", "disk"]:
         print(f"== {name}", flush=True)
         try: globals()[name]()
         except Exception as e: check(False, f"{name} stopped: {e!r}")
