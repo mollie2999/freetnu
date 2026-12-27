@@ -1,0 +1,9 @@
+WAIT login:
+SEND root\n
+WAIT assword:
+SEND freetnu\n
+WAIT #
+SEND dmesg | grep -i -E "vt-d|bridges|pci: |0c03|started|xhci|usb|em0" | head -60; echo ONE-""OK\n
+WAIT ONE-OK
+SEND sleep 5; ls /dev/input; ifconfig em0; cat /proc/driver/usb; cat /proc/interrupts; echo TWO-""OK\n
+WAIT TWO-OK

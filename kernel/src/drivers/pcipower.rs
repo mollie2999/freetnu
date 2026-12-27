@@ -172,7 +172,8 @@ pub fn acpi_path(a: At) -> Option<String> {
     // firmware may have several devices for one address (one for each kind of
     // processor): the best is one that is there, and that has a power switch
     let mut at: Vec<String> = Vec::new();
-    if c[0].0 == 0 { at = paths.iter().filter(|p| aml::is_pci_root(p) && aml::eval_int(&format!("{}._BBN", p)).unwrap_or(0) == 0).cloned().collect(); }
+    // (a host bridge for each root bus; the chain ends at one of them)
+    at.extend(paths.iter().filter(|p| aml::is_pci_root(p) && aml::bus_of_root(p) == c[0].0).cloned());
     for x in &c {
         let adr = (x.1 as u64) << 16 | x.2 as u64;
         at = paths.iter().filter(|p| p.rsplit_once('.').is_some_and(|(up, _)| at.iter().any(|a| a == up)))

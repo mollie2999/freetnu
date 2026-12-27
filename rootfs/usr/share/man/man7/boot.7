@@ -352,6 +352,10 @@ By default it is logged and allowed.
 Log every request to the sound device in the kernel log.
 .It Cm wlansim
 Add a simulated wireless adapter.
+.It Cm vtd=keep
+Leave the remapping units of Intel VT-d as the firmware has them.
+They are switched off otherwise, because with them on no device reaches
+memory that the firmware has not opened for it.
 .It Cm xhci_budget= Ns Ar milliseconds
 The time the kernel may spend on starting USB controllers during the
 start; controllers that are left when it is used up are skipped.

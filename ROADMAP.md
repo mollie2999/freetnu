@@ -166,6 +166,17 @@
 - [x] Read-only disks: `BLKROGET`, `EPERM` on write, `mount` falls back to
   read-only; `dd` reports read errors
 
+## Done (0.5.22, PCs without keyboard, mouse and network)
+
+- [x] Intel VT-d is switched off when the firmware leaves it on (`vtd.rs`,
+  `tests/qemu/vtd/run.sh`: DMA locked, interrupts locked, no address)
+- [x] PCI bridges pass on what their devices write; addresses for devices
+  behind any host bridge, not only bus 0
+- [x] Realtek RTL8168M, and revisions without a name yet
+
+Next: somebody with an ASRock H810M-H (or another Core Ultra 200 board) tells
+whether keyboard, mouse and network work.
+
 ## Done (0.5.21, PCs with AMD graphics)
 
 - [x] `amdgpu` and `radeon` start on request (`/etc/gfx.conf`): one report of a

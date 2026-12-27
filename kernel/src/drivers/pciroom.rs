@@ -5,8 +5,9 @@
 //!
 //! The room is in the windows of the host bridge (_CRS): what they hold minus
 //! memory, the other devices' registers, the windows of the PCI bridges and
-//! what ACPI reserves for the mainboard. Only devices of the first bus are
-//! served; those behind a bridge would need a window of its.
+//! what ACPI reserves for the mainboard. Only devices right below a host
+//! bridge are served (there may be several: Intel's Core Ultra 200 has its
+//! chipset on bus 0x80); those behind a bridge would need a window of its.
 use super::{aml, pci::{self, PciDevice}};
 use alloc::{format, string::String, vec::Vec};
 
@@ -84,11 +85,13 @@ fn place(size: u64, windows: &[Range], used: &[Range], limit: u64) -> Option<u64
     best
 }
 
-/// Give every device of the first bus that lacks one an address.
+/// Give every device right below a host bridge that lacks one an address.
 pub fn assign() {
     let devices: Vec<PciDevice> = pci::DEVICES.lock().clone();
+    let behind: Vec<u8> = devices.iter().filter(|d| (read(d, 0x0C) >> 16) & 0x7F == 1).map(|d| (read(d, 0x18) >> 8) as u8).collect();
+    let top = |d: &PciDevice| d.bus == 0 || !behind.contains(&d.bus);
     // (cheap to ask first: most machines need nothing)
-    let lacks = |d: &PciDevice| d.bus == 0 && (d.class, d.subclass) != (6, 0) && (read(d, 0x0C) >> 16) & 0x7F == 0
+    let lacks = |d: &PciDevice| top(d) && (d.class, d.subclass) != (6, 0) && (read(d, 0x0C) >> 16) & 0x7F == 0
         && (0..6).any(|i| { let r = 0x10 + 4 * i; let v = read(d, r); v & 1 == 0 && v & !0xF == 0 && (v & 6 != 4 || i == 5 || read(d, r + 4) == 0) });
     if !devices.iter().any(lacks) { return; }
     let mut need = Vec::new();
@@ -96,7 +99,7 @@ pub fn assign() {
     for d in &devices {
         if (d.class, d.subclass) == (6, 0) { continue; }
         for b in bars(d) {
-            if b.at != 0 { used.push((b.at, b.at + (b.size - 1))); } else if d.bus == 0 && b.size <= 64 << 20 { need.push((*d, b)); }
+            if b.at != 0 { used.push((b.at, b.at + (b.size - 1))); } else if top(d) && b.size <= 64 << 20 { need.push((*d, b)); }
         }
         if (read(d, 0x0C) >> 16) & 0x7F == 1 {
             let (m, p) = (read(d, 0x20), read(d, 0x24));
@@ -107,11 +110,12 @@ pub fn assign() {
         }
     }
     if need.is_empty() { return; }
-    let mut windows = Vec::new();
+    let mut windows: Vec<(u8, Range)> = Vec::new();
     for (path, hid, cid, _) in aml::devices() {
         let is = |s: &str| hid == s || cid.split(',').any(|c| c == s);
         if is("PNP0A08") || is("PNP0A03") {
-            for (r, window) in ranges(&template(&path)) { if window && r.0 >= 1 << 20 { windows.push(r) } else { used.push(r) } }
+            let bus = aml::bus_of_root(&path);
+            for (r, window) in ranges(&template(&path)) { if window && r.0 >= 1 << 20 { windows.push((bus, r)) } else { used.push(r) } }
         } else if is("PNP0C02") || is("PNP0C01") || is("PNP0C04") {
             used.extend(ranges(&template(&path)).into_iter().map(|r| r.0));
         }
@@ -125,8 +129,8 @@ pub fn assign() {
         }
     }
     let limit = (1u64 << (crate::arch::cpu::cpuid(0x8000_0008, 0).eax & 0xFF).clamp(32, 46)) - 1;
-    let (high, low): (Vec<Range>, Vec<Range>) = windows.iter().partition(|w| w.0 >= 1 << 32);
     for (d, b) in need {
+        let (high, low): (Vec<Range>, Vec<Range>) = windows.iter().filter(|w| w.0 == d.bus).map(|w| w.1).partition(|w| w.0 >= 1 << 32);
         // firmware that reserves its whole window in the memory map still
         // means it to be used
         let all: Vec<Range> = used.iter().chain(&reserved).copied().collect();

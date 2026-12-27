@@ -391,7 +391,8 @@ fn timing(path: &str, name: &str) -> Option<(u32, u32, u32)> {
 fn controller(path: &str) -> Option<PciDevice> {
     let adr = aml::eval_int(&format!("{}._ADR", path))?;
     let (dev, func) = ((adr >> 16) as u8, (adr & 0xFFFF) as u8);
-    pci::DEVICES.lock().iter().find(|d| d.bus == 0 && d.dev == dev && d.func == func).copied()
+    let bus = aml::root_bus(path);
+    pci::DEVICES.lock().iter().find(|d| d.bus == bus && d.dev == dev && d.func == func).copied()
 }
 
 impl Pad {

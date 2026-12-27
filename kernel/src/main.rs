@@ -244,6 +244,9 @@ extern "C" fn kmain() -> ! {
     klog!("rtc: system clock set from {}, epoch {}", if PC { "CMOS" } else { "the firmware" }, time::boot_time());
 
     if PC { start_acpi(); }
+    // (before the first device is asked to do anything)
+    #[cfg(target_arch = "x86_64")]
+    drivers::vtd::quiet();
 
     drivers::splash::at(8);
     let n = pci::scan();

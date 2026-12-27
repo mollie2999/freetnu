@@ -182,6 +182,17 @@ pub fn scan() -> usize {
             }
         }
     }
+    // A port passes on what its device writes to memory, and with it the
+    // device's interrupts, only if it may master the bus itself. Firmware
+    // leaves that off above devices it had no use for: a network card that
+    // nobody starts from finds its cable, and never receives a frame.
+    let mut woken = 0;
+    for d in list.iter().filter(|d| (d.class, d.subclass) == (6, 4)) {
+        if (read32(d.bus, d.dev, d.func, 0x0C) >> 16) & 0x7F != 1 || (read32(d.bus, d.dev, d.func, 0x18) >> 8) & 0xFF == 0 { continue; }
+        let c = read32(d.bus, d.dev, d.func, 4) & 0xFFFF;
+        if c & 6 != 6 { write32(d.bus, d.dev, d.func, 4, c | 6); woken += 1; }
+    }
+    if woken != 0 { crate::klog!("pci: {} bridges did not pass on what their devices write: they do now", woken); }
     let n = list.len();
     *DEVICES.lock() = list;
     n

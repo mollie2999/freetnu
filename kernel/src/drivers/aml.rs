@@ -261,6 +261,7 @@ pub fn load() -> Result<usize, String> {
     crate::klog!("acpi: AML namespace loaded, {} devices, {} ms", n, (host::now_us() - t0) / 1000);
     *STATE.lock() = format!("loaded, {} devices\n", n);
     crate::drivers::pciroom::assign();
+    crate::drivers::xhci::again();
     crate::drivers::gpu::remember();
     crate::drivers::laptop::probe();
     Ok(n)
@@ -359,6 +360,17 @@ pub fn device_paths() -> Vec<String> { INTERP.try_lock().as_ref().and_then(|g| g
 /// A PCI host bridge: PNP0A03 (PCI) or PNP0A08 (PCI Express)?
 pub fn is_pci_root(path: &str) -> bool {
     ["_HID", "_CID"].iter().any(|n| { let p = format!("{}.{}", path, n); exists(&p) && matches!(id_of(&p).as_deref(), Some("PNP0A03" | "PNP0A08")) })
+}
+
+/// The number of the first bus below a host bridge.
+pub fn bus_of_root(path: &str) -> u8 { eval_int(&format!("{}._BBN", path)).unwrap_or(0) as u8 }
+
+/// The first bus of the host bridge that a device is below. (There may be
+/// several: Intel's Core Ultra 200 has its chipset on bus 0x80.)
+pub fn root_bus(path: &str) -> u8 {
+    let mut p = path;
+    while let Some((up, _)) = p.rsplit_once('.') { if is_pci_root(up) { return bus_of_root(up); } p = up; }
+    0
 }
 
 /// Every device in the namespace with its ids.

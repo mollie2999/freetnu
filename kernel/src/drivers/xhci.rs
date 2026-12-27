@@ -264,6 +264,23 @@ fn wait(mut f: impl FnMut() -> bool, ms: u64) -> bool {
 pub fn init() -> usize {
     if crate::cmdline_arg("noxhci").is_some() { crate::klog!("xhci: disabled by 'noxhci'"); return 0; }
     let devs: Vec<pci::PciDevice> = pci::DEVICES.lock().iter().filter(|d| d.class == 0x0C && d.subclass == 0x03 && d.prog_if == 0x30).cloned().collect();
+    if devs.is_empty() { crate::klog!("xhci: this computer shows no USB controller"); }
+    begin(devs)
+}
+
+/// Controllers that did not start, and why.
+static LOST: Mutex<Vec<(pci::PciDevice, &'static str)>> = Mutex::new(Vec::new());
+const NO_ROOM: &str = "no memory for it";
+const NO_PLACE: &str = "the firmware gave it no address";
+
+/// The devices without an address have one now (pciroom.rs).
+pub fn again() {
+    let mut devs = Vec::new();
+    LOST.lock().retain(|(d, why)| { if *why == NO_PLACE { devs.push(*d); } *why != NO_PLACE });
+    if !devs.is_empty() { begin(devs); }
+}
+
+fn begin(devs: Vec<pci::PciDevice>) -> usize {
     let mut total = 0;
     // Every controller is started (a laptop has a second one for its Type-C
     // ports, often the first in the list). Within a budget the ports are
@@ -272,8 +289,8 @@ pub fn init() -> usize {
     let mut new = Vec::new();
     for d in devs {
         match unsafe { Hc::start(&d) } {
-            Some(hc) => new.push((d, hc)),
-            None => crate::klog!("xhci {:02x}:{:02x}.{}: initialization failed", d.bus, d.dev, d.func),
+            Ok(hc) => new.push((d, hc)),
+            Err(why) => { crate::klog!("xhci {:02x}:{:02x}.{}: does not start: {}", d.bus, d.dev, d.func, why); LOST.lock().push((d, why)); }
         }
     }
     // the ports have just been powered: what is plugged in shows after 100 ms
@@ -328,7 +345,7 @@ const CCS: u32 = 1; const PED: u32 = 2; const PR: u32 = 1 << 4; const PP: u32 = 
 const CHANGES: u32 = 0x00FE_0000; const WPR: u32 = 1 << 31; const KEEP: u32 = 0x0E00_C3E0;
 
 impl Hc {
-    unsafe fn start(d: &pci::PciDevice) -> Option<Hc> {
+    unsafe fn start(d: &pci::PciDevice) -> Result<Hc, &'static str> {
         // awake, with the address the firmware gave it (D3 to D0 may lose it)
         let bars = [pci::read32(d.bus, d.dev, d.func, 0x10), pci::read32(d.bus, d.dev, d.func, 0x14)];
         if super::gpu::power_state(d).unwrap_or(0) != 0 {
@@ -347,9 +364,10 @@ impl Hc {
         let bar0 = pci::read32(d.bus, d.dev, d.func, 0x10);
         let mut base = (bar0 & !0xF) as u64;
         if bar0 & 0x6 == 0x4 { base |= (pci::read32(d.bus, d.dev, d.func, 0x14) as u64) << 32; }
-        if base == 0 { return None; }
+        if base == 0 { return Err(NO_PLACE); }
         map_phys(base, 0x10000, true);
         let mmio = phys_to_virt(base) as u64;
+        if r32(mmio) == !0 { return Err("its registers do not answer"); }
         let caplen = (r32(mmio) & 0xFF) as u64;
         let hcs1 = r32(mmio + 4);
         let hcs2 = r32(mmio + 8);
@@ -386,30 +404,30 @@ impl Hc {
         wait(|| r32(op + 4) & 1 != 0, 100);
         w32(op, r32(op) | 2);
         pit::udelay(1000); // Intel's may hang the machine when read sooner
-        if !wait(|| r32(op) & 2 == 0 && r32(op + 4) & (1 << 11) == 0, 1000) { return None; }
+        if !wait(|| r32(op) & 2 == 0 && r32(op + 4) & (1 << 11) == 0, 1000) { return Err("it does not come out of its reset"); }
 
         w32(op + 0x38, max_slots as u32);
         let mut own = Vec::new();
-        let dcbaa = pmm::alloc_zeroed()?;
+        let dcbaa = pmm::alloc_zeroed().ok_or(NO_ROOM)?;
         own.push(dcbaa);
         let sp = (((hcs2 >> 21) & 0x1F) << 5) | ((hcs2 >> 27) & 0x1F);
         if sp > 0 {
-            let arr = pmm::alloc_zeroed()?;
+            let arr = pmm::alloc_zeroed().ok_or(NO_ROOM)?;
             own.push(arr);
             for i in 0..sp.min(512) as usize {
-                let pg = pmm::alloc_zeroed()?;
+                let pg = pmm::alloc_zeroed().ok_or(NO_ROOM)?;
                 own.push(pg);
                 *(phys_to_virt(arr) as *mut u64).add(i) = pg;
             }
             *(phys_to_virt(dcbaa) as *mut u64) = arr;
         }
         w64(op + 0x30, dcbaa);
-        let cmd_ring = Ring::new()?;
+        let cmd_ring = Ring::new().ok_or(NO_ROOM)?;
         w64(op + 0x18, cmd_ring.phys | 1);
 
         // event ring (one segment) for interrupter 0
-        let ev = pmm::alloc_contig(EV_TRBS / 256)?;
-        let erst = pmm::alloc_zeroed()?;
+        let ev = pmm::alloc_contig(EV_TRBS / 256).ok_or(NO_ROOM)?;
+        let erst = pmm::alloc_zeroed().ok_or(NO_ROOM)?;
         own.push(erst);
         own.push(cmd_ring.phys);
         for i in 0..EV_TRBS / 256 { own.push(ev + i as u64 * 4096); }
@@ -423,11 +441,11 @@ impl Hc {
         w32(ir, r32(ir) | 2); // IE (we still poll)
 
         w32(op, r32(op) | 1); // run
-        if !wait(|| r32(op + 4) & 1 == 0, 1000) { return None; }
+        if !wait(|| r32(op + 4) & 1 == 0, 1000) { return Err("it does not run"); }
         for p in 0..max_ports as u64 { let a = op + 0x400 + 0x10 * p; let v = r32(a); if v & PP == 0 { w32(a, v & KEEP | PP); } }
         crate::klog!("xhci {:02x}:{:02x}.{}: xHCI {}.{}, {} ports, {} slots, {}-byte contexts",
             d.bus, d.dev, d.func, r32(mmio) >> 24, (r32(mmio) >> 16) & 0xFF, max_ports, max_slots, csz);
-        Some(Hc { index: 0, devs: Vec::new(), mscs: Vec::new(), mmio, op, rt, db, csz, max_ports, dcbaa, cmd: cmd_ring, ev_phys: ev, ev_idx: 0, ev_cycle: 1, kbds: Vec::new(), port_dev: [0; 256], pending_ports: Vec::new(), later: Vec::new(), usb3, failed: [false; 256], why: "", whys: Vec::new(), check_at: 0, scratch: Vec::new(), place: (d.bus, d.dev, d.func), urbs: Vec::new(), ctrl_resid: 0, urb_seq: 0, bsd: Vec::new(), streams: Vec::new(), qemu: d.vendor == 0x1b36 && d.device == 0x000d, pci: *d, own, off: false })
+        Ok(Hc { index: 0, devs: Vec::new(), mscs: Vec::new(), mmio, op, rt, db, csz, max_ports, dcbaa, cmd: cmd_ring, ev_phys: ev, ev_idx: 0, ev_cycle: 1, kbds: Vec::new(), port_dev: [0; 256], pending_ports: Vec::new(), later: Vec::new(), usb3, failed: [false; 256], why: "", whys: Vec::new(), check_at: 0, scratch: Vec::new(), place: (d.bus, d.dev, d.func), urbs: Vec::new(), ctrl_resid: 0, urb_seq: 0, bsd: Vec::new(), streams: Vec::new(), qemu: d.vendor == 0x1b36 && d.device == 0x000d, pci: *d, own, off: false })
     }
 
     fn portsc(&self, p: u8) -> u64 { self.op + 0x400 + 0x10 * (p as u64 - 1) }
@@ -2530,6 +2548,9 @@ pub fn report() -> String {
     let mut s = String::new();
     let hcs = HCS.lock();
     if hcs.is_empty() { s.push_str("no xHCI controller\n"); }
+    for (d, why) in LOST.lock().iter() { let _ = writeln!(s, "controller {:02x}:{:02x}.{} does not start: {}", d.bus, d.dev, d.func, why); }
+    #[cfg(target_arch = "x86_64")]
+    { let _ = writeln!(s, "vt-d: {}", super::vtd::report()); }
     for hc in hcs.iter() {
         let _ = writeln!(s, "controller {:02x}:{:02x}.{}: {} ports, status {:#x}", hc.place.0, hc.place.1, hc.place.2, hc.max_ports, r32(hc.op + 4));
         for p in 1..=hc.max_ports {
@@ -2600,9 +2621,9 @@ pub fn resume() {
         if !hcs[i].off { continue; }
         let d = hcs[i].pci;
         if crate::drivers::gpu::power_state(&d).unwrap_or(0) != 0 { crate::drivers::gpu::set_power(&d, 0); }
-        let Some(mut n) = (unsafe { Hc::start(&d) }) else {
-            crate::klog!("xhci {:02x}:{:02x}.{}: does not come back", d.bus, d.dev, d.func);
-            continue;
+        let mut n = match unsafe { Hc::start(&d) } {
+            Ok(n) => n,
+            Err(why) => { crate::klog!("xhci {:02x}:{:02x}.{}: does not come back: {}", d.bus, d.dev, d.func, why); continue; }
         };
         n.index = i;
         n.urb_seq = hcs[i].urb_seq;

@@ -12,6 +12,8 @@ pub mod efi;
 pub mod pci;
 pub mod pcipower;
 pub mod pciroom;
+#[cfg(target_arch = "x86_64")]
+pub mod vtd;
 pub mod xhci;
 pub mod hid;
 pub mod rfkill;

@@ -153,6 +153,8 @@ fn ram() -> bool {
         pci::restore_chipset(&config);
     }
     let why = acpi::awake(3);
+    #[cfg(target_arch = "x86_64")]
+    super::vtd::quiet();
     pci::restore(&config);
     super::irq::resume();
     super::gpu::restore_mode(display);
