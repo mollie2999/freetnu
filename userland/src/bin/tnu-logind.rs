@@ -249,11 +249,20 @@ struct State {
     uid: u32,
     controller: String,
     since: u64,
-    /// what the controller has been given, and our own copy of the descriptor
-    /// of a card (-1 for the others), to take the display back with
-    devices: Vec<(u32, u32, i32)>,
+    devices: Vec<Given>,
     /// the user the graphics cards are open to
     cards_of: Option<u32>,
+}
+
+/// What the controller has been given.
+struct Given {
+    major: u32,
+    minor: u32,
+    /// our own copy of the descriptor of a card (-1 for the others), to take
+    /// the display back with
+    fd: i32,
+    /// opened when the control changed hands, and not asked for yet
+    waiting: bool,
 }
 
 const SET_MASTER: u64 = 0x641e;
@@ -277,21 +286,34 @@ fn cards_to(st: &mut State, uid: Option<u32>) {
     st.cards_of = uid;
 }
 
-/// Nobody is in control any more.
+/// Nobody is in control any more. (First nobody new may open a card: whoever
+/// opens one that nobody has becomes its master.)
 fn leave(st: &mut State) {
     st.controller.clear();
-    take_back(st, |_, _| true);
     cards_to(st, None);
+    take_back(st, |_, _| true);
 }
 
 /// Take back the devices that `which` picks. The kernel lets one open file of a
 /// card change the picture: without this, the next compositor would have to
 /// wait until the last program of the present one has ended.
-fn take_back(st: &mut State, which: impl Fn(u32, u32) -> bool) -> Vec<(u32, u32)> {
-    let (gone, kept): (Vec<_>, Vec<_>) = core::mem::take(&mut st.devices).into_iter().partition(|d| which(d.0, d.1));
-    st.devices = kept;
-    for d in gone.iter().filter(|d| d.2 >= 0) { sys::ioctl(d.2, DROP_MASTER, 0); sys::close(d.2); }
-    gone.iter().map(|d| (d.0, d.1)).collect()
+fn take_back(st: &mut State, which: impl Fn(u32, u32) -> bool) {
+    st.devices.retain(|d| { let gone = which(d.major, d.minor); if gone { let_go(d.fd); } !gone });
+}
+fn let_go(card: i32) { if card >= 0 { sys::ioctl(card, DROP_MASTER, 0); sys::close(card); } }
+fn is_card(major: u32, minor: u32) -> bool { major == 226 && minor < 128 }
+
+/// Open a device. The display of a card passes to the new descriptor from the
+/// one it was given out by before (`old`, or -1).
+fn open_device(path: &str, card: bool, old: i32) -> i64 {
+    let fd = sys::open(path, 2 | 0o4000 | 0o2000000, 0); // O_RDWR | O_NONBLOCK | O_CLOEXEC
+    let_go(old);
+    if fd >= 0 && card {
+        let r = sys::ioctl(fd as i32, SET_MASTER, 0);
+        // (a program that did not ask here has it: it is for that one to let go)
+        if r < 0 { eprintln!("tnu-logind: another program has the display of {}: {}", path, sys::strerror(r)); }
+    }
+    fd
 }
 
 fn user_name(uid: u32) -> String {
@@ -559,19 +581,27 @@ fn handle(bus: &mut Bus, st: &mut State, m: &Msg) {
         }
         // ---- Session
         ("org.freedesktop.login1.Session", "TakeControl") => {
+            let uid = bus.uid_of(&m.sender).filter(|u| *u != 0);
+            // the cards are for the new user before the display is let go
+            cards_to(st, uid);
             if !st.controller.is_empty() && st.controller != m.sender {
                 // the previous controller went away without telling us (or
                 // force): hand control over, like logind with force=true. One
                 // that still runs, the greeter, hears that it shows nothing now.
                 let old = core::mem::take(&mut st.controller);
-                for (maj, min) in take_back(st, |_, _| true) {
-                    let mut w = W::new(); w.u(maj); w.u(min); w.s("gone");
+                for d in core::mem::take(&mut st.devices) {
+                    if d.waiting { st.devices.push(d); continue; }
+                    if is_card(d.major, d.minor) {
+                        // The display waits here until the next one asks for it. (If
+                        // it were free, the first to open the card would have it.)
+                        let fd = device_path(d.major, d.minor).map_or(-1, |p| open_device(&p, true, d.fd));
+                        if fd >= 0 { st.devices.push(Given { fd: fd as i32, waiting: true, ..d }); }
+                    }
+                    let mut w = W::new(); w.u(d.major); w.u(d.minor); w.s("gone");
                     bus.signal_to(&old, SESSION, "org.freedesktop.login1.Session", "PauseDevice", "uus", &w.b);
                 }
             }
             st.controller = m.sender.clone();
-            let uid = bus.uid_of(&m.sender).filter(|u| *u != 0);
-            cards_to(st, uid);
             bus.reply(m, "", &[], None);
         }
         ("org.freedesktop.login1.Session", "ReleaseControl") => {
@@ -583,18 +613,15 @@ fn handle(bus: &mut Bus, st: &mut State, m: &Msg) {
             let mut r = R { b: &m.body, p: 0 };
             let (maj, min) = (r.u().unwrap_or(0), r.u().unwrap_or(0));
             let Some(p) = device_path(maj, min) else { bus.error(m, "org.freedesktop.login1.DeviceNotFound", &format!("no device {}:{}", maj, min)); return; };
-            take_back(st, |a, b| (a, b) == (maj, min));
-            let fd = sys::open(&p, 2 | 0o4000 | 0o2000000, 0); // O_RDWR | O_NONBLOCK | O_CLOEXEC
-            if fd < 0 { bus.error(m, "org.freedesktop.DBus.Error.AccessDenied", &format!("cannot open {}: {}", p, sys::strerror(fd))); return; }
-            let mut w = W::new(); w.u(0); w.bool(false);
-            let card = maj == 226 && min < 128;
+            let card = is_card(maj, min);
             // (its node may be newer than the control)
             if card { let u = st.cards_of; cards_to(st, u); }
-            // (fails if a program that did not ask here has the display: then
-            // it is for that one to let go, and SET_MASTER may be tried again)
-            if card { sys::ioctl(fd as i32, SET_MASTER, 0); }
+            let before = st.devices.iter().position(|d| (d.major, d.minor) == (maj, min)).map(|i| st.devices.swap_remove(i));
+            let fd = match before { Some(d) if d.waiting => d.fd as i64, d => open_device(&p, card, d.map_or(-1, |d| d.fd)) };
+            if fd < 0 { bus.error(m, "org.freedesktop.DBus.Error.AccessDenied", &format!("cannot open {}: {}", p, sys::strerror(fd))); return; }
+            let mut w = W::new(); w.u(0); w.bool(false);
             bus.reply(m, "hb", &w.b, Some(fd as i32));
-            st.devices.push((maj, min, if card { fd as i32 } else { sys::close(fd as i32); -1 }));
+            st.devices.push(Given { major: maj, minor: min, fd: if card { fd as i32 } else { sys::close(fd as i32); -1 }, waiting: false });
         }
         ("org.freedesktop.login1.Session", "ReleaseDevice") => {
             let mut r = R { b: &m.body, p: 0 };

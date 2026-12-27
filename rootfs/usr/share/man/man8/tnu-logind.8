@@ -1,5 +1,5 @@
 .\" FreeTNU manual page. BSD 2-Clause license, see LICENSE in the source tree.
-.Dd December 27, 2026
+.Dd December 28, 2026
 .Dt TNU-LOGIND 8
 .Os
 .Sh NAME
@@ -165,6 +165,10 @@ signal
 with the reason
 .Ql gone
 for each of its devices.
+.Nm
+keeps the display itself until the new controller asks for the card with
+.Li TakeDevice ,
+so that no third program gets it in between.
 While it has control, the user it runs as may open the graphics cards
 .Pq Pa /dev/dri/card Ns Ar N ,
 which otherwise only root and the group
@@ -401,6 +405,10 @@ descriptors.
 .It "tnu-logind: cannot own org.freedesktop.login1 (missing bus policy?)"
 .It "tnu-logind: org.freedesktop.login1 is already owned"
 Another login service runs.
+.It "tnu-logind: another program has the display of PATH: REASON"
+A program that opened the card without asking here is its DRM master.
+The controller has got its descriptor, but cannot change the picture with it
+until that program lets go.
 .It "tnu-logind: the system bus went away"
 .It "tnu-logind: suspend failed"
 The kernel refused the write to

@@ -104,6 +104,8 @@ static void next(struct msg *m)
         return;
     }
 }
+/* looks around while tnu-logind has asked something and waits */
+static void (*meanwhile)(void);
 /* a call from the compositor `from`; signals that come before the answer go to `*s` */
 static struct msg call(const char *from, const char *member, const char *types, struct buf *body, struct msg *s)
 {
@@ -115,6 +117,7 @@ static struct msg call(const char *from, const char *member, const char *types, 
         if (m.reply_to == id) return m;
         if (strcmp(m.member, "GetConnectionUnixUser") == 0) {   // ":1.1" is user 1001, ...
             struct buf b = { .n = 0 };
+            if (meanwhile) meanwhile();
             u32(&b, 1000 + m.body[7] - '0');
             send_msg(2, "org.freedesktop.DBus", NULL, NULL, NULL, m.serial, "u", &b);
             continue;
@@ -148,6 +151,21 @@ static int show(int fd, struct screen *s)
     return ioctl(fd, DRM_IOCTL_MODE_SETCRTC, &c);
 }
 static uint32_t shown(int fd, struct screen *s) { struct drm_mode_crtc c = { .crtc_id = s->crtc }; return ioctl(fd, DRM_IOCTL_MODE_GETCRTC, &c) < 0 ? 0 : c.fb_id; }
+
+/* a program that is no compositor of a session, in the group video: does it get
+ * the display by opening the card at the right moment? */
+static int grab(void)
+{
+    struct screen x;
+    int f = open("/dev/dri/card0", O_RDWR | O_CLOEXEC);
+    int r = f >= 0 && prepare(f, &x) == 0 && show(f, &x) == 0;
+    close(f);
+    return r;
+}
+static struct screen g;
+static int greeter;
+/* the greeter has the display until its successor is known */
+static void still(void) { CHECK(!grab()); CHECK(show(greeter, &g) == 0); }
 
 /* may a user who is in no group open the card itself? KWin does, beside TakeDevice */
 static int may_open(uid_t uid)
@@ -200,32 +218,41 @@ int main(void)
     talk();
 
     // the greeter
-    struct screen g, u, v;
+    struct screen u = { 0 }, v = { 0 };
     CHECK(may_open(1001) == 0);
     struct msg s, m = control(":1.1", &s);
     CHECK(m.kind == 2);
     CHECK(may_open(1001) == 1 && may_open(1002) == 0);
     m = device(":1.1", "TakeDevice", 226, 0);
-    int greeter = m.fd;
+    greeter = m.fd;
     CHECK(m.kind == 2 && greeter >= 0);
     CHECK(prepare(greeter, &g) == 0 && show(greeter, &g) == 0 && shown(greeter, &g) == g.fb);
     m = device(":1.2", "TakeDevice", 226, 0);
     CHECK(m.kind == 3 && m.fd < 0);                 // it has no control
 
     // the user's compositor, while the greeter still has its picture up
+    meanwhile = still;
     m = control(":1.2", &s);
+    meanwhile = NULL;
     CHECK(m.kind == 2);
     CHECK(may_open(1001) == 0 && may_open(1002) == 1);
+    CHECK(!grab());                                 // it waits for the one in control
     uint32_t dev[2]; memcpy(dev, s.body, sizeof dev);
     CHECK(strcmp(s.member, "PauseDevice") == 0 && strcmp(s.to, ":1.1") == 0 && dev[0] == 226 && dev[1] == 0 && strcmp(s.body + 12, "gone") == 0);
     FAILS(show(greeter, &g), EACCES);
     m = device(":1.2", "TakeDevice", 226, 0);
     int user = m.fd;
-    CHECK(m.kind == 2 && user >= 0 && user != greeter);
+    CHECK(m.kind == 2 && user >= 0 && user != greeter && !grab());
     CHECK(prepare(user, &u) == 0 && show(user, &u) == 0 && shown(user, &u) == u.fb);
     FAILS(show(greeter, &g), EACCES);
     close(greeter);
     CHECK(shown(user, &u) == u.fb && show(user, &u) == 0);
+
+    // asked for once more: the display goes to the new descriptor
+    m = device(":1.2", "TakeDevice", 226, 0);
+    CHECK(m.kind == 2 && m.fd >= 0 && prepare(m.fd, &v) == 0 && show(m.fd, &v) == 0);
+    FAILS(show(user, &u), EACCES);
+    close(user); user = m.fd; u = v;
 
     // given back and taken once more, as after a restart of the compositor
     m = device(":1.1", "ReleaseDevice", 226, 0);
@@ -246,6 +273,15 @@ int main(void)
     FAILS(show(again, &v), EACCES);
     m = device(":1.3", "TakeDevice", 226, 0);
     CHECK(m.kind == 2 && m.fd >= 0 && prepare(m.fd, &g) == 0 && show(m.fd, &g) == 0);
+    // one that takes control and goes without asking for the card leaves it free
+    m = control(":1.4", &s);
+    CHECK(m.kind == 2 && strcmp(s.to, ":1.3") == 0 && !grab());
+    m = control(":1.5", &s);
+    CHECK(m.kind == 2 && s.member[0] == 0 && !grab());
+    m = call(":1.5", "ReleaseControl", "", NULL, NULL);
+    CHECK(m.kind == 2 && grab());
+    m = control(":1.3", &s);
+    CHECK(m.kind == 2 && may_open(1003) == 1);
     m = call(":1.3", "ReleaseControl", "", NULL, NULL);
     CHECK(m.kind == 2 && may_open(1003) == 0);
     struct stat t;
