@@ -172,6 +172,7 @@ pub fn umount(vol: u16) {
     drop(vols);
     if let Err(e) = sync_vol(&mut v) { crate::klog!("\x1b[31mumount: {}: {}\x1b[0m", v.target, e); }
     if let Backend::Disk(d) = &v.be { d.close(); }
+    super::room::forget(vol);
     block::flush(v.dev);
 }
 
@@ -235,9 +236,12 @@ pub fn device_gone(devs: &[usize]) {
 
 /// Write back one volume: a mount of it is gone, and its user may pull the
 /// disk out now, whoever else still has it mounted.
-pub fn flush(vol: u16) {
+pub fn flush(vol: u16) -> i64 {
     let mut vols = VOLS.lock();
-    if let Some(v) = vols.iter_mut().find(|v| v.id == vol) { write_back(v); settle(v); }
+    let Some(v) = vols.iter_mut().find(|v| v.id == vol) else { return 0 };
+    let r = write_back(v);
+    settle(v);
+    r
 }
 
 /// Nothing is left in the journal: any system reads the disk as it is.
@@ -246,14 +250,15 @@ fn settle(v: &Vol) {
     if let Backend::Disk(d) = &v.be { if !d.read_only() { d.settle(); } }
 }
 
-fn write_back(v: &mut Vol) {
-    if v.broken || v.opts.ro { return; }
+fn write_back(v: &mut Vol) -> i64 {
+    if v.broken { return -5; }
+    if v.opts.ro { return 0; }
     match sync_vol(v) {
-        Ok(true) => { block::flush(v.dev); }
-        Ok(false) => {}
+        Ok(true) => { block::flush(v.dev); 0 }
+        Ok(false) => 0,
         // (room can be made: it is tried again)
-        Err("no space left") => {}
-        Err(e) => { v.broken = true; crate::klog!("\x1b[31m{}: cannot write the volume ({}); further changes stay in memory\x1b[0m", v.target, e); }
+        Err("no space left") => -28,
+        Err(e) => { v.broken = true; crate::klog!("\x1b[31m{}: cannot write the volume ({}); further changes stay in memory\x1b[0m", v.target, e); -5 }
     }
 }
 
@@ -277,11 +282,11 @@ pub fn sync_gently() {
 }
 
 /// fsync of a file on such a disk.
-pub fn flush_gently(vol: u16) {
+pub fn flush_gently(vol: u16) -> i64 {
     // (a name of its own: in the head of the `if let` the lock would be held to its end)
     let dev = VOLS.lock().iter().find(|v| v.id == vol && !v.broken && !v.opts.ro && matches!(v.be, Backend::Fat(_))).map(|v| v.dev);
     if let Some(dev) = dev { contents(vol, dev); block::rest(); }
-    flush(vol);
+    flush(vol)
 }
 
 /// Write what is new in the files of a FAT volume, in pieces, with others at
@@ -375,6 +380,11 @@ pub fn statfs(vol: u16) -> Option<(i64, u64, u64, u64, u64, u64)> {
         Backend::Fat(f) => Some((if f.is_ex() { 0x2011_BAB0 } else { 0x4d44 }, f.cs as u64, f.clusters as u64, f.free as u64, 0, 0)),
         Backend::Disk(d) => { let x = d.space(); Some((d.magic(), x.bs, x.blocks, x.free, x.inodes, x.free_inodes)) }
     }
+}
+
+/// The largest file it can hold.
+pub fn largest(vol: u16) -> u64 {
+    if VOLS.lock().iter().any(|v| v.id == vol && matches!(&v.be, Backend::Fat(f) if !f.is_ex())) { u32::MAX as u64 } else { i64::MAX as u64 }
 }
 
 // ------------------------------------------------------------ loading

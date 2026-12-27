@@ -514,6 +514,8 @@ pub fn create_in(dir: &Arc<Node>, name: &str, kind: Kind, mode: u32, uid: u32, g
         if crate::fs::volume::read_only(dvol) { return Err(-30); } // EROFS
         if !crate::fs::volume::allows(dvol, &kind) { return Err(-1); } // EPERM: FAT has no symlinks or device nodes
     }
+    let on_disk = dir.inner.lock().on_disk;
+    if kind.keeps(dvol) && !crate::fs::room::one_more(dvol, on_disk, matches!(kind, Kind::Dir(_))) { return Err(-28); }
     let node = Node::new(kind, mode, uid, gid);
     node.inner.lock().vol = dvol;
     let mut g = dir.inner.lock();

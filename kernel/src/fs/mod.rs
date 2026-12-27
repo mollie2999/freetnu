@@ -17,5 +17,6 @@ pub mod lzo;
 pub mod reader;
 pub mod xfs;
 pub mod diskroot;
+pub mod room;
 pub mod anonfd;
 pub mod devfile;

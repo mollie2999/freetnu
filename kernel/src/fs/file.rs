@@ -486,10 +486,15 @@ fn write_file(f: &FileRef, data: &[u8]) -> Io {
             super::vfs::ensure(node);
             super::vfs::written(node);
             let most = crate::proc::with_current(|p| p.limits[1].0);
+            let mut data = data;
+            // what still fits on the disk is written
+            if !data.is_empty() {
+                let at = if flags & O_APPEND != 0 { None } else { Some(cur as u64) };
+                match super::room::grow(node, at, data.len() as u64) { Ok(0) => return Io::Done(-28), Ok(n) => data = &data[..n as usize], Err(e) => return Io::Done(e) }
+            }
             let mut g = node.inner.lock();
             if !g.loaded { return Io::Done(-5); }
             // what still fits below the limit is written
-            let mut data = data;
             if most != u64::MAX && !data.is_empty() {
                 let size = match &g.kind { Kind::File(d) => Some(d.len()), Kind::Shm(o) => Some(o.size() as usize), _ => None };
                 if let Some(size) = size {

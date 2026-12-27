@@ -835,7 +835,7 @@ fn sys_fsync(tf: &mut TrapFrame, f: &file::FileRef) -> i64 {
     if let Some(b) = blk { return if crate::drivers::block::settle(b) { 0 } else { -5 }; }
     if on_disk { return save(tf, Some(&n)).unwrap_or(0); }
     if vol == crate::fs::overlay::OVERLAY { return crate::fs::persist::sync(false); }
-    if vol != 0 { if crate::kthread::can_sleep() { crate::fs::volume::flush_gently(vol); } else { crate::fs::volume::flush(vol); } }
+    if vol != 0 { return if crate::kthread::can_sleep() { crate::fs::volume::flush_gently(vol) } else { crate::fs::volume::flush(vol) }; }
     0
 }
 
@@ -856,6 +856,10 @@ fn truncate_node(n: &Node, len: i64) -> i64 {
     if len == 0 { n.inner.lock().loaded = true; } else { vfs::ensure(n); }
     let size = match &n.inner.lock().kind { Kind::File(d) => d.len() as i64, Kind::Shm(o) => o.size() as i64, _ => i64::MAX };
     if len > size && file::too_large(len as u64) { return -27; }
+    // (where there are holes they take nothing yet)
+    let (vol, holes) = { let g = n.inner.lock(); (g.vol, g.on_disk) };
+    if len > size && vol != 0 && !holes && len as u64 > crate::fs::volume::largest(vol) { return -27; }
+    if len > size && vol != 0 && !holes { match crate::fs::room::grow(n, None, (len - size) as u64) { Ok(l) if l == (len - size) as u64 => {} Ok(_) => return -28, Err(e) => return e } }
     let mut g = n.inner.lock();
     if !crate::fs::volume::unpage(&mut g) { return -12; }
     match &mut g.kind {
@@ -892,7 +896,8 @@ fn sys_fallocate(fd: u64, mode: u32, off: i64, len: i64) -> i64 {
     if mode & 1 != 0 { return 0; }
     let end = off.saturating_add(len);
     let cur = match &n.inner.lock().kind { Kind::File(d) => d.len() as i64, Kind::Shm(o) => o.size() as i64, Kind::Dir(_) => return EISDIR, _ => return -19 };
-    if end > cur { truncate_node(&n, end) } else { 0 }
+    if end <= cur { return 0; }
+    match crate::fs::room::grow(&n, None, (end - cur) as u64) { Ok(l) if l == (end - cur) as u64 => truncate_node(&n, end), Ok(_) => -28, Err(e) => e }
 }
 
 fn sys_ftruncate(fd: u64, len: i64) -> i64 {

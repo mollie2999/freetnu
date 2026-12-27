@@ -258,7 +258,7 @@ pub fn sys_umount(tgt: u64, flags: u64) -> i64 {
     // mount, below if a namespace still has it
     mount::service();
     match r {
-        Ok(vols) => { for v in vols { volume::flush(v); } 0 }
+        Ok(vols) => { for v in vols { let _ = volume::flush(v); } 0 }
         Err(e) => e,
     }
 }
