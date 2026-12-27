@@ -12,8 +12,9 @@
  *   otp=1        the board's data are in the chip's fuses, there is no SPROM
  *   align=1      the rings must lie on 4 or 8 KB
  *   irq=0        no interrupt ever arrives
- *   loss=N       every Nth frame of the station is not heard
+ *   loss=N       every Nth frame in an aggregate is not heard (one that goes alone the microcode repeats by itself)
  *   air=N        the air carries N Mbit/s (0: a frame takes no time): only then do frames gather into aggregates
+ *   runts=1      with every beacon comes what is no frame: 0 to 40 bytes of anything
  *   log=1        what the driver does, on stderr; what it does wrong is always told, as "brcm: ERROR"
  */
 #include "qemu/osdep.h"
@@ -66,7 +67,7 @@ struct Brcm {
     NICState *nic;
     NICConf conf;
     char *ssid, *pass;
-    uint32_t chip, otp, align, irq, loss, air, log, top;
+    uint32_t chip, otp, align, irq, loss, air, runts, log, top, runt;
     /* the backplane */
     uint32_t erom[64], cc[0x400], pcie[0x400], ioctl[CORES], reset[CORES];
     uint32_t pmu[3][16], ind[0x400];
@@ -182,9 +183,10 @@ static void ccmp(const uint8_t k[16], const uint8_t *h, int hn, uint64_t pn, uin
 static uint32_t tsf(Brcm *s) { return qemu_clock_get_us(QEMU_CLOCK_VIRTUAL) - s->tsf_base; }
 
 /* Is it for us? The match registers hold our address and that of our network. */
-static bool wanted(Brcm *s, const uint8_t *f)
+static bool wanted(Brcm *s, const uint8_t *f, int n)
 {
     uint8_t me[6], bss[6];
+    if (n < 24 || f[3] == 0xee) { return true; }
     for (int i = 0; i < 3; i++) { stw_le_p(me + 2 * i, s->rcm[i]); stw_le_p(bss + 2 * i, s->rcm[3 + i]); }
     if (s->ctl & PROMISC) { return true; }
     if (!(f[4] & 1)) { return !memcmp(f + 4, me, 6); }
@@ -219,7 +221,7 @@ static void rx_flush(Brcm *s)
         if (g->at > qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL)) { timer_mod_ns(s->here_by, g->at); break; }    /* (nobody answers in no time) */
         g_queue_pop_head(&s->out);
         if (g->data && s->dozes) { g_queue_push_tail(&s->out, g); if (!later) { later = g; } continue; }
-        if ((shm(s, 0xa0) & 0xff) != g->chan || !wanted(s, f)) { if (s->log > 1) { SAY(s, "not received: %02x for channel %d (on %d), address %04x %04x %04x", f[0], g->chan, shm(s, 0xa0) & 0xff, s->rcm[0], s->rcm[1], s->rcm[2]); } g_free(g->b); g_free(g); continue; }
+        if ((shm(s, 0xa0) & 0xff) != g->chan || !wanted(s, f, fn)) { if (s->log > 1) { SAY(s, "not received: %02x for channel %d (on %d), address %04x %04x %04x", f[0], g->chan, shm(s, 0xa0) & 0xff, s->rcm[0], s->rcm[1], s->rcm[2]); } g_free(g->b); g_free(g); continue; }
         if (!descriptor(s, &s->rx, "receive ring", &at, &n, &fl)) { s->rx.ctl &= ~1u; g_free(g->b); g_free(g); break; }
         if (off < 24) { ERR(s, "receive offset %d", off); }
         pad = f[0] == 0x88 ? 2 : 0;
@@ -244,7 +246,7 @@ static void air(Brcm *s, Ap *a, const uint8_t *f, int n, bool data)
     Msg *g;
     if (g_queue_get_length(&s->out) > 600) { return; }
     g = g_new0(Msg, 1);
-    g->chan = a->chan; g->n = n; g->b = g_memdup2(f, n); g->data = data;
+    g->chan = a->chan; g->n = n; g->b = g_memdup2(f, MAX(n, 32)); g->data = data;
     g->at = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 200000;
     g_queue_push_tail(&s->out, g);
     qemu_bh_schedule(s->bh);
@@ -289,6 +291,11 @@ static void beacon_step(void *o)
     timer_mod(s->beacons, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 102);
     if (!mac_on(s)) { return; }
     for (int i = 0; i < 2; i++) { if ((shm(s, 0xa0) & 0xff) == s->ap[i].chan) { beacon(s, &s->ap[i], 0x80); } }
+    for (int i = 0; s->runts && i < 8; i++, s->runt++) {
+        static const uint8_t kinds[] = { 0x88, 0x08, 0x80, 0x84, 0xb4, 0xd0, 0x98, 0x50 };
+        uint8_t b[64]; memset(b, s->runt * 37, sizeof(b)); b[0] = kinds[s->runt / 41 % 8]; b[1] = s->runt / 328 & 0xff; b[3] = 0xee;
+        Ap a = { .chan = shm(s, 0xa0) & 0xff }; air(s, &a, b, s->runt % 41, false);
+    }
     mi(s, MI_TBTT);
 }
 /* An Ethernet frame for the station. */
@@ -386,7 +393,7 @@ static void sent_mgmt(Brcm *s, const uint8_t *f, int n)
     case 0x00: case 0x20:
         if (!s->authed || a != s->on) { ERR(s, "association without authentication"); return; }
         if (a->wpa && !memmem(f, n, rsn, 8)) { ERR(s, "association without RSN"); }
-        s->wmm = memmem(f, n, "\x00\x50\xf2\x02", 4) != NULL;
+        s->top = 0; s->wmm = memmem(f, n, "\x00\x50\xf2\x02", 4) != NULL;
         { const uint8_t *h = memmem(f + 28, n - 28, "\x2d\x1a", 2); SAY(s, "associates%s%s, aggregates of up to %d bytes", s->wmm ? ", WMM" : "", h ? ", HT" : "", h ? 8192 << (h[4] & 3) : 0); }
         stw_le_p(b, a->wpa ? 0x11 : 1); stw_le_p(b + 4, 0xc001);
         s->assoc = true; mgmt(s, a, f[0] + 0x10, b, 6 + ies(a, b + 6, false));
@@ -469,7 +476,7 @@ static void transmit(Brcm *s, int fifo)
         if (ok) {
             seq = lduw_le_p(f + 22) >> 4;
             ours = !memcmp(f + 4, s->ap[0].bssid, 6) || !memcmp(f + 4, s->ap[1].bssid, 6);
-            heard = !s->loss || !ours || ++s->sent % s->loss;
+            heard = !s->loss || !ours || !agg || ++s->sent % s->loss;
             if (!heard) { s->lost++; }
             if (agg) { if (((s->top - seq) & 0xfff) < 0x800 && s->top) { s->resent++; } else { s->top = seq; } }
             if (agg && ((seq - start) & 0xfff) >= 64) { ERR(s, "an aggregate from %d to %d", start, seq); heard = false; }
@@ -894,7 +901,7 @@ static const Property brcm_props[] = {
     DEFINE_NIC_PROPERTIES(Brcm, conf),
     DEFINE_PROP_STRING("ssid", Brcm, ssid), DEFINE_PROP_STRING("pass", Brcm, pass),
     DEFINE_PROP_UINT32("chip", Brcm, chip, 4313), DEFINE_PROP_UINT32("otp", Brcm, otp, 0), DEFINE_PROP_UINT32("align", Brcm, align, 0),
-    DEFINE_PROP_UINT32("irq", Brcm, irq, 1), DEFINE_PROP_UINT32("loss", Brcm, loss, 0), DEFINE_PROP_UINT32("air", Brcm, air, 0), DEFINE_PROP_UINT32("log", Brcm, log, 0),
+    DEFINE_PROP_UINT32("irq", Brcm, irq, 1), DEFINE_PROP_UINT32("loss", Brcm, loss, 0), DEFINE_PROP_UINT32("air", Brcm, air, 0), DEFINE_PROP_UINT32("runts", Brcm, runts, 0), DEFINE_PROP_UINT32("log", Brcm, log, 0),
 };
 static void brcm_class(ObjectClass *c, const void *d)
 {
