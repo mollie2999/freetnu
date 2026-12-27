@@ -75,17 +75,46 @@ pub fn cksum(a: &[String]) -> i32 {
     let o = opts(a, "");
     let mut t = [0u32; 256];
     for (i, e) in t.iter_mut().enumerate() { let mut c = (i as u32) << 24; for _ in 0..8 { c = if c >> 31 != 0 { (c << 1) ^ 0x04C11DB7 } else { c << 1 }; } *e = c; }
-    for_inputs("cksum", &o.rest, |n, d| {
-        let mut c = 0u32;
+    each("cksum", &o.rest, |n, d| {
+        let (mut c, mut all) = (0u32, 0u64);
         let mut add = |b: u8| c = (c << 8) ^ t[((c >> 24) as u8 ^ b) as usize];
-        for b in &d { add(*b); }
-        let mut l = d.len();
+        d.all(|b| { all += b.len() as u64; for b in b { add(*b); } })?;
+        let mut l = all;
         while l > 0 { add(l as u8); l >>= 8; }
-        println!("{} {}{}", !c, d.len(), if n == "-" && o.rest.is_empty() { String::new() } else { format!(" {}", n) });
+        println!("{} {}{}", !c, all, if n == "-" && o.rest.is_empty() { String::new() } else { format!(" {}", n) });
+        Ok(())
     })
 }
 
-fn md5(d: &[u8]) -> Vec<u8> {
+/// A file (or what comes in), read a piece at a time: it may be larger than memory.
+pub struct Pieces { fd: i32, buf: Vec<u8> }
+impl Pieces {
+    pub fn open(p: &str) -> Result<Pieces, i64> {
+        let fd = if p == "-" { 0 } else { if fs::is_dir(p) { return Err(-21); } match sys::open(p, sys::O_RDONLY, 0) { r if r < 0 => return Err(r), r => r as i32 } };
+        Ok(Pieces { fd, buf: vec![0; 128 << 10] })
+    }
+    /// The next piece. All but the last are of the same size, a multiple of 128; empty at the end.
+    pub fn next(&mut self) -> Result<&[u8], i64> {
+        let mut n = 0;
+        while n < self.buf.len() { match sys::read(self.fd, &mut self.buf[n..]) { -4 => {} 0 => break, k if k < 0 => return Err(k), k => n += k as usize } }
+        Ok(&self.buf[..n])
+    }
+    /// What is there now, `most` bytes at the most; empty at the end.
+    pub fn some(&mut self, most: usize) -> Result<&[u8], i64> {
+        let k = most.min(self.buf.len());
+        loop { match sys::read(self.fd, &mut self.buf[..k]) { -4 => {} n if n < 0 => return Err(n), n => return Ok(&self.buf[..n as usize]) } }
+    }
+    pub fn all(&mut self, mut f: impl FnMut(&[u8])) -> Result<(), i64> { loop { let b = self.next()?; if b.is_empty() { return Ok(()); } f(b); } }
+}
+impl Drop for Pieces { fn drop(&mut self) { if self.fd > 0 { sys::close(self.fd); } } }
+pub fn each(cmd: &str, files: &[String], mut f: impl FnMut(&str, &mut Pieces) -> Result<(), i64>) -> i32 {
+    let one = [String::from("-")];
+    let mut st = 0;
+    for p in if files.is_empty() { &one[..] } else { files } { if let Err(e) = Pieces::open(p).and_then(|mut d| f(p, &mut d)) { st = err(cmd, p, e); } }
+    st
+}
+
+fn md5(d: &mut Pieces) -> Result<Vec<u8>, i64> {
     const S: [[u32; 4]; 4] = [[7, 12, 17, 22], [5, 9, 14, 20], [4, 11, 16, 23], [6, 10, 15, 21]];
     let k: Vec<u32> = (0..64).map(|i| (libm::fabs(libm::sin(i as f64 + 1.0)) * 4294967296.0) as u32).collect();
     let mut h = [0x67452301u32, 0xefcdab89, 0x98badcfe, 0x10325476];
@@ -98,10 +127,10 @@ fn md5(d: &[u8]) -> Vec<u8> {
             (a, e, c, b) = (e, c, b, r);
         }
         for (h, v) in h.iter_mut().zip([a, b, c, e]) { *h = h.wrapping_add(v); }
-    });
-    h.iter().flat_map(|x| x.to_le_bytes()).collect()
+    })?;
+    Ok(h.iter().flat_map(|x| x.to_le_bytes()).collect())
 }
-fn sha1(d: &[u8]) -> Vec<u8> {
+fn sha1(d: &mut Pieces) -> Result<Vec<u8>, i64> {
     let mut h = [0x67452301u32, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0];
     blocks(d, true, |m| {
         let mut w: Vec<u32> = m.chunks(4).map(|c| u32::from_be_bytes(c.try_into().unwrap())).collect();
@@ -113,36 +142,45 @@ fn sha1(d: &[u8]) -> Vec<u8> {
             (g, e, c, b, a) = (e, c, b.rotate_left(30), a, t);
         }
         for (h, v) in h.iter_mut().zip([a, b, c, e, g]) { *h = h.wrapping_add(v); }
-    });
-    h.iter().flat_map(|x| x.to_be_bytes()).collect()
+    })?;
+    Ok(h.iter().flat_map(|x| x.to_be_bytes()).collect())
 }
-fn blocks(d: &[u8], big: bool, mut f: impl FnMut(&[u8])) {
-    let full = d.len() / 64 * 64;
-    for m in d[..full].chunks(64) { f(m); }
-    let mut t = d[full..].to_vec();
+fn blocks(d: &mut Pieces, big: bool, mut f: impl FnMut(&[u8])) -> Result<(), i64> {
+    let (mut all, mut t) = (0u64, Vec::new());
+    d.all(|b| {
+        all += b.len() as u64;
+        let c = b.chunks_exact(64);
+        t = c.remainder().to_vec();
+        for m in c { f(m); }
+    })?;
     t.push(0x80);
     while t.len() % 64 != 56 { t.push(0); }
-    let n = d.len() as u64 * 8;
+    let n = all * 8;
     t.extend(if big { n.to_be_bytes() } else { n.to_le_bytes() });
     for m in t.chunks(64) { f(m); }
+    Ok(())
 }
 /// md5sum, sha1sum, sha256sum, sha512sum, b2sum's place is empty.
 pub fn sums(a: &[String]) -> i32 {
     let name = fs::basename(&a[0]).to_string();
-    let hash = |d: &[u8]| -> String {
+    let hash = |d: &mut Pieces| -> Result<String, i64> {
         use sha2::Digest;
-        let v: Vec<u8> = match name.as_str() { "md5sum" => md5(d), "sha1sum" => sha1(d), "sha512sum" => sha2::Sha512::digest(d).to_vec(), _ => tnu::sha256::digest(d).to_vec() };
-        v.iter().map(|b| format!("{:02x}", b)).collect()
+        let v: Vec<u8> = match name.as_str() {
+            "md5sum" => md5(d)?, "sha1sum" => sha1(d)?,
+            "sha512sum" => { let mut h = sha2::Sha512::new(); d.all(|b| h.update(b))?; h.finalize().to_vec() }
+            _ => { let mut h = tnu::sha256::Sha256::new(); d.all(|b| h.update(b))?; h.finish().to_vec() }
+        };
+        Ok(v.iter().map(|b| format!("{:02x}", b)).collect())
     };
     let o = opts(a, "");
-    if !(o.has('c') || o.lng("check")) { return for_inputs(&name, &o.rest, |n, d| println!("{}  {}", hash(&d), n)); }
+    if !(o.has('c') || o.lng("check")) { return each(&name, &o.rest, |n, d| { println!("{}  {}", hash(d)?, n); Ok(()) }); }
     let quiet = o.lng("quiet") || o.lng("status");
     let (mut bad, mut seen) = (0, 0);
     let st = for_inputs(&name, &o.rest, |_, d| for l in String::from_utf8_lossy(&d).lines() {
         let Some((h, f)) = l.split_once(' ') else { continue };
         let f = f.strip_prefix(' ').or(f.strip_prefix('*')).unwrap_or(f);
         seen += 1;
-        let r = match fs::read(f) { Ok(d) => if hash(&d).eq_ignore_ascii_case(h) { "OK" } else { "FAILED" }, Err(_) => "FAILED open or read" };
+        let r = match Pieces::open(f).and_then(|mut d| hash(&mut d)) { Ok(d) => if d.eq_ignore_ascii_case(h) { "OK" } else { "FAILED" }, Err(_) => "FAILED open or read" };
         if r != "OK" { bad += 1; }
         if !(quiet && r == "OK") && !o.lng("status") { println!("{}: {}", f, r); }
     });
@@ -158,8 +196,10 @@ pub fn od(a: &[String]) -> i32 {
     for (f, t) in [('c', "c"), ('b', "o1"), ('x', "x2"), ('d', "u2"), ('o', "o2")] { if o.has(f) { kinds.push(t.to_string()); } }
     if kinds.is_empty() { kinds.push(String::from("o2")); }
     let w = n('w').unwrap_or(16).max(1);
-    let mut all = Vec::new();
-    let st = for_inputs("od", &o.rest, |_, d| all.extend(d));
+    let mut all: Vec<u8> = Vec::new();
+    // (no more than is asked for: /dev/urandom has no end)
+    let most = n('N').map_or(usize::MAX, |k| k + n('j').unwrap_or(0));
+    let st = each("od", &o.rest, |_, d| { while all.len() < most { let b = d.some(most - all.len())?; if b.is_empty() { break; } all.extend(b); } Ok(()) });
     let skip = n('j').unwrap_or(0).min(all.len());
     let end = n('N').map_or(all.len(), |n| (skip + n).min(all.len()));
     let addr = |p: usize| match o.val('A').unwrap_or("o") { "n" => String::new(), "x" => format!("{:06x}", p), "d" => format!("{:07}", p), _ => format!("{:07o}", p) };

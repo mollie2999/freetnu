@@ -91,8 +91,10 @@ int main(int c, char **v) {
     again:
         n = 0;
         int fd = open("/tmp/fill", O_CREAT | O_WRONLY | O_TRUNC, 0600);
-        while (write(fd, b, sizeof b) == (long)sizeof b) n++;
-        int e = errno; close(fd); unlink("/tmp/fill");
+        /* (the last piece may go in part: the next one says why) */
+        long k, all = 0; while ((k = write(fd, b, sizeof b)) > 0) all += k;
+        n = all >> 20;
+        int e = k < 0 ? errno : 0; close(fd); unlink("/tmp/fill");
         if (!first) first = n;
         else if (n < first - first / 20) { printf("FILE-BAD memory lost: %ld MiB, then %ld\n", first, n); return 1; }
         if (e == ENOSPC && ++rounds < 5) goto again;

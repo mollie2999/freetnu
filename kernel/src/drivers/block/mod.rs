@@ -143,17 +143,22 @@ impl DiskEntry {
         if lba + (buf.len() / ss) as u64 > self.dev.sectors() || self.dev.read_only() { return false; }
         let most = if crate::mm::pmm::short() { FED } else { LINE };
         while self.bytes + buf.len() > most && !self.line.is_empty() { self.next(); }
-        self.bytes += buf.len();
         let max = self.dev.max_xfer();
-        match self.line.back_mut() {
-            Some(x) if x.lba + (x.data.len() / ss) as u64 == lba && x.data.len() + buf.len() <= max => { x.data.extend_from_slice(buf); x.last = self.wrote; }
+        let (n, last) = (buf.len(), self.wrote);
+        let kept = match self.line.back_mut() {
+            Some(x) if x.lba + (x.data.len() / ss) as u64 == lba && x.data.len() + n <= max => { let ok = x.data.try_reserve(n).is_ok(); if ok { x.data.extend_from_slice(buf); x.last = last; } ok }
             _ => {
-                let mut data = Vec::with_capacity(if buf.len() < max && buf.len() >= max / 8 { max } else { buf.len() });
-                data.extend_from_slice(buf);
-                self.line.push_back(Late { lba, data, first: self.wrote, last: self.wrote });
+                let mut data = Vec::new();
+                let ok = n < max && n >= max / 8 && data.try_reserve_exact(max).is_ok() || data.try_reserve_exact(n).is_ok();
+                if ok { data.extend_from_slice(buf); self.line.push_back(Late { lba, data, first: last, last }); }
+                ok
             }
-        }
-        true
+        };
+        if kept { self.bytes += n; return true; }
+        // no memory for a copy (this may be what makes room: pages that go to
+        // swap): all that waits begins, and then this
+        self.drain();
+        self.dev.begin_write(lba, buf)
     }
     /// Is something in the line for these sectors? The last such.
     fn waits(&self, lba: u64, sectors: u64) -> Option<usize> {

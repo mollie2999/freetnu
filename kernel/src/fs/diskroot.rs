@@ -282,7 +282,7 @@ fn far_too_much() -> bool { shm::DIRTY.load(Ordering::Relaxed) as u64 * 4096 > c
 pub fn reclaim_pages(max: usize) -> usize {
     let mut objs: Vec<(u64, Arc<ShmObj>)> = {
         let Some(l) = PAGED.try_lock() else { return 0 };
-        l.iter().filter_map(|w| w.upgrade()).map(|o| { let (_, used) = o.resident(); (used, o) }).collect()
+        l.iter().filter_map(|w| w.upgrade()).filter_map(|o| Some((o.last_used()?, o))).collect()
     };
     objs.sort_by_key(|(u, _)| *u);
     let mut freed = 0;
@@ -296,7 +296,7 @@ pub fn reclaim_pages(max: usize) -> usize {
 /// The same for what these control groups pay for. `hard`: what has changed is
 /// written first (nothing is held).
 pub fn reclaim_of(who: &[Arc<crate::cgroup::Data>], max: usize, hard: bool) -> usize {
-    let mut objs: Vec<(u64, Arc<ShmObj>)> = PAGED.lock().iter().filter_map(|w| w.upgrade()).filter(|o| o.paid_by(who)).map(|o| (o.resident().1, o)).collect();
+    let mut objs: Vec<(u64, Arc<ShmObj>)> = PAGED.lock().iter().filter_map(|w| w.upgrade()).filter(|o| o.paid_by(who)).filter_map(|o| Some((o.last_used()?, o))).collect();
     objs.sort_by_key(|(u, _)| *u);
     let mut freed = 0;
     for (_, o) in objs {
@@ -1061,7 +1061,8 @@ pub fn trim() {
 }
 
 /// Called with no locks held: shrink the caches while there is still some
-/// memory left, at most once a second.
+/// memory left, at most once a second (a fast disk fills all of it in less:
+/// where only the reserve is left, fifty times).
 pub fn relieve() {
     static LAST: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
     // what programs that ended still hold comes first (nothing is held here:
@@ -1070,7 +1071,7 @@ pub fn relieve() {
     if crate::mm::paging::take_out_of_memory() && crate::mm::pmm::short() { crate::proc::kill_largest(); }
     if !crate::mm::pmm::short() { return; }
     let now = crate::arch::pit::uptime_ms();
-    if now.saturating_sub(LAST.load(Ordering::Relaxed)) >= 1000 {
+    if now.saturating_sub(LAST.load(Ordering::Relaxed)) >= if crate::mm::pmm::available() < 256 { 20 } else { 1000 } {
         LAST.store(now, Ordering::Relaxed);
         // a few megabytes at a time, the oldest first, until it is enough
         let most = (crate::mm::pmm::stats().0 / 8 / 4096).max(1);

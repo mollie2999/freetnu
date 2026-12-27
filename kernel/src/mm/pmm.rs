@@ -166,6 +166,10 @@ fn set_free(f: u64, free: bool) -> bool {
 }
 /// Frames free above the reserve.
 pub fn available() -> u64 { locked(|p| p.free.saturating_sub(p.reserve)) }
+/// Frames there are for one block of `n` in the kernel's heap. One of a
+/// moderate size may go into the reserve (what writes to a disk needs such:
+/// that is how memory becomes free), but not to its end.
+pub fn for_block(n: usize) -> u64 { locked(|p| p.free.saturating_sub(if n <= 128 { p.reserve / 4 } else { p.reserve })) }
 /// Is the kernel's own memory running out? Programs that take more of it
 /// (mappings, open files, sockets) have to wait (syscall::must_wait).
 pub fn starving() -> bool { locked(|p| p.free < p.reserve / 4) }

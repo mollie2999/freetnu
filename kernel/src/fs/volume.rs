@@ -267,7 +267,7 @@ fn write_back(v: &mut Vol) -> i64 {
 pub fn sync_gently() {
     let t0 = crate::arch::pit::uptime_ms();
     // (somebody may be adding all the time: the rest at once, then)
-    while crate::arch::pit::uptime_ms() - t0 < 10_000 && (super::diskroot::fed() || super::diskroot::piece(None)) { block::nap(); }
+    while crate::arch::pit::uptime_ms() - t0 < 10_000 && (super::diskroot::fed() || super::diskroot::piece(None)) { block::nap(); super::diskroot::relieve(); }
     let l: Vec<(u16, Arc<super::diskroot::Disk>)> = VOLS.lock().iter().filter(|v| !v.broken && !v.opts.ro).filter_map(|v| match &v.be { Backend::Disk(d) if d.dirty() => Some((v.id, d.clone())), _ => None }).collect();
     for (id, d) in l {
         if d.write(super::diskroot::What::All) != 0 { continue; } // (`write_back` tries again, and tells)
