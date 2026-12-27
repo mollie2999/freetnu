@@ -132,8 +132,7 @@ of another) on the kernel's command line leaves one off for good.
 USB adapters that show a CD with their Windows driver first ("driver-free"
 adapters) are told to become network adapters.
 
-`brcmsmac` receives and sends on 20 MHz channels and has no Bluetooth coexistence, as on
-Linux: a BCM4313 beside a busy Bluetooth headset is slow.
+As on Linux, `brcmsmac` uses channels of 20 MHz only and has no power saving.
 
 Still without a driver: Broadcom BCM43142, 43227, 43228, 4352 and 4360,
 Realtek RTL8723BE, 8812AE, 8821AE and 8192EE, Marvell's Wi-Fi 5. Their drivers
