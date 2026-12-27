@@ -143,6 +143,26 @@ memory, the older and the newer way to hand in commands, page flips and a cursor
 Driver mistakes are printed as `nv: ERROR`. Newer cards need NVIDIA's firmware on
 the card, which nothing here simulates.
 
+The display of virtual machines (the `virtio_gpu` driver) is QEMU's own
+`virtio-vga` or `virtio-gpu-pci`; a host that also draws is simulated by
+`dev-testvgpu.c` (copied to `hw/misc/`, with `system_ss.add(files('dev-testvgpu.c'))`
+in its `meson.build`): `-vga none -device virtio-gpu-test-pci,id=vg,gl=on,hostmem=64M`
+takes contexts, resources, commands, blobs and mappings, draws nothing, and prints
+what a real host would not accept as `vgpu: ERROR`.
+
+- `tests/progs/virgltest.c` (`tests/qemu/virtgpu-test.txt`) asks the driver for all
+  it has, and for much that it must refuse.
+- `tests/qemu/virtgpu-faults.sh ISO` breaks the simulated host in every way it knows,
+  from the start and while a picture is shown: no answers, late ones, wrong ones, a
+  storm of changes. The machine has to live on, and to work again afterwards.
+- `tests/qemu/virtgpu-size.txt` with `vncsize.py` changes the size of the window,
+  `virtgpu-safe.txt` is `gfx=safe`, `sleep-often.txt` ten suspends in a row.
+- Real OpenGL needs a QEMU with virglrenderer (`-device virtio-vga-gl -display
+  egl-headless`) and Mesa in the guest: `tests/qemu/gldisk.py universev2/out OUT.img
+  --with build/test/progs/gl` makes a disk with both, on which `glcube` draws and
+  looks at what came out. `tests/qemu/vncsee.py` keeps what a viewer sees, with the
+  pointer; the monitor's `screendump` cannot.
+
 USB devices that fail have `dev-testkbd.c`, a keyboard whose first `fail=N`
 control transfers end in an error and whose every `ioerr=N`th or `stall=N`th
 report does too. It prints what its lamps show. `tests/qemu/usb.txt` puts

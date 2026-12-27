@@ -15,7 +15,7 @@ ARM: [FreeTNU on 64-bit ARM](arm64.md) has the command.
 | virtio-scsi | 1af4:1004, 1af4:1048 | disks as `/dev/sda`, `/dev/sdb`… (kind `SCSI` in `lsblk` and the installer) |
 | virtio-net | 1af4:1000, 1af4:1041 | `vtnet0`, `vtnet1`… |
 | virtio-rng | 1af4:1005, 1af4:1044 | feeds `/dev/urandom` and `getrandom()` |
-| virtio-gpu | 1af4:1050 | the screen, in 2D, where the firmware leaves no frame buffer: text consoles, `/dev/fb0`, `/dev/dri/card0` |
+| virtio-gpu | 1af4:1050 | the screen: text consoles, `/dev/fb0`, `/dev/dri/card0` with a hardware pointer; `/dev/dri/renderD128` (OpenGL) where the host draws |
 
 Each driver works with both PCI transports of the VirtIO specification:
 
@@ -131,9 +131,7 @@ disk boots whether it is attached as virtio-blk, virtio-scsi, SATA or NVMe.
   not supported (the live ISO itself boots from any CD drive: it is loaded
   into memory by the boot loader).
 - **virtio-net**: no offloads (checksum, TSO, GRO), one queue, MTU at most 1500.
-- **Not supported yet**: virtio-balloon, virtio-console, virtio-gpu (the
-  display is the firmware's framebuffer on the emulated VGA card, QEMU's
-  default), virtio-fs/9p, virtio-vsock, packed virtqueues, the
+- **Not supported yet**: virtio-balloon, virtio-console, virtio-fs/9p, virtio-vsock, packed virtqueues, the
   VirtIO MMIO transport (microVMs such as Firecracker), Xen and Hyper-V
   paravirtual devices, a guest agent, cloud-init.
 - **Confidential guests** (SEV, TDX) are not supported: the drivers assume

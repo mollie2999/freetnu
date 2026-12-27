@@ -24,6 +24,12 @@ FreeTNU's own code is under the BSD 2-Clause license (see `LICENSE`).
   and FreeBSD's copies). What they stand on there, `linuxwlan/core` and
   `linuxwlan/include`, is ours. They are separate images, loaded for cards that have
   no other driver.
+- **Graphics drivers written for Linux** (`kernel/compat/bsd/fromlinux`): `xe`
+  (© Intel Corporation), `nouveau` (© Red Hat Inc. and others) and `virtio` (virtio-gpu,
+  © 2015 Red Hat, Inc.) are Linux's files under the MIT licence, with their notices.
+  The headers of the virtio devices (`include/uapi/linux/virtio_*.h`) are under the
+  BSD 3-Clause licence, © IBM Corporation and others. `fromlinux/SYNC` lists all of
+  them and marks what is ours.
 - **iPhone hotspot** (`kernel/compat/bsd/freetnu/if_ipheth.c`): written for OpenBSD's
   interfaces after the protocol as FreeBSD's `if_ipheth.c` (BSD 2-Clause) and Linux's
   driver describe it. The file has the notices.

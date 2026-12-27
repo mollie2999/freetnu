@@ -399,8 +399,7 @@ away on the stick.
 
 ## 9. Tests
 
-No GPU of the three families exists here (QEMU under TCG on an ARM Mac; its
-virtio-gpu has no 3D). What can be shown, and how:
+No GPU of the three families exists here (QEMU under TCG on an ARM Mac). What can be shown, and how:
 
 | what | how | proves |
 |---|---|---|
@@ -410,6 +409,7 @@ virtio-gpu has no 3D). What can be shown, and how:
 | safe graphics, forced driver, missing or mismatched image | boot with `gfx=safe`, `gfx=i915` on a machine without the GPU, an image with a wrong build id | sections 1 and 6 |
 | DRM core, atomic KMS, GEM, PRIME, vblank, mode changes | `bochs.kmod`: a small KMS driver written here for QEMU's `bochs-display`/`VGA` (DISPI registers), on the unchanged core; `modetest`, weston, KWin + Plasma on it | everything above the drivers, and the loader |
 | a real driver's attach path | `radeon.kmod` on QEMU's `-device ati-vga,model=rv100` (PCI 1002:5159, an R100): to be tried; QEMU emulates little of the chip | TTM, I²C, interrupts of one real driver, as far as it gets |
+| virtio-gpu | everything, also with real OpenGL: section 15 | that driver, the DRM core, Mesa and KWin on it |
 | i915, amdgpu | nothing until the owner boots the laptop | "builds, links, attaches by PCI id in code" |
 
 ## 10. NVIDIA
@@ -578,3 +578,36 @@ reported.
 `tests/progs/i915test.c` has both cases (`busy`, `hang`): programs killed while
 the engine works for them, work of others beside a batch that does not end, and a
 batch that only a reset ends.
+
+## 15. virtio-gpu: virtual machines
+
+`virtio_gpu.kmod` is Linux's driver (MIT) on the same core, in
+`kernel/compat/bsd/fromlinux/virtio`. It gives virtual machines a hardware pointer,
+resizing with the window, and with a host that has it the host's 3D.
+
+- What the files need and Linux has only under the GPL is ours, written from the
+  virtio specification: `freetnu/drm/virtio_core.c` (rings, interrupts, the window
+  to the host's memory), `virtio_gpu_mem.c` (buffers), `virtio_gpu_entry.c` (start,
+  console, sleep, a host that fails).
+- The Rust driver (`kernel/src/drivers/virtio/gpu.rs`) has the display first, before
+  there is a file system, and keeps it with `gfx=safe`. The image takes the device
+  over from it, draws the console's picture on, and leaves the device to it again for
+  the blue screen, or when the image crashes.
+- The render node `/dev/dri/renderD128` exists only when the host has 3D *and* says
+  what it can do. Without it `invidio` picks software rendering and says why.
+- The host is not trusted, nor is a program: lengths, numbers and answers of the
+  host are checked, commands and buffers of a program have limits (about half of
+  the memory for all of them together), and nothing waits without an end.
+- A host that is silent for 60 s (`virtio_gpu.wait=N` seconds) gets a new start:
+  pictures in our memory are shown again, contexts with 3D are lost and their
+  programs are told. After five in ten minutes the display stops.
+- Suspend to idle keeps everything. Suspend to RAM works in 2D and is refused with
+  3D: what the host has in its memory would be gone. The kernel log says so.
+- `virgl=0` on the kernel command line leaves the host's 3D alone.
+
+Left out: buffers imported from another card.
+
+Tested in QEMU 11 with `virtio-vga`, `virtio-gpu-pci`, a simulated host, and real
+virglrenderer (`virtio-vga-gl`, `blob=on,hostmem=256M`, `venus=on`) with Mesa 24.2 and
+26.3 and KWin. **Not tested: a host with a real graphics card, crosvm,
+cloud-hypervisor, UTM on a Mac.**
