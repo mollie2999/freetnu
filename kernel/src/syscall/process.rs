@@ -964,7 +964,7 @@ fn file_caps(at: &At, node: &Arc<vfs::Node>) -> Option<cred::FileCaps> {
 
 fn sys_execve(tf: &mut TrapFrame, dirfd: i64, p: u64, argv: u64, envp: u64, flags: u64) -> i64 {
     let s = match ustr(p) { Ok(s) => s, Err(e) => return e };
-    let mut at = match if s.is_empty() && flags & AT_EMPTY_PATH != 0 { get_fd(dirfd as u64).and_then(|f| super::path::at_fd(&f)) }
+    let mut at = match if s.is_empty() && flags & AT_EMPTY_PATH != 0 { get_fd_path(dirfd as u64).and_then(|f| super::path::at_fd(&f)) }
         else if s.is_empty() { Err(ENOENT) } else { resolve_at(dirfd, &s, flags & AT_SYMLINK_NOFOLLOW == 0) } { Ok(a) => a, Err(e) => return e };
     let mut args = match ustr_array(argv) { Ok(a) => a, Err(e) => return e };
     let env = match ustr_array(envp) { Ok(a) => a, Err(e) => return e };

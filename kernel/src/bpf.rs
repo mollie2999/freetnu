@@ -464,7 +464,7 @@ fn create(a: &[u8; 128]) -> Result<i64, i64> {
 
 /// The group behind a descriptor of its directory.
 fn group(fd: u32) -> Result<u16, i64> {
-    let f = get_fd(fd as u64)?;
+    let f = get_fd_path(fd as u64)?;
     crate::fs::file::node_of(&f).and_then(|n| crate::cgroup::group_of(&n)).ok_or(EBADF)
 }
 

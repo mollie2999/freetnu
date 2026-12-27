@@ -146,7 +146,21 @@ pub fn creds() -> (u32, u32) { proc::with_current(|p| (p.uid, p.gid)) }
 /// The administrator of the system: not "root" of a user namespace.
 pub fn is_root() -> bool { capable(CAP_SYS_ADMIN) }
 
+/// The file behind a descriptor, for a call that does something with it. One
+/// opened with O_PATH only names a file, which nobody has been asked for: it
+/// is no such descriptor.
 pub fn get_fd(fd: u64) -> Result<FileRef, i64> {
+    let f = get_fd_path(fd)?;
+    let named = f.lock().flags & crate::fs::file::O_PATH != 0;
+    if named { Err(EBADF) } else { Ok(f) }
+}
+
+/// The same, if it was opened for reading (or for writing).
+pub fn get_fd_for(fd: u64, write: bool) -> Result<FileRef, i64> { get_fd(fd).and_then(|f| if crate::fs::file::may(&f, write) { Ok(f) } else { Err(EBADF) }) }
+
+/// The same with those of O_PATH: only for calls that hand the descriptor on or
+/// take it as the name of a file (fstat, fchdir, openat and its relatives, dup).
+pub fn get_fd_path(fd: u64) -> Result<FileRef, i64> {
     let files = proc::with_current(|p| p.files.clone());
     let g = files.lock();
     if let Some(Some(f)) = g.fds.get(fd as usize) { return Ok(f.clone()); }

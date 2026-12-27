@@ -184,7 +184,7 @@ fn sys_sendmsg(tf: &mut TrapFrame, fd: u64, msg: u64, flags: u32) -> i64 {
                 for k in (off + 16..off + len).step_by(4) {
                     if k + 4 > off + len { break; }
                     let fdn = i32::from_le_bytes(c[k..k + 4].try_into().unwrap());
-                    match get_fd(fdn as u64) { Ok(x) => fds.push(x), Err(e) => return e }
+                    match get_fd_path(fdn as u64) { Ok(x) => fds.push(x), Err(e) => return e }
                 }
             }
             // who sends it: only the administrator may name another

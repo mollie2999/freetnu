@@ -1,0 +1,12 @@
+# What descriptors, paths and mappings allow (tests/progs/rights.c)
+#   tests/progs/build.sh && QS_PORT=4850 tests/qemu/run.sh build/freetnu.iso tests/qemu/rights.txt -smp 4 -drive file=build/test/progs/progs.img,format=raw,if=ide,index=1
+WAIT login:
+SEND root\n
+WAIT assword
+SEND freetnu\n
+WAIT #
+SEND mkdir -p /mnt/p; mount /dev/sda /mnt/p; /mnt/p/rights; echo E"ND"\n
+WAIT RIGHTS GOOD
+WAIT END
+SEND poweroff\n
+SLEEP 2

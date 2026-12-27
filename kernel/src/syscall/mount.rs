@@ -376,7 +376,7 @@ fn place_fd(pos: Pos, cloexec: bool) -> i64 {
 pub(super) fn at_or_fd(dfd: i64, path: u64, empty: bool, follow: bool) -> Result<At, i64> {
     if empty && (path == 0 || ustr(path)?.is_empty()) {
         if dfd == AT_FDCWD { return resolve_at(AT_FDCWD, ".", true); }
-        return super::path::at_fd(&get_fd(dfd as u64)?).map(|a| a.placed());
+        return super::path::at_fd(&get_fd_path(dfd as u64)?).map(|a| a.placed());
     }
     upath_at(dfd, path, follow).map(|a| a.placed())
 }
@@ -434,7 +434,7 @@ pub fn sys_move_mount(fdfd: i64, fpath: u64, tdfd: i64, tpath: u64, flags: u64) 
             }
         };
         // the descriptor goes on meaning the same mount
-        if flags & 4 != 0 { if let Ok(f) = get_fd(fdfd as u64) { let mut g = f.lock(); if g.at.as_ref().is_some_and(|a| is_anon(a)) { g.at = Some(Arc::new(now)); } } }
+        if flags & 4 != 0 { if let Ok(f) = get_fd_path(fdfd as u64) { let mut g = f.lock(); if g.at.as_ref().is_some_and(|a| is_anon(a)) { g.at = Some(Arc::new(now)); } } }
         Ok(())
     };
     one().err().unwrap_or(0)
@@ -487,7 +487,7 @@ pub fn sys_fsconfig(fd: u64, cmd: u64, key: u64, value: u64, aux: i64) -> i64 {
             1 | 3 | 4 | 5 => {
                 if k.is_empty() { return Err(EINVAL); }
                 let v = match cmd {
-                    5 => { get_fd(aux as u64)?; alloc::format!("/proc/self/fd/{}", aux) }
+                    5 => { get_fd_path(aux as u64)?; alloc::format!("/proc/self/fd/{}", aux) }
                     1 => ustr(value)?,
                     _ => { let at = at_or_fd(aux, value, cmd == 4, true)?; at.node()?; at.path }
                 };

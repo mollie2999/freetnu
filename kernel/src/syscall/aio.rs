@@ -2,7 +2,7 @@
 //! libaio uses: LVM, QEMU, databases. For files and disks only, as there. A
 //! request is done when io_submit returns; its result waits to be collected.
 use super::*;
-use crate::fs::file::FileKind;
+use crate::fs::file::{self, FileKind};
 use crate::proc::Block;
 use alloc::collections::VecDeque;
 
@@ -55,6 +55,10 @@ fn one(tf: &mut TrapFrame, id: u64, at: u64) -> Result<(), i64> {
     let f = get_fd(fd)?;
     if !matches!(op, 0 | 1 | 7 | 8) || !matches!(f.lock().kind, FileKind::Node(_) | FileKind::Dev(_)) { return Err(EINVAL); }
     let write = op == 1 || op == 8;
+    if !file::may(&f, write) { return Err(EBADF); }
+    // who is told when it is done: an event counter, looked for before
+    // anything is read or written
+    let tell = if flags & 1 != 0 { let e = get_fd(resfd)?; if !matches!(e.lock().kind, FileKind::EventFd(_)) { return Err(EINVAL); } Some(e) } else { None };
     let r = if op < 2 { super::fs::sys_pread(tf, fd, buf, len, off, write) } else {
         if len > 1024 { return Err(EINVAL); }
         let v = uslice(buf, len as usize * 16)?.to_vec();
@@ -62,7 +66,7 @@ fn one(tf: &mut TrapFrame, id: u64, at: u64) -> Result<(), i64> {
         for v in v.chunks_exact(16) {
             let (b, l) = (u64::from_le_bytes(v[..8].try_into().unwrap()), u64::from_le_bytes(v[8..].try_into().unwrap()));
             if l == 0 { continue; }
-            let r = super::fs::sys_pread(tf, fd, b, l, off + done, write);
+            let r = super::fs::sys_pread(tf, fd, b, l, off.saturating_add(done), write);
             if r < 0 { if done == 0 { done = r; } break; }
             done += r;
             if (r as u64) < l { break; }
@@ -70,7 +74,7 @@ fn one(tf: &mut TrapFrame, id: u64, at: u64) -> Result<(), i64> {
         done
     };
     if let Some(c) = ALL.lock().iter_mut().find(|c| c.space == mine() && c.id == id) { c.done.push_back([data, p, r as u64, 0]); }
-    if flags & 1 != 0 { if let Ok(e) = get_fd(resfd) { let _ = crate::fs::file::write(&e, &1u64.to_le_bytes()); } }
+    if let Some(e) = tell { file::write(&e, &1u64.to_le_bytes()); file::touched(&e); }
     Ok(())
 }
 

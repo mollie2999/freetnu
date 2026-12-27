@@ -940,6 +940,7 @@ impl Device {
         }
         DEVICES.lock().as_ref().and_then(|d| find(d, n, blk, 0)).unwrap_or(Device::Num(n, blk))
     }
+    pub fn is_tty(&self) -> bool { matches!(self, Device::Console | Device::Vt(_) | Device::PtyM(_) | Device::Pts(_)) }
     /// The virtual terminal behind a console device (/dev/console is tty1).
     pub fn vt(&self) -> Option<usize> {
         match self { Device::Console => Some(0), Device::Vt(n) => Some(*n as usize), _ => None }

@@ -117,6 +117,8 @@ impl OpenFile {
 impl Drop for OpenFile {
     fn drop(&mut self) {
         if let (Some(at), true) = (&self.at, self.writes()) { at.last().mnt.writers.fetch_sub(1, core::sync::atomic::Ordering::Relaxed); }
+        // (it only named the pipe or the device, and is not counted there)
+        if self.flags & O_PATH != 0 { return; }
         match &self.kind {
             FileKind::PipeRead(p) => { p.lock().readers -= 1; }
             FileKind::PipeWrite(p) => { p.lock().writers -= 1; }
@@ -166,6 +168,23 @@ pub fn open_fifo(node: &Arc<Node>, p: PipeRef, path: String, flags: u32) -> (Fil
     (f, other)
 }
 
+/// A descriptor that only names what `f`, a pipe or a socket, is.
+pub fn named(f: &FileRef) -> FileRef {
+    let (kind, path, at, fifo) = { let g = f.lock(); (g.kind.clone(), g.path.clone(), g.at.clone(), g.fifo.clone()) };
+    let n = new_file(kind, O_PATH, &path);
+    { let mut g = n.lock(); g.at = at; g.fifo = fifo; }
+    n
+}
+
+/// May the caller open the pipe `f` anew? Being given one end does not give
+/// the other: like a file it has an owner and a mode.
+pub fn may_reopen(f: &FileRef, flags: u32) -> bool {
+    let (p, node) = { let g = f.lock(); match &g.kind { FileKind::PipeRead(p) | FileKind::PipeWrite(p) | FileKind::PipeBoth(p) => (p.clone(), g.fifo.as_ref().map(|f| f.0.clone())), _ => return false } };
+    let node = node.unwrap_or_else(|| { let (uid, gid, mode) = p.lock().own; Node::new(Kind::Fifo(p.clone()), mode, uid, gid) });
+    let (uid, gid) = crate::proc::with_current(|p| (p.uid, p.gid));
+    vfs::access(&node, uid, gid, match flags & O_ACCMODE { O_RDONLY => 4, O_WRONLY => 2, _ => 6 })
+}
+
 /// Another descriptor of a pipe, for the end `flags` ask for.
 pub fn reopen_pipe(p: PipeRef, fifo: Option<(Arc<Node>, u64)>, flags: u32) -> FileRef {
     let acc = flags & O_ACCMODE;
@@ -195,7 +214,29 @@ fn would_block(flags: u32, b: crate::proc::Block) -> Io {
     if flags & O_NONBLOCK != 0 { Io::Done(-11) } else { Io::Block(b) }
 }
 
+/// Was `f` opened for reading (for writing)? With O_PATH it was for neither, nor
+/// with both bits of the access mode. Sockets and event counters go both ways
+/// by themselves, and a terminal opened for reading can be written to.
+pub fn may(f: &FileRef, write: bool) -> bool {
+    let g = f.lock();
+    if g.flags & O_PATH != 0 { return false; }
+    match g.flags & O_ACCMODE {
+        O_RDWR => true,
+        O_WRONLY => write,
+        O_RDONLY if !write => true,
+        O_RDONLY => match &g.kind {
+            FileKind::Socket(_) | FileKind::EventFd(_) | FileKind::PipeWrite(_) => true,
+            FileKind::Node(n) => matches!(n.inner.lock().kind, Kind::Dev(d) if d.is_tty()),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// (The access mode is looked at here once more, before anything else: a call
+/// that forgets to ask changes nothing.)
 pub fn read(f: &FileRef, buf: &mut [u8]) -> Io {
+    if !may(f, false) { return Io::Done(-9); }
     // a /proc file kept open and rewound (top, mount monitors) is current again
     let again = { let of = f.lock(); if of.offset == 0 && (of.rd_seq > 0 || of.map.is_some()) { of.proc_src } else { None } };
     if let Some((p, space)) = again {
@@ -436,6 +477,7 @@ fn read_file(f: &FileRef, buf: &mut [u8]) -> Io {
 }
 
 pub fn write(f: &FileRef, data: &[u8]) -> Io {
+    if !may(f, true) { return Io::Done(-9); }
     let r = write_file(f, data);
     if !matches!(r, Io::Done(n) if n == data.len() as i64) { f.lock().wr_seq += 1; }
     // the disk writes it later, but it is this program that wants it written
@@ -786,6 +828,8 @@ pub fn edge(f: &FileRef) -> (u64, u64) {
 }
 
 pub fn open_node(node: Arc<Node>, path: String, flags: u32) -> FileRef {
+    // only a name: no device is opened, no text of /proc made
+    if flags & O_PATH != 0 { return new_file(FileKind::Node(node), flags, &path); }
     let (proc_kind, space) = { let g = node.inner.lock(); (if let Kind::Proc(p) = g.kind { Some(p) } else { None }, g.disk_size) };
     let dev = if let Kind::Dev(d) = node.inner.lock().kind { Some(d) } else { None };
     if dev == Some(Device::Kbd) { crate::drivers::keyboard::raw_open(); }
@@ -814,7 +858,7 @@ pub fn open_node(node: Arc<Node>, path: String, flags: u32) -> FileRef {
 
 pub fn is_tty(f: &FileRef) -> bool {
     if let FileKind::Node(n) = &f.lock().kind {
-        return matches!(n.inner.lock().kind, Kind::Dev(Device::Console | Device::Vt(_) | Device::PtyM(_) | Device::Pts(_)));
+        return matches!(n.inner.lock().kind, Kind::Dev(d) if d.is_tty());
     }
     false
 }

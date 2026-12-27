@@ -66,7 +66,7 @@ pub fn upath_how(dirfd: i64, ptr: u64, follow: bool, how: u32) -> Result<At, i64
     if how & mount::CACHED != 0 { return Err(-11); }
     let (view, cwd_at) = proc::with_current(|p| (p.view.clone(), p.cwd_at.clone()));
     let root = match &view { Some(v) => v.root.clone(), None => mount::global_pos() };
-    let start = if dirfd != AT_FDCWD { mount::file_pos(&get_fd(dirfd as u64)?).ok_or(ENOTDIR)? } else {
+    let start = if dirfd != AT_FDCWD { mount::file_pos(&get_fd_path(dirfd as u64)?).ok_or(ENOTDIR)? } else {
         match cwd_at { Some(c) => (*c).clone(), None => { let cwd = proc::with_current(|p| p.cwd.clone()); mount::walk_from(&root, (*root).clone(), &cwd, true, None)?.pos } }
     };
     let (uid, gid) = creds();
@@ -87,7 +87,7 @@ pub fn resolve_at(dirfd: i64, path: &str, follow: bool) -> Result<At, i64> {
     let relative = !path.starts_with('/');
     let (view, cwd, cwd_at) = proc::with_current(|p| (p.view.clone(), p.cwd.clone(), if relative { p.cwd_at.clone() } else { None }));
     let (base, start) = if !relative || dirfd == AT_FDCWD { (cwd, cwd_at.map(|c| (*c).clone())) } else {
-        let f = get_fd(dirfd as u64)?;
+        let f = get_fd_path(dirfd as u64)?;
         let (p, at) = { let g = f.lock(); (g.path.clone(), g.at.is_some()) };
         if p.is_empty() { return Err(ENOTDIR); }
         (p, if at || view.is_some() { Some(mount::file_pos(&f).ok_or(ENOTDIR)?) } else { None })
@@ -116,7 +116,7 @@ pub fn resolve_at(dirfd: i64, path: &str, follow: bool) -> Result<At, i64> {
         _ => None,
     };
     let (start, path) = if let Some(p) = place { p } else { match virt.strip_prefix("/proc/self/fd/").map(|r| r.split_once('/').unwrap_or((r, ""))) {
-        Some((n, rest)) if view.is_none() && (follow || !rest.is_empty()) => match n.parse().ok().and_then(|n| get_fd(n).ok()).filter(|f| f.lock().at.is_some()) {
+        Some((n, rest)) if view.is_none() && (follow || !rest.is_empty()) => match n.parse().ok().and_then(|n| get_fd_path(n).ok()).filter(|f| f.lock().at.is_some()) {
             Some(f) => (mount::file_pos(&f), String::from(rest)),
             None => (start, String::from(path)),
         },
