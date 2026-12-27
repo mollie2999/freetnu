@@ -18,6 +18,10 @@ Server=https://github.com/tnuproject/freetnu/releases/latest/download
 AutoCheck=yes
 ```
 
+`Mirror=URL` may name a second place with copies of the bundles (a CDN, say). It
+is asked first; the manifest, its signature and so the checksum of the bundle
+always come from `Server`, and a missing or a wrong copy is fetched from there.
+
 `latest/download` always points at the newest FreeTNU release on GitHub, so
 `<Server>/stable.manifest` describes the newest version. With `AutoCheck=yes`
 the `60-update-check` service checks 30 seconds after boot and leaves a notice

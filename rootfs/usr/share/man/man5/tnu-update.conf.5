@@ -31,6 +31,15 @@ A slash at the end is dropped.
 There is no default: without this key the server is not asked, and
 .Xr tnu-update 8
 works with bundle files only.
+.It Va Mirror
+URL of a directory that may have copies of the bundles.
+.Xr tnu-update 8
+asks it first for the bundle that the manifest of
+.Va Server
+names, and takes the one of
+.Va Server
+when the mirror has none, or one whose checksum is not the signed one.
+Manifests and signatures never come from here.
 .It Va Channel
 Name of the manifest:
 .Xr tnu-update 8

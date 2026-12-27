@@ -12,7 +12,11 @@
 #
 # One that starts and leaves the screen black would do that at every boot too:
 # the first time with a kernel it is on trial (trying) until somebody logs in at
-# this computer (good). A boot that finds the trial open leaves it off.
+# this computer (good). A boot that finds the trial open leaves it off. A
+# desktop that sees its pictures stand still writes the kernel's name into bad.
+#
+# amdgpu and radeon have not been seen at work on a real card: the kernel starts
+# them where /etc/gfx.conf says so (amdgpu=on), or gfx=amdgpu on its command line.
 L=/proc/sys/kernel/kmod_load
 test -e $L || exit 0
 test -e /lib/modules/freetnu/modules.pci || exit 0
@@ -21,6 +25,8 @@ K=$(uname -r)
 test "$(cat $M 2>/dev/null)" = "$K" && echo "gfx: the previous boot stopped while the GPU driver was starting, so it stays off (to retry: sudo rm $M)" && exit 0
 T=/var/lib/gfx/trying
 test "$(cat $T 2>/dev/null)" = "$K" && echo "gfx: nobody logged in after the GPU driver was started for the first time, so it stays off (to retry: sudo rm $T)" && exit 0
+B=/var/lib/gfx/bad
+test "$(cat $B 2>/dev/null)" = "$K" && echo "gfx: the GPU driver was started before and its pictures did not appear, so it stays off (to retry: sudo rm $B)" && exit 0
 mkdir -p /var/lib/gfx
 echo "$K" > $M
 sync

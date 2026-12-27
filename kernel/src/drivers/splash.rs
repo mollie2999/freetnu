@@ -7,7 +7,9 @@
 //!
 //! `/proc/sys/kernel/splash` takes how far the start is, 0 to 100, and
 //! `vt=off` closes the text consoles altogether: no Ctrl+Alt+F1 to F12, and
-//! nothing that is written to one is ever drawn.
+//! nothing that is written to one is ever drawn; unless `text` is written to
+//! `/proc/sys/kernel/splash`: then the text console is seen after all (for a
+//! system whose desktop does not start, and that has something to say).
 //!
 //! The file: "TNUSPL1\n", then as 16-bit little endian numbers the width and
 //! height of the picture, the distance of the line's top from the middle of the
@@ -22,6 +24,8 @@ static ART: Once<Art> = Once::new();
 /// The start is on the screen (until a program takes the display).
 static ON: AtomicBool = AtomicBool::new(false);
 static LOCKED: AtomicBool = AtomicBool::new(false);
+/// The text is to be seen in spite of all that.
+static TEXT: AtomicBool = AtomicBool::new(false);
 /// A passphrase is being asked for: the field is there instead of the line.
 static ASKING: AtomicBool = AtomicBool::new(false);
 /// Where the line should be and where it is drawn, in 1/65536 of its length.
@@ -52,7 +56,7 @@ pub fn init() {
 }
 
 /// Whether the text consoles stay off the screen.
-pub fn hides() -> bool { ON.load(Relaxed) || ASKING.load(Relaxed) || LOCKED.load(Relaxed) }
+pub fn hides() -> bool { !TEXT.load(Relaxed) && (ON.load(Relaxed) || ASKING.load(Relaxed) || LOCKED.load(Relaxed)) }
 /// Whether the text consoles cannot be switched to.
 pub fn locked() -> bool { LOCKED.load(Relaxed) }
 /// Whether the machine is one whose user is not shown technical text.
@@ -67,6 +71,7 @@ pub fn at(percent: u32) {
 /// /proc/sys/kernel/splash
 pub fn read() -> alloc::string::String { alloc::format!("{}\n", if ON.load(Relaxed) { GOAL.load(Relaxed) * 100 / 65536 } else { 100 }) }
 pub fn write(d: &[u8]) -> i64 {
+    if d.trim_ascii() == b"text" { TEXT.store(true, SeqCst); ON.store(false, SeqCst); super::console::again(); return d.len() as i64; }
     match core::str::from_utf8(d).ok().and_then(|t| t.trim().parse::<u32>().ok()) { Some(n) if n <= 100 => { at(n); d.len() as i64 } _ => -22 }
 }
 

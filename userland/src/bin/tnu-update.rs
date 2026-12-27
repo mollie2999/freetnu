@@ -12,6 +12,8 @@
 //! bundle and its SHA-256 (`<Channel>-aarch64.manifest` for 64-bit ARM), and `<Channel>.manifest.sig` is an Ed25519 signature
 //! of the manifest, checked against /etc/tnu-update/keys/*.pub. Downloaded
 //! bundles are never applied unless the signature and the checksum match.
+//! `Mirror=URL` names a place that may have a copy of the bundle (not of the
+//! manifest): it is asked first, and the server when it has none or a wrong one.
 //! Every update is preceded by an automatic snapshot, so it can be rolled back.
 #![no_std]
 #![no_main]
@@ -193,13 +195,19 @@ fn download(r: &Remote) -> Result<String, String> {
     if read_bundle(&dest).map(|b| b.signed_by.is_some()).unwrap_or(false) { return Ok(dest); }
     println!("Downloading {} ({})", r.bundle, util::human_size(r.size));
     let part = format!("{}.part", dest);
-    curl(&format!("{}/{}", conf("Server").trim_end_matches('/'), r.bundle), &part, false)?;
-    let data = fs::read(&part).map_err(|e| format!("{}: {}", part, sys::strerror(e)))?;
-    if tnu::sha256::hex(&data) != field(&String::from_utf8_lossy(&r.manifest), "SHA256") {
-        sys::unlink(&part);
-        return Err(String::from("downloaded bundle does not match the signed checksum: discarded"));
-    }
-    drop(data);
+    let sum = field(&String::from_utf8_lossy(&r.manifest), "SHA256");
+    let good = || match fs::read(&part) {
+        Ok(d) if tnu::sha256::hex(&d) == sum => Ok(()),
+        Ok(_) => { sys::unlink(&part); Err(String::from("downloaded bundle does not match the signed checksum: discarded")) }
+        Err(e) => Err(format!("{}: {}", part, sys::strerror(e))),
+    };
+    let at = |base: &str| format!("{}/{}", base.trim_end_matches('/'), r.bundle);
+    let mirror = conf("Mirror");
+    let copied = !mirror.is_empty() && match curl(&at(&mirror), &part, true).and_then(|_| good()) {
+        Ok(()) => true,
+        Err(e) => { println!("Not from the mirror ({}): from the server", e); false }
+    };
+    if !copied { curl(&at(&conf("Server")), &part, false)?; good()?; }
     let _ = fs::write(&format!("{}.manifest", dest), &r.manifest);
     let _ = fs::write(&format!("{}.manifest.sig", dest), r.sig.as_bytes());
     sys::unlink(&format!("{}.sha256", dest));
@@ -587,6 +595,7 @@ fn main() -> i32 {
             println!("System:    {} {} ({}, build {})", os_field("NAME"), os_field("VERSION"), os_field("VERSION_ID"), os_field("BUILD_ID"));
             println!("Channel:   {}", conf("Channel"));
             println!("Server:    {}", conf("Server"));
+            if !conf("Mirror").is_empty() { println!("Mirror:    {}", conf("Mirror")); }
             println!("Keys:      {}", fs::read_dir(KEYS).unwrap_or_default().iter().filter(|e| e.name.ends_with(".pub")).map(|e| e.name.clone()).collect::<Vec<_>>().join(", "));
             println!("Bundles:   {} in {}", candidates().len(), INCOMING);
             println!("Boot disk: {}", find_esp().map(|(d, _, s, _)| format!("{} (ESP at sector {})", d, s)).unwrap_or_else(|| String::from("none (live system)")));

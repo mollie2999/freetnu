@@ -166,6 +166,17 @@
 - [x] Read-only disks: `BLKROGET`, `EPERM` on write, `mount` falls back to
   read-only; `dd` reports read errors
 
+## Done (0.5.21, PCs with AMD graphics)
+
+- [x] `amdgpu` and `radeon` start on request (`/etc/gfx.conf`): one report of a
+  desktop that stood still, on an Athlon Gold with Vega 3
+- [x] Interrupts of these cards that stay away: their driver is called at every
+  tick (tested with a network card: `irq.lose=em`)
+- [x] A driver whose pictures do not appear stays off (`/var/lib/gfx/bad`)
+- [x] `tnu-update` takes bundles from a mirror
+
+Next: somebody with an AMD card tries `amdgpu=on` and sends `dmesg`.
+
 ## Done (0.5.20, 64-bit ARM)
 
 - [x] The kernel, the base system, installer, packages and updates for

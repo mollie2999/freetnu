@@ -19,9 +19,13 @@
 //! slower), ten times a second once it has. A handler must therefore cope
 //! with being called when its device did not interrupt, which handlers for
 //! shared lines do anyway. Boot with `nomsi` to refuse MSI and MSI-X.
+//!
+//! The messages of AMD's graphics chips have the same net (`quiet`): their
+//! driver has not been seen at work on a real card, and without interrupts a
+//! picture never counts as shown and the screen stands still.
 use super::pci::{self, PciDevice};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use spin::Mutex;
 
 /// MSI vectors 0x90..0xEF (below the IPIs, clear of the PIC range and of
@@ -58,6 +62,8 @@ static MSI: Mutex<Vec<Line>> = Mutex::new(Vec::new());
 static COUNT: [AtomicU32; LINES] = [const { AtomicU32::new(0) }; LINES];
 static TOTAL: [AtomicU32; LINES] = [const { AtomicU32::new(0) }; LINES];
 static WINDOW: [AtomicU32; LINES] = [const { AtomicU32::new(0) }; LINES];
+/// When a line's handler ran last (ms), for `quiet`.
+static LAST: [AtomicU32; LINES] = [const { AtomicU32::new(0) }; LINES];
 
 /// Offset of PCI capability `id`, if the function has it.
 pub fn find_cap(d: &PciDevice, id: u8) -> Option<u8> {
@@ -222,10 +228,13 @@ pub fn usable() -> bool {
 
 /// A free vector slot: a new one, or one a driver gave back.
 fn slot(lines: &mut Vec<Line>, l: Line) -> Option<u8> {
-    if let Some(i) = lines.iter().position(|x| x.free) { lines[i] = l; TOTAL[i].store(0, Ordering::Relaxed); return Some(FIRST + i as u8); }
-    if lines.len() >= LINES { return None; }
-    lines.push(l);
-    Some(FIRST + lines.len() as u8 - 1)
+    let i = lines.iter().position(|x| x.free).unwrap_or(lines.len());
+    if i >= LINES { return None; }
+    if i == lines.len() { lines.push(l); } else { lines[i] = l; }
+    TOTAL[i].store(0, Ordering::Relaxed);
+    LOST[i].store(false, Ordering::Relaxed);
+    LAST[i].store(crate::arch::pit::uptime_ms() as u32, Ordering::Relaxed);
+    Some(FIRST + i as u8)
 }
 
 /// Route MSI-X message `entry` of the device to a new vector. Returns the
@@ -320,10 +329,46 @@ pub fn dispatch(vector: u8) {
         crate::klog!("irq: {} raised {} interrupts in under a second: message off", l.name, n);
         return;
     }
+    // (for tests: as if the message had never arrived)
+    if lose(l.name) { TOTAL[i].store(0, Ordering::Relaxed); return; }
+    LAST[i].store(now, Ordering::Relaxed);
     let (f, a) = (l.handler, l.arg);
     drop(lines);
     f.call(a);
 }
+
+/// `irq.lose=NAME`: are this driver's messages to be lost?
+fn lose(name: &str) -> bool {
+    static NAME: spin::Once<Option<&'static str>> = spin::Once::new();
+    NAME.call_once(|| crate::cmdline_arg("irq.lose")).is_some_and(|n| !n.is_empty() && name.starts_with(n))
+}
+
+/// Is this handler to be called although no message came? One that has never
+/// come: at every tick from a second after it was set up. One that has been
+/// silent for a tenth of a second: once, then again after another one.
+fn overdue(total: u32, silent: u32) -> bool { if total == 0 { silent >= 1000 } else { silent >= 100 } }
+
+/// Timer tick: the graphics chips whose messages may get lost.
+fn quiet() {
+    let now = crate::arch::pit::uptime_ms() as u32;
+    let mut due: [Option<(Handler, usize)>; 4] = [None; 4];
+    {
+        let Some(lines) = MSI.try_lock() else { return };
+        let mut slots = due.iter_mut();
+        for (i, l) in lines.iter().enumerate() {
+            if l.free || l.off || !matches!(l.handler, Handler::C(_)) { continue; }
+            if (l.dev.class, l.dev.vendor) != (3, 0x1002) && !lose(l.name) { continue; }
+            let (total, silent) = (TOTAL[i].load(Ordering::Relaxed), now.wrapping_sub(LAST[i].load(Ordering::Relaxed)));
+            if !overdue(total, silent) { continue; }
+            if total == 0 {
+                if !LOST[i].swap(true, Ordering::Relaxed) { crate::klog!("irq: {} {:02x}:{:02x}.{}: no interrupt has arrived in a second, its driver is called at every tick", l.name, l.dev.bus, l.dev.dev, l.dev.func); }
+            } else { LAST[i].store(now, Ordering::Relaxed); }
+            if let Some(s) = slots.next() { *s = Some((l.handler, l.arg)); }
+        }
+    }
+    for (f, a) in due.into_iter().flatten() { f.call(a); }
+}
+static LOST: [AtomicBool; LINES] = [const { AtomicBool::new(false) }; LINES];
 
 // ---------------------------------------------------------------- INTx
 
@@ -404,6 +449,7 @@ pub fn legacy(irq: u8) {
 
 /// Timer tick: the safety net for INTx (see the top of the file).
 pub fn tick() {
+    quiet();
     let t = crate::arch::pit::ticks();
     let slow = t % 100 == 0;
     let list: Vec<(Handler, usize)> = {

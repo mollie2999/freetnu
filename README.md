@@ -271,8 +271,9 @@ are still simpler than Linux's:
   laptop saves is written to `dmesg` after each sleep (`PM: awake after …`) and
   still has to be measured. No hibernation.
 - **GPU acceleration is experimental.** On the one laptop that has run it, Intel's
-  `i915` starts but draws with errors. AMD's drivers, `xe` and `nouveau` have not
-  met a real card. NVIDIA's drivers load, but no real card has been seen to start,
+  `i915` starts but draws with errors. AMD's drivers start on request only
+  (`amdgpu=on` in `/etc/gfx.conf`): the one report there is, on an Athlon with
+  Vega 3, is of a screen that stood still. `xe` and `nouveau` have not met a real card. NVIDIA's drivers load, but no real card has been seen to start,
   and they cannot share pictures with another GPU yet. **Safe graphics** in the
   boot menu does without them.
 - **Disks.** The system can be on an encrypted disk (LUKS), not on LVM, and LVM is

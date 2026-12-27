@@ -192,6 +192,12 @@ pub fn set_graphics(on: bool) {
     }
 }
 
+/// The text is to be seen from now on (`splash::write`).
+pub fn again() {
+    if GRAPHICS.load(AO::SeqCst) { return; }
+    if let Some(c) = CONSOLE.lock().get_mut(crate::tty::active()) { c.redraw(); c.fb.flush(true); }
+}
+
 /// Bytes the terminal wants to send back (DSR/DA replies).
 pub static REPLY: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 

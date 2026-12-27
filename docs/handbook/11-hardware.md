@@ -19,8 +19,8 @@ drawn by it, resolutions can be changed, and external screens work.
 |---|---|---|
 | Intel, from the first Core processors to Raptor Lake | `i915` | runs on one laptop |
 | Intel Lunar Lake, Battlemage and later | `xe` | tested with a simulated chip only |
-| AMD, GCN and later | `amdgpu` | not tested on a real card |
-| ATI/AMD, older | `radeon` | not tested on a real card |
+| AMD, GCN and later | `amdgpu` | on request; one report, of a screen that stood still |
+| ATI/AMD, older | `radeon` | on request; not tested on a real card |
 | NVIDIA, Turing (GTX 16, RTX 20) and later | `nvidia-open`, `nvidia` | being worked on |
 | NVIDIA, any | `nouveau` | tested with a simulated card only |
 
@@ -48,6 +48,17 @@ it once its firmware is there, and only for the chip that drives the screen:
 menu. No driver is loaded then. Repair from there:
 
     sudo invidio setup --driver software
+
+**AMD's drivers start on request.** Nobody has seen them work on a real card yet,
+and the one report there is (an Athlon Gold with Vega 3) is of a desktop that
+stood still. Until that changes the picture of an AMD chip is the firmware's,
+drawn by the processor. Whoever wants to try the driver:
+
+    echo amdgpu=on | sudo tee -a /etc/gfx.conf      # or radeon=on
+    sudo reboot
+
+If the picture does not come or stands still, the next start goes without the
+driver. `dmesg` and `/proc/interrupts` of such a try are worth a report.
 
 Words for the kernel command line: `gfx=safe` loads no driver, `gfx=NAME`
 prefers one, `drm.debug=0x1e` writes more into `dmesg`, `nvdebug` does so for

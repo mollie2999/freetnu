@@ -146,6 +146,20 @@ fn image_for(d: &PciDevice) -> Option<String> {
     })
 }
 
+/// Drivers that nobody has seen work on a real card yet. The one report there
+/// is of amdgpu (an Athlon with Vega 3) is of a screen that stood still: they
+/// are started where somebody asks for them.
+fn on_request(name: &str) -> bool { matches!(name, "amdgpu" | "radeon") }
+
+/// Whose drivers are to be tried: `NAME=on` in this file.
+const CHOICES: &str = "/etc/gfx.conf";
+fn requested(name: &str) -> bool {
+    crate::kmod::read_config(CHOICES).is_some_and(|b| says_on(core::str::from_utf8(&b).unwrap_or(""), name))
+}
+fn says_on(text: &str, name: &str) -> bool {
+    text.lines().rev().find_map(|l| l.split('#').next()?.split_once('=').filter(|(k, _)| k.trim() == name)).is_some_and(|(_, v)| matches!(v.trim(), "on" | "1" | "yes"))
+}
+
 /// Load the driver image for the GPU of the display, as the command line
 /// allows (`@gfx` written to /proc/sys/kernel/kmod_load, once the root file
 /// system is there). Nothing to load is not an error. Whatever goes wrong,
@@ -193,6 +207,10 @@ fn load_display_driver() -> Result<(), i64> {
         Policy::Auto => {
             let Some(d) = boot_device().or_else(|| GPUS.lock().first().map(|g| g.pci)) else { return Ok(()) };
             match image_for(&d) {
+                Some(n) if on_request(&n) && !requested(&n) => {
+                    crate::klog!("gpu: {} is there for {:04x}:{:04x} but has not proved itself on real cards: the display stays on the firmware framebuffer ('{}=on' in {} or gfx={} on the kernel command line tries it)", n, d.vendor, d.device, n, CHOICES, n);
+                    return Ok(());
+                }
                 Some(n) => n,
                 None if crate::drivers::virtio::gpu::active() => return Ok(()),
                 None => {
@@ -620,6 +638,9 @@ pub fn report() -> String {
     let m = match bl.method { Method::None => "none", Method::PwmSpt => "pch-pwm", Method::PwmCnp => "pch-pwm-cnp", Method::Dpcd { .. } => "edp-aux-dpcd" };
     let _ = writeln!(s, "backlight: method={} level={} max={}", m, bl.level, bl.max);
     s.push_str(&NOTES.lock());
+    // (a driver that could be tried)
+    drop(gpus);
+    if let Some(n) = boot_device().and_then(|d| image_for(&d)).filter(|n| on_request(n)) { let _ = writeln!(s, "on-request: {} {}", n, if requested(&n) { "on" } else { "off" }); }
     s
 }
 

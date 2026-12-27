@@ -442,6 +442,8 @@ fn read_image(name: &str) -> Result<Vec<u8>, Refusal> { read_trusted(&format!("{
 pub fn exists(name: &str) -> bool { crate::fs::vfs::lookup(&format!("{}/{}.kmod", DIR, name), true).is_ok() }
 
 pub fn read_table(file: &str) -> Option<Vec<u8>> { read_trusted(file).ok() }
+/// A file of settings about drivers, if there is one and only root can write it.
+pub fn read_config(path: &str) -> Option<Vec<u8>> { read_trusted_at(path, 4096).ok() }
 
 fn read_trusted(file: &str) -> Result<Vec<u8>, Refusal> { read_trusted_at(&format!("{}/{}", DIR, file), MAX_FILE) }
 
