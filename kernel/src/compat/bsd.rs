@@ -404,6 +404,9 @@ pub extern "C" fn freetnu_firmware(name: *const c_char, buf: *mut *mut u8, len: 
 
 #[no_mangle]
 pub extern "C" fn freetnu_option(name: *const c_char) -> c_int { crate::cmdline_arg(cstr(name)).is_some() as c_int }
+/// NAME=off: this driver takes no device, and another may (kern/subr_autoconf.c).
+#[no_mangle]
+pub extern "C" fn freetnu_option_off(name: *const c_char) -> c_int { (crate::cmdline_arg(cstr(name)) == Some("off")) as c_int }
 
 extern "C" { static mut hw_power: c_int; }
 /// Mains or battery, for drivers that choose clocks by it.

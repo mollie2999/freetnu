@@ -101,7 +101,7 @@ All of OpenBSD's wireless drivers, PCI and USB (`drivers::wlan::PORTED`):
 | Intel | ipw iwi wpi iwn iwm iwx | from PRO/Wireless 2100 to Wi-Fi 7 cards in Wi-Fi 6E mode: 3945, 4965, 5000, 6000, 7260, 8265, 9560, AX200, AX201, AX210, AX211 |
 | Realtek | rtw rtwn urtw urtwn rsu | RTL8180, 8185, 8187; 8188CE, 8192CE, 8188EE, 8723AE; USB 8188CU/EU, 8192CU/EU, 8188SU, 8192SU |
 | Qualcomm/Atheros | ath athn otus uath qwx qwz | AR5xxx, AR9xxx, AR9271; Wi-Fi 6 QCA6390, WCN6855; Wi-Fi 7 WCN7850 |
-| MediaTek/Ralink | ral ural rum run mtw mwx | RT2500 to RT5390, MT7601U, MT7921, MT7922, MT7925 |
+| MediaTek/Ralink | ral ural rum run mtw mwx | RT2500 to RT5390, MT7601U; `mwx` has MT7921, MT7922 and MT7925 only with `mt76=off` |
 | Broadcom | bwi bwfm | BCM43xx AirForce, FullMAC PCIe and USB |
 | Others | malo acx pgt upgt atw atu wi an zyd | Marvell 88W8335, TI, Prism, ADMtek, Atmel, WaveLAN, Aironet, ZyDAS |
 
@@ -116,7 +116,7 @@ drivers are Linux's own, as far as their licence allows it (ISC, BSD):
 | `rtw89` | Realtek Wi-Fi 6 and 7: RTL8851BE, 8852AE, 8852BE, 8852BTE, 8852CE, 8922AE; USB 8851BU, 8852AU, 8852BU, 8852CU |
 | `ath9k` | Qualcomm Atheros Wi-Fi 4 that `athn` does not know: AR9462, AR9565, QCA9565 and relatives |
 | `ath10k` | Qualcomm Atheros Wi-Fi 5: QCA6174, QCA9377, QCA988x, QCA9984 |
-| `mt76` | MediaTek MT7603, 7615, 7663, MT76x2, and MT7921/7925 cards that `mwx` does not know |
+| `mt76` | MediaTek MT7603, 7615, 7663, MT76x2; Wi-Fi 6 MT7902, 7920, 7921, 7922; Wi-Fi 7 MT7925, 7927, 7928; USB MT7612U, 7632U, 7902U, 7921U, 7925U |
 
 They run on a layer of our own (`kernel/compat/bsd/linuxwlan`), which is to them
 what Linux's mac80211 is, on top of OpenBSD's net80211. That one still scans, joins
@@ -126,7 +126,7 @@ for every card.
 Each family is a file in `/lib/modules/freetnu`, loaded at the start only when
 there is a card for it that no other driver has taken. If one fails, the computer
 goes on without it, and `/proc/driver/failed` says why. `rtw89=off` (or the name
-of another) on the kernel's command line leaves one off for good.
+of another, OpenBSD's too) on the kernel's command line leaves one off for good.
 
 USB adapters that show a CD with their Windows driver first ("driver-free"
 adapters) are told to become network adapters.
@@ -160,7 +160,8 @@ net80211, and on one below the layer for Linux's drivers
 (`wlansim=linux`, `linuxwlan/sim`). `tests/qemu/deadwifi.txt` starts every driver
 on cards that answer nonsense: they have to give up without harm. `ath10k` also runs
 whole, on a simulated QCA6174 (`tests/qemu/ath10k.txt`): firmware, scan, WPA2, traffic, lost
-interrupts, a firmware that fails. **What is still missing is reports from real cards.** If
+interrupts, a firmware that fails; `mt76` the same way on a simulated MT7921 and MT7902
+(`tests/qemu/mtk.txt`). **What is still missing is reports from real cards.** If
 yours does not work, please open an issue with `dmesg` and `lspci -nn`; the
 kernel options for finding out more:
 

@@ -163,6 +163,12 @@ rings of its copy engines, with an access point with WPA2 and an open one behind
 a `-netdev` of QEMU (`tests/qemu/ath10k.txt`): it says what the driver does wrong on
 stderr (`ath: ERROR`); with `msi=0` no interrupt ever arrives, with `crash=4000` its firmware
 fails 4 s after each association.
+`dev-testmtk.c` is the same for MediaTek (`tests/qemu/mtk.txt`): an MT7921, or with
+`device=` an MT7902 (`0x7902`), MT7925 (`0x7925`) or MT7927 (`0x7927`), driven by `mt76`
+(with `mt76=off` on the boot line the MT7921 is driven by `mwx`). `gen=5` to `gen=7` choose how
+the access point sends, `crash=6000` has the firmware fail once 6 s after the association,
+together with `silent=1` without a word, `msi=0` takes the interrupts away.
+The access point is `testap.h`, the same for both.
 `devices/ps2-pad.patch` makes QEMU's PS/2 mouse a touchpad of Synaptics or Elantech
 (`tests/qemu/ps2pad.txt`).
 

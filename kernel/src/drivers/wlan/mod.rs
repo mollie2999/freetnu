@@ -46,7 +46,9 @@ fn report(bus: &'static str, v: u16, d: u16, loc: String) -> bool {
     let m = lookup(if bus == "usb" { ids::USB } else { ids::PCI }, v, d);
     if m.is_empty() { return false; }
     // prefer the native net80211 driver over a LinuxKPI one when both match
-    let pick = m.iter().find(|(i, _)| !matches!(ids::DRIVERS[*i].0, "iwlwifi" | "rtw88" | "rtw89" | "mt76" | "ath10k" | "ath11k" | "ath12k")).unwrap_or(&m[0]);
+    // (but MediaTek's: dev/pci/if_mwx.c says why)
+    let mt76 = crate::cmdline_arg("mt76") != Some("off");
+    let pick = m.iter().find(|(i, _)| if mt76 && m.iter().any(|(j, _)| ids::DRIVERS[*j].0 == "mt76") { ids::DRIVERS[*i].0 == "mt76" } else { !matches!(ids::DRIVERS[*i].0, "iwlwifi" | "rtw88" | "rtw89" | "mt76" | "ath10k" | "ath11k" | "ath12k") }).unwrap_or(&m[0]);
     let (name, desc, fw, _) = ids::DRIVERS[pick.0];
     let others: Vec<&str> = m.iter().filter(|x| x.0 != pick.0).map(|x| ids::DRIVERS[x.0].0).collect();
     let ported = has_driver(name);
