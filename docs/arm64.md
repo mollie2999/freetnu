@@ -61,7 +61,8 @@ What is missing, and which computers that leaves out:
   could work on one now.
 - **Device trees.** Boards that have no ACPI do not start.
 - Old PCI cards that can only pull an interrupt line, and those behind ports
-  (I/O space).
+  (I/O space). Two old network cards work all the same, by looking at them from
+  the clock: Intel's e1000 and Realtek's 8139.
 - Graphics drivers: the picture is drawn by the processor.
 - Programs for 32-bit ARM, and programs for x86.
 
