@@ -27,7 +27,7 @@ mod rng;
 mod binfmt;
 mod bpf;
 mod ptrace;
-mod seccomp; mod lockup; pub mod guard;
+mod seccomp; mod lockup; pub mod guard; mod laststop;
 pub mod cgroup;
 pub mod sysctl;
 pub mod kmod;
@@ -50,7 +50,7 @@ pub const VERSION_STRING: &str = concat!(
 static CMDLINE: Once<String> = Once::new();
 pub fn cmdline() -> &'static str { CMDLINE.get().map(|s| s.as_str()).unwrap_or("") }
 pub fn cmdline_arg(key: &str) -> Option<&'static str> {
-    cmdline().split_whitespace().find_map(|kv| {
+    cmdline().split_whitespace().chain(laststop::more().split_whitespace()).find_map(|kv| {
         let mut it = kv.splitn(2, '=');
         if it.next() == Some(key) { Some(it.next().unwrap_or("")) } else { None }
     })
@@ -239,7 +239,7 @@ extern "C" fn kmain() -> ! {
         }
         if !crate::arch::lapic::start_timer(pit::HZ) { klog!("irq: \x1b[31mno working timer: sleeping programs will not wake up\x1b[0m"); }
     }
-    if crate::drivers::efi::init() { klog!("efi: runtime services available (ResetSystem fallback for reboot/poweroff)"); }
+    if crate::drivers::efi::init() { klog!("efi: runtime services available (ResetSystem fallback for reboot/poweroff)"); laststop::read(); }
     time::init();
     klog!("rtc: system clock set from {}, epoch {}", if PC { "CMOS" } else { "the firmware" }, time::boot_time());
 
@@ -313,7 +313,9 @@ extern "C" fn kmain() -> ! {
     kmod::init_files();
     guard::run("graphics", drivers::gpu::init);
     guard::run("power management", drivers::power::init);
-    if guard::run("sound", drivers::sound::init).is_none() { drivers::sound::free(); }
+    let _ = vfs::mkdir_p("/proc/driver", 0o555, 0, 0);
+    let _ = vfs::create("/proc/driver/failed", Kind::Dev(Device::Attr(399)), 0o444, 0, 0);
+    if cmdline_arg("snd") != Some("off") && guard::run("sound", drivers::sound::init).is_none() { drivers::sound::free(); }
     drivers::bsod::init();
     drivers::aml::init_files();
     if cmdline_arg("acpi.aml") == Some("1") {
@@ -347,7 +349,7 @@ extern "C" fn kmain() -> ! {
     guard::run("SMBIOS", drivers::smbios::init);
     net::init();
     // the drivers from OpenBSD take the devices that are left
-    compat::bsd::init();
+    if cmdline_arg("nobsd").is_none() { compat::bsd::init(); }
     drivers::splash::at(24);
     // ------------------------------------------------------------- storage
     guard::run("VMD", drivers::vmd::probe);
@@ -445,12 +447,18 @@ extern "C" fn kmain() -> ! {
     let init = cmdline_arg("init").unwrap_or("/sbin/bootd");
     klog!("Run {} as init process", init);
     match proc::spawn_init(init, &[init]) {
-        Ok(pid) => { klog!("init: started PID {}", pid); kthread::init(); drivers::block::start(); time::refine(); }
+        Ok(pid) => { klog!("init: started PID {}", pid); laststop::test(); kthread::init(); drivers::block::start(); time::refine(); laststop::start(); }
         Err(e) => {
             // (also with a quiet boot: this must not end in silence)
-            if let Some(r) = cmdline_arg("root").filter(|_| !root_loaded) { panic!("the root filesystem {} was not found, and there is nothing else to start", r); }
-            if let Some(e) = why { panic!("the live system cannot start: {} (the desktop edition needs 4 GB of memory; installed, it needs 2)", e); }
-            panic!("no working init found (error {}): try the boot option init=", e);
+            let cannot = drivers::bsod::cannot;
+            if let Some(r) = cmdline_arg("root").filter(|_| !root_loaded) { cannot("The disk with the system was not found, or it cannot be read.", "Check that it is connected, then turn the computer off and on again.", alloc::format!("the root filesystem {} was not found, and there is nothing else to start ({} disks)", r, ndisks)); }
+            if let Some(e) = why {
+                let (tf, _) = mm::pmm::stats();
+                let why = alloc::format!("the live system cannot start: {} ({} MiB of memory; the desktop edition needs 4 GB, installed 2)", e, tf / 256);
+                if e.contains("memory") { cannot("This computer has too little memory to start the system from here.", "4 GB are needed. Once it is installed, 2 GB are enough.", why); }
+                cannot("The system on this stick or disc is damaged.", "Write it again, or use another stick.", why);
+            }
+            cannot("The system on this computer is damaged and cannot start.", "Start from the installation stick to repair it.", alloc::format!("no working init found (error {}): try the boot option init=", e));
         }
     }
     // the PIT interrupt only when it is the tick: with the APIC timer it would
@@ -486,10 +494,12 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     let rbp = cpu::frame_pointer();
     guard::rescue(|| match info.location() { Some(l) => alloc::format!("{} ({} line {})", info.message(), l.file(), l.line()), None => alloc::format!("{}", info.message()) }, rbp);
     crate::arch::smp::halt_others();
+    mm::heap::spare();
     unsafe { console::force_unlock(); }
     kprintln!("\n\x1b[41;97m KERNEL PANIC \x1b[0m {}", info);
     let trace = trap::backtrace(rbp);
     let mut detail = alloc::vec::Vec::new();
+    if let Some(w) = guard::work() { detail.push(alloc::format!("while: {}", w)); }
     if let Some(l) = info.location() { detail.push(alloc::format!("{} line {}", l.file(), l.line())); }
     let msg = alloc::format!("{}", info.message());
     for chunk in msg.as_bytes().chunks(72).take(2) { detail.push(alloc::string::String::from_utf8_lossy(chunk).into_owned()); }

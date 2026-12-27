@@ -5,8 +5,11 @@
 //!
 //! The firmware keeps physical addressing (SetVirtualAddressMap is never
 //! called), so a call runs on a page table of its own that identity-maps the
-//! low 4 GiB, what the firmware's memory map says it needs, and the pages
-//! around the runtime tables, and shares the kernel half.
+//! low 4 GiB and what the firmware's memory map says it needs, and shares the
+//! kernel half. Memory that belongs to the kernel by now can only be read
+//! there: some firmware goes on using what it had while the computer started.
+//! A call that goes wrong is given up (guard.rs), and the firmware is not asked
+//! for anything again until the next start.
 use crate::fs::vfs::{self, Device, Kind, Node};
 use crate::mm::{phys_to_virt, pmm};
 use alloc::format;
@@ -14,7 +17,7 @@ use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use spin::Mutex;
 
 pub const RESET_COLD: u32 = 0;
@@ -32,17 +35,24 @@ pub fn init() -> bool {
     let sig = unsafe { core::ptr::read_unaligned(phys_to_virt(st) as *const u64) };
     if sig != 0x5453_5953_2049_4249 { return false; }
     SYSTAB.store(st, Relaxed);
-    // (the memory the map is in is given back later)
+    // (the memory the maps are in is given back later)
     if let Some(m) = crate::limine::EFI_MEMMAP.response() {
         let (mut p, n, each) = (m.memmap, m.memmap_size, m.desc_size);
         if p != 0 && p < crate::mm::hhdm() { p += crate::mm::hhdm(); }
         let mut v = Vec::new();
         for i in 0..if each >= 40 && p != 0 { n / each } else { 0 } {
             let d = |o: u64| unsafe { core::ptr::read_unaligned((p + i * each + o) as *const u64) };
-            // (kind 11: registers of a device)
-            if d(32) >> 63 != 0 { v.push((d(8), d(24) << 12, d(0) as u32 == 11)); }
+            v.push(Part { at: d(8), len: d(24) << 12, kind: d(0) as u32, runtime: d(32) >> 63 != 0 });
         }
-        *NEEDS.lock() = v;
+        *PARTS.lock() = v;
+    }
+    if let Some(m) = crate::limine::MEMMAP.response() {
+        use crate::limine::*;
+        let mut v: Vec<(u64, u64)> = Vec::new();
+        for e in m.entries().filter(|e| matches!(e.kind, MEMMAP_USABLE | MEMMAP_BOOTLOADER_RECLAIMABLE | MEMMAP_KERNEL_AND_MODULES)) {
+            match v.last_mut() { Some(l) if l.1 == e.base => l.1 = e.base + e.length, _ => v.push((e.base, e.base + e.length)) }
+        }
+        *OURS.lock() = v;
     }
     true
 }
@@ -51,78 +61,109 @@ pub fn available() -> bool { SYSTAB.load(Relaxed) != 0 }
 
 fn table(phys: u64) -> &'static mut [u64; 512] { unsafe { &mut *(phys_to_virt(phys) as *mut [u64; 512]) } }
 
-#[cfg(target_arch = "x86_64")]
-/// Identity-map the 2 MiB page holding `addr` (lower half only).
-fn map_2m(pml4: u64, addr: u64) -> Option<()> {
-    const P: u64 = 1; const W: u64 = 2; const PS: u64 = 0x80; const A: u64 = 0x000f_ffff_ffff_f000;
-    let (i4, i3, i2) = ((addr >> 39) & 511, (addr >> 30) & 511, (addr >> 21) & 511);
-    if i4 >= 256 { return None; }
-    let t4 = table(pml4);
-    if t4[i4 as usize] & P == 0 { t4[i4 as usize] = pmm::alloc_zeroed()? | P | W; }
-    let t3 = table(t4[i4 as usize] & A);
-    if t3[i3 as usize] & P == 0 { t3[i3 as usize] = pmm::alloc_zeroed()? | P | W; }
-    let t2 = table(t3[i3 as usize] & A);
-    t2[i2 as usize] = (addr & !0x1f_ffff) | P | W | PS;
-    Some(())
-}
-
-/// A PC's firmware: the low 4 GiB and what else it named, in large pages.
-#[cfg(target_arch = "x86_64")]
-fn map_low(pml4: u64, st: u64, rt: u64) -> Option<()> {
-    let mut a = 0u64;
-    while a < (4u64 << 30) { map_2m(pml4, a)?; a += 2 << 20; }
-    for p in [st, rt] { let base = p & !((32 << 20) - 1); for j in 0..16 { let _ = map_2m(pml4, base + j * (2 << 20)); } }
-    for (p, n, _) in NEEDS.lock().iter().filter(|n| n.0 + n.1 > 4 << 30 && n.1 <= 1 << 34) { let mut a = p & !0x1f_ffff; while a < p + n { let _ = map_2m(pml4, a); a += 2 << 20; } }
-    Some(())
-}
-
-/// What the firmware needs at run time, as its memory map says: (address,
-/// bytes, a device).
-static NEEDS: Mutex<Vec<(u64, u64, bool)>> = Mutex::new(Vec::new());
+/// A line of the firmware's memory map. (Kind 11: registers of a device.)
+#[allow(dead_code)]
+struct Part { at: u64, len: u64, kind: u32, runtime: bool }
+static PARTS: Mutex<Vec<Part>> = Mutex::new(Vec::new());
+/// Memory that is the kernel's (from, to).
+static OURS: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 /// The page table for its calls, and the runtime table.
 static CALLS: Mutex<(u64, u64)> = Mutex::new((0, 0));
+/// In the middle of a call; a call has failed.
+static INSIDE: AtomicBool = AtomicBool::new(false);
+static BROKEN: AtomicBool = AtomicBool::new(false);
+pub fn inside() -> bool { INSIDE.load(Relaxed) }
+
+/// Identity-map the 2 MiB around `addr` (lower half only), what is the kernel's
+/// read-only. False: it is there already, or cannot be.
+#[cfg(target_arch = "x86_64")]
+fn map_2m(pml4: u64, addr: u64) -> bool {
+    const P: u64 = 1; const W: u64 = 2; const PS: u64 = 0x80; const A: u64 = 0x000f_ffff_ffff_f000;
+    let (i4, i3, i2) = ((addr >> 39) & 511, (addr >> 30) & 511, (addr >> 21) & 511);
+    if i4 >= 256 { return false; }
+    let mut t = pml4;
+    for i in [i4, i3] {
+        let e = &mut table(t)[i as usize];
+        if *e & P == 0 { let Some(n) = pmm::alloc_zeroed() else { return false }; *e = n | P | W; }
+        t = *e & A;
+    }
+    let e = &mut table(t)[i2 as usize];
+    if *e & P != 0 { return false; }
+    let from = addr & !0x1f_ffff;
+    let Some(ours) = OURS.try_lock() else { return false };
+    let mine = |a: u64, n: u64| ours.iter().any(|o| o.0 < a + n && a < o.1);
+    if !mine(from, 2 << 20) { *e = from | P | W | PS; return true; }
+    if ours.iter().any(|o| o.0 <= from && from + (2 << 20) <= o.1) { *e = from | P | PS; return true; }
+    let Some(n) = pmm::alloc_zeroed() else { return false };
+    for (i, x) in table(n).iter_mut().enumerate() { let a = from + i as u64 * 4096; *x = a | P | if mine(a, 4096) { 0 } else { W }; }
+    *e = n | P | W;
+    true
+}
+
+/// The firmware touched `addr`, which is not mapped for it. True: now it is. Not if it
+/// wants to write to memory that is the kernel's, or if its own map knows of nothing there.
+pub fn fault(addr: u64, write: bool) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let known = PARTS.try_lock().is_some_and(|p| p.iter().any(|p| (p.at..p.at + p.len).contains(&addr)));
+        let ours = OURS.try_lock().is_none_or(|o| o.iter().any(|o| (o.0..o.1).contains(&addr)));
+        let Some(c) = CALLS.try_lock().map(|c| *c) else { return false };
+        if known && !(write && ours) && c.0 != 0 && map_2m(c.0, addr) { LATE.store(addr, Relaxed); return true; }
+    }
+    let _ = (addr, write);
+    false
+}
+/// The last address that had to be mapped in the middle of a call.
+static LATE: AtomicU64 = AtomicU64::new(0);
+
+/// The page table and the runtime table, made for the first call.
+fn prepare(st: u64) -> Option<(u64, u64)> {
+    let mut c = CALLS.try_lock()?;
+    if c.0 != 0 { return Some(*c); }
+    let rt: u64 = unsafe { core::ptr::read_unaligned(phys_to_virt(st + 88) as *const u64) };
+    if rt == 0 { return None; }
+    crate::mm::paging::map_phys(rt, 136, false);
+    let pml4 = pmm::alloc_zeroed()?;
+    if crate::arch::cpu::ONE_TABLE { table(pml4)[256..].copy_from_slice(&table(crate::mm::paging::kernel_pml4())[256..]); }
+    // (there a page is only what the firmware says: to guess wrong what is
+    // memory and what a device does harm)
+    #[cfg(not(target_arch = "x86_64"))]
+    for p in PARTS.lock().iter().filter(|p| p.runtime && p.len <= 1 << 30) {
+        for a in (p.at..p.at + p.len).step_by(4096) { if !crate::mm::paging::map(pml4, a, a, 2 | if p.kind == 11 { 0x18 | crate::mm::paging::NX } else { 0 }) { return None; } }
+    }
+    // a PC's firmware: the low 4 GiB, and what else it named
+    #[cfg(target_arch = "x86_64")]
+    {
+        for a in (0..4u64 << 30).step_by(2 << 20) { map_2m(pml4, a); }
+        let more: Vec<(u64, u64)> = PARTS.lock().iter().filter(|p| p.runtime && p.at + p.len > 4 << 30 && p.len <= 1 << 34).map(|p| (p.at & !0x1f_ffff, p.at + p.len)).chain([(st, st + 1), (rt, rt + 1)]).collect();
+        for (from, to) in more { for a in (from..to).step_by(2 << 20) { map_2m(pml4, a); } }
+    }
+    *c = (pml4, rt);
+    Some(*c)
+}
 
 /// Runs `f` on the firmware's page table; it gets the address of the function
 /// at `at` in the table of runtime services. Nobody else asks for anything
 /// that every processor has to answer meanwhile: the kernel's lock is held.
 fn call<T>(at: u64, f: impl FnOnce(u64) -> T) -> Option<T> {
     let st = SYSTAB.load(Relaxed);
-    if st == 0 { return None; }
-    let mut c = CALLS.lock();
-    if c.0 == 0 {
-        let rt: u64 = unsafe { core::ptr::read_unaligned(phys_to_virt(st + 88) as *const u64) };
-        if rt == 0 { return None; }
-        crate::mm::paging::map_phys(rt, 136, false);
-        let pml4 = pmm::alloc_zeroed()?;
-        if crate::arch::cpu::ONE_TABLE { table(pml4)[256..].copy_from_slice(&table(crate::mm::paging::kernel_pml4())[256..]); }
-        // (there a page is only what the firmware says: to guess wrong what is
-        // memory and what a device does harm)
-        #[cfg(not(target_arch = "x86_64"))]
-        for (p, n, device) in NEEDS.lock().iter().filter(|n| n.1 <= 1 << 30) {
-            for a in (*p..p + n).step_by(4096) { if !crate::mm::paging::map(pml4, a, a, 2 | if *device { 0x18 | crate::mm::paging::NX } else { 0 }) { return None; } }
-        }
-        #[cfg(target_arch = "x86_64")]
-        map_low(pml4, st, rt)?;
-        *c = (pml4, rt);
-    }
-    let g: u64 = unsafe { core::ptr::read_unaligned(phys_to_virt(c.1 + at) as *const u64) };
+    if st == 0 || BROKEN.load(Relaxed) || INSIDE.load(Relaxed) { return None; }
+    let (pml4, rt) = prepare(st)?;
+    let g: u64 = unsafe { core::ptr::read_unaligned(phys_to_virt(rt + at) as *const u64) };
     if g == 0 { return None; }
-    // (a function above what is mapped)
-    #[cfg(target_arch = "x86_64")]
-    if g >= 4 << 30 { let base = g & !((32 << 20) - 1); for j in 0..16 { let _ = map_2m(c.0, base + j * (2 << 20)); } }
     let mut fpu = crate::proc::Fpu::zeroed();
     let on = crate::arch::cpu::irq_save();
     crate::proc::fxsave_current(&mut fpu);
     let old = crate::arch::cpu::read_cr3();
-    let r = unsafe {
-        crate::arch::cpu::write_cr3(c.0);
-        let r = f(g);
-        crate::arch::cpu::write_cr3(old);
-        r
-    };
+    INSIDE.store(true, Relaxed);
+    let r = crate::guard::run("firmware", || { unsafe { crate::arch::cpu::write_cr3(pml4); } f(g) });
+    unsafe { crate::arch::cpu::write_cr3(old); }
+    INSIDE.store(false, Relaxed);
     crate::proc::fxrstor_current(&fpu);
     crate::arch::cpu::irq_restore(on);
-    Some(r)
+    if r.is_none() { BROKEN.store(true, Relaxed); crate::klog!("efi: the firmware is not asked for anything any more"); }
+    match LATE.swap(0, Relaxed) { 0 => {} a => crate::klog!("efi: the firmware needed {:#x} too, which its map does not say", a) }
+    r
 }
 
 /// Call RT->ResetSystem. Returns only if the firmware call failed.
@@ -152,6 +193,7 @@ pub fn set_time(at: u64) {
 const DIR: &str = "/sys/firmware/efi/efivars";
 pub const MAGIC: i64 = 0xde5e_81e4;
 const NOT_FOUND: u64 = 1 << 63 | 14;
+const NO_ANSWER: u64 = 1 << 63 | 7;
 const TOO_SMALL: u64 = 1 << 63 | 5;
 
 type Guid = [u8; 16];
@@ -187,7 +229,7 @@ fn next(name: &mut Vec<u16>, guid: &mut Guid) -> Result<(), u64> {
     let mut e = NOT_FOUND;
     for _ in 0..3 {
         size = (name.len() * 2) as u64;
-        e = call(80, |f| { let f: extern "efiapi" fn(*mut u64, *mut u16, *mut Guid) -> u64 = unsafe { core::mem::transmute(f) }; f(&mut size, name.as_mut_ptr(), guid) }).unwrap_or(NOT_FOUND);
+        e = call(80, |f| { let f: extern "efiapi" fn(*mut u64, *mut u16, *mut Guid) -> u64 = unsafe { core::mem::transmute(f) }; f(&mut size, name.as_mut_ptr(), guid) }).unwrap_or(NO_ANSWER);
         if e != TOO_SMALL || size > 65536 { break; }
         name.resize((size as usize).div_ceil(2) + 1, 0);
     }
@@ -201,7 +243,7 @@ fn get(name: &[u16], guid: &Guid) -> Result<(u32, Vec<u8>), u64> {
     let (mut v, mut attr) = (vec![0u8; 1024], 0u32);
     for _ in 0..3 {
         let mut size = v.len() as u64;
-        let e = call(72, |f| { let f: extern "efiapi" fn(*const u16, *const Guid, *mut u32, *mut u64, *mut u8) -> u64 = unsafe { core::mem::transmute(f) }; f(n.as_ptr(), guid, &mut attr, &mut size, v.as_mut_ptr()) }).unwrap_or(NOT_FOUND);
+        let e = call(72, |f| { let f: extern "efiapi" fn(*const u16, *const Guid, *mut u32, *mut u64, *mut u8) -> u64 = unsafe { core::mem::transmute(f) }; f(n.as_ptr(), guid, &mut attr, &mut size, v.as_mut_ptr()) }).unwrap_or(NO_ANSWER);
         if e == TOO_SMALL && size <= 1 << 20 { v.resize(size as usize, 0); continue; }
         if e != 0 { return Err(e); }
         v.truncate(size as usize);
@@ -229,9 +271,18 @@ fn file(name: Vec<u16>, guid: Guid, mode: u32) -> Arc<Node> {
     node
 }
 
-/// The directory of the variables, if the firmware has any.
+/// The directory of the variables. What is in it is asked when somebody looks: that
+/// is a few hundred calls of code nobody here has seen, for a list only installers read.
 pub fn init_files() {
-    if !available() { return; }
+    if !available() || vfs::mkdir_p(DIR, 0o755, 0, 0).is_err() { return; }
+    let Ok(top) = vfs::lookup(DIR, true) else { return };
+    { let mut g = top.inner.lock(); (g.vol, g.loaded) = (UNREAD, false); }
+    *TOP.lock() = Some(top);
+}
+/// The volume of a directory that nobody has looked into (vfs::ensure_dir).
+pub const UNREAD: u16 = u16::MAX - 4;
+pub fn fill(dir: &Node) {
+    { let mut g = dir.inner.lock(); if g.loaded { return; } (g.vol, g.loaded) = (0, true); }
     let (mut name, mut guid) = (vec![0u16; 512], [0u8; 16]);
     let mut all = Vec::new();
     // (some firmware never ends)
@@ -242,11 +293,24 @@ pub fn init_files() {
         }
     }
     if all.is_empty() { crate::klog!("efi: the firmware does not tell its variables"); return; }
-    if vfs::mkdir_p(DIR, 0o755, 0, 0).is_err() { return; }
-    let Ok(top) = vfs::lookup(DIR, true) else { return };
     crate::klog!("efi: {} variables in {}", all.len(), DIR);
-    for (n, g) in all { let s = spelled(&n, &g); if !s.contains('/') { let f = file(n, g, 0o644); if let Kind::Dir(m) = &mut top.inner.lock().kind { m.insert(s, f); } } }
-    *TOP.lock() = Some(top);
+    for (n, g) in all { let s = spelled(&n, &g); if !s.contains('/') { let f = file(n, g, 0o644); if let Kind::Dir(m) = &mut dir.inner.lock().kind { m.insert(s, f); } } }
+}
+
+/// The kernel's own variables (laststop.rs).
+const OWN: Guid = [0x3e, 0x51, 0x9c, 0x72, 0x08, 0xd4, 0x6b, 0x4f, 0x9a, 0x17, 0xe2, 0x5d, 0x40, 0xb8, 0x63, 0xc1];
+pub fn own(name: &str) -> Option<Vec<u8>> { get(&name.encode_utf16().collect::<Vec<u16>>(), &OWN).ok().map(|v| v.1) }
+/// Kept while the computer is off; an empty value deletes it. Not where little room is
+/// left: some computers do not start any more when theirs is full.
+pub fn set_own(name: &str, v: &[u8]) -> bool {
+    let n: Vec<u16> = name.encode_utf16().collect();
+    if v.is_empty() { return set(&n, &OWN, 7, v).is_ok(); }
+    let (mut most, mut left, mut each) = (0u64, 0u64, 0u64);
+    let Some(rt) = CALLS.try_lock().map(|c| c.1).filter(|r| *r != 0) else { return false };
+    // (asked for since UEFI 2.0)
+    if unsafe { core::ptr::read_unaligned(phys_to_virt(rt + 8) as *const u32) } < 2 << 16 { return false; }
+    let e = call(128, |f| { let f: extern "efiapi" fn(u32, *mut u64, *mut u64, *mut u64) -> u64 = unsafe { core::mem::transmute(f) }; f(7, &mut most, &mut left, &mut each) });
+    e == Some(0) && left >= 8192 + v.len() as u64 && set(&n, &OWN, 7, v).is_ok()
 }
 pub fn dir() -> Option<Arc<Node>> { TOP.lock().clone() }
 fn ours(dir: &Arc<Node>) -> bool { TOP.lock().as_ref().is_some_and(|t| Arc::ptr_eq(t, dir)) }
@@ -274,6 +338,7 @@ pub fn write(id: u16, data: &[u8]) -> i64 {
 pub fn make(dir: &Arc<Node>, name: &str, kind: &Kind) -> Option<Result<Arc<Node>, i64>> {
     if !ours(dir) { return None; }
     if !matches!(kind, Kind::File(_)) { return Some(Err(-1)); }
+    vfs::ensure_dir(dir);
     let Some((n, g)) = parsed(name) else { return Some(Err(-22)) };
     let mut d = dir.inner.lock();
     let Kind::Dir(m) = &mut d.kind else { return Some(Err(-20)) };

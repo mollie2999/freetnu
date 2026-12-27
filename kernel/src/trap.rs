@@ -85,6 +85,9 @@ pub fn dispatch(frame: *mut TrapFrame) -> *mut TrapFrame {
                     let tgid = procs.get(&pid).map(|p| p.tgid).unwrap_or(pid);
                     proc::exit_group_locked(&mut procs, tgid, sig as i32 | 0x80);
                 }
+            } else if crate::drivers::efi::inside() && (v != 14 || cpu::read_cr2() < crate::mm::paging::USER_TOP) {
+                // code of the firmware, on a page table of its own
+                if v != 14 || !crate::drivers::efi::fault(cpu::read_cr2(), tf.error & 2 != 0) { kernel_fault(tf); }
             } else if v == 14 && crate::mm::kva::page_struct_fault(cpu::read_cr2()) {
                 // first look at the driver code's description of a frame
             } else if v == 14 && crate::hardening::smap_fault(tf, cpu::read_cr2()) {
@@ -212,6 +215,7 @@ fn kernel_fault(tf: &TrapFrame) -> ! {
     // (a machine check is not a driver's fault: it goes on being one)
     if tf.vector != 18 { crate::guard::rescue(|| alloc::format!("{} at {}, address {:#x}", EXC_NAMES[tf.vector as usize], place(tf.rip), cpu::read_cr2()), tf.rbp); }
     crate::arch::smp::halt_others();
+    crate::mm::heap::spare();
     unsafe { crate::drivers::console::force_unlock(); }
     kprintln!("\n\x1b[41;97m KERNEL PANIC \x1b[0m CPU exception: {} (vector {})", EXC_NAMES[tf.vector as usize], tf.vector);
     kprintln!("  at {:#018x}, error {:#x}, address {:#018x}, table {:#018x}", tf.rip, tf.error, cpu::read_cr2(), cpu::read_cr3());
@@ -219,11 +223,12 @@ fn kernel_fault(tf: &TrapFrame) -> ! {
     kprintln!("  current pid={}", proc::current_pid());
     let trace = backtrace(tf.rbp);
     let (name, code) = crate::drivers::bsod::stop_name(tf.vector);
-    let detail = alloc::vec![
+    let mut detail = alloc::vec![
         alloc::format!("{} at {}, address {:#x}", EXC_NAMES[tf.vector as usize], place(tf.rip), cpu::read_cr2()),
-        tf.text().chars().take(70).collect(),
         alloc::format!("pid {} - call trace {}", proc::current_pid(), trace),
     ];
+    if let Some(w) = crate::guard::work() { detail.push(alloc::format!("while: {}", w)); }
+    detail.push(tf.text().chars().take(70).collect());
     crate::drivers::bsod::show(name, code, [cpu::read_cr2(), tf.error, tf.rip, tf.vector], &detail);
     cpu::halt_forever();
 }

@@ -201,6 +201,8 @@ sudo mount -t vfat -o uid=1000 /dev/sdb1 /mnt   # manual mount (FAT read-write, 
 | `xhci_budget=MS` | Boot-time budget for USB enumeration (default 2500 ms) |
 | `vtd=keep` | Leave Intel VT-d as the firmware has it (it is switched off) |
 | `guard=off` | Stop with a page that says why when a driver fails, instead of going on without its device |
+| `careful=0` | Start the ordinary way although the last start stopped early (it would leave out the graphics driver, sound and deep power saving, or more) |
+| `snd=off`, `nobsd` | No sound; none of the drivers from OpenBSD (most network cards, RAID) |
 | `root=PARTUUID=…` | Mount a specific installed root filesystem |
 
 ## Documentation

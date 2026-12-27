@@ -359,7 +359,7 @@ pub fn generate(p: ProcFile, space: u64) -> Vec<u8> {
         }
         ProcFile::Release => { let _ = writeln!(s, "{}", crate::syscall::process::release(false)); }
         ProcFile::Version => { let _ = writeln!(s, "{}", crate::VERSION_STRING); }
-        ProcFile::Cmdline => { let _ = writeln!(s, "{}", crate::cmdline()); }
+        ProcFile::Cmdline => { let more = crate::laststop::more(); let _ = writeln!(s, "{}{}{}", crate::cmdline(), if more.is_empty() { "" } else { " " }, more); }
         ProcFile::PidMountinfo(pid) => if let Some(v) = view_of(pid) { super::mount::mountinfo(v.as_deref(), &mut s) },
         ProcFile::PidMounts(pid) => if let Some(v) = view_of(pid) { super::mount::proc_mounts(v.as_deref(), &mut s) },
         ProcFile::Mounts => if let Some(v) = view_of(crate::proc::current_pid()) { super::mount::proc_mounts(v.as_deref(), &mut s) },

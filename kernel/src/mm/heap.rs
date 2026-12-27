@@ -16,7 +16,7 @@ use super::pte::Pte;
 use super::{align_up, phys_to_virt, pmm, PAGE_SIZE};
 use core::alloc::{GlobalAlloc, Layout};
 use core::ptr::null_mut;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use spin::Mutex;
 
 const PAGE: usize = PAGE_SIZE as usize;
@@ -361,8 +361,26 @@ fn locked<R>(f: impl FnOnce(&mut Heap) -> R) -> R {
     r
 }
 
+/// The computer is about to stop, and what it says needs a little memory: from now on
+/// it comes from here, whatever state the heap is in and whoever holds its lock.
+pub fn spare() { SPARE_ON.store(true, Ordering::Release); }
+static SPARE_ON: AtomicBool = AtomicBool::new(false);
+static SPARE_AT: AtomicUsize = AtomicUsize::new(0);
+#[repr(align(4096))]
+struct Spare(core::cell::UnsafeCell<[u8; 256 << 10]>);
+unsafe impl Sync for Spare {}
+static SPARE: Spare = Spare(core::cell::UnsafeCell::new([0; 256 << 10]));
+#[cold]
+fn from_spare(l: &Layout) -> *mut u8 {
+    let at = align_up(SPARE_AT.load(Ordering::Relaxed) as u64, l.align() as u64) as usize;
+    if l.align() > PAGE || at + l.size() > 256 << 10 { return null_mut(); }
+    SPARE_AT.store(at + l.size(), Ordering::Relaxed);
+    unsafe { (SPARE.0.get() as *mut u8).add(at) }
+}
+
 unsafe impl GlobalAlloc for Kheap {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        if SPARE_ON.load(Ordering::Relaxed) { return from_spare(&l); }
         if let Some(c) = small_class(&l) { return locked(|h| h.small_alloc(c)); }
         if l.size() <= PAGE && l.align() <= PAGE {
             return match pmm::alloc_reserve() { Some(f) => { locked(|h| h.pages += 1); phys_to_virt(f) } None => null_mut() };
@@ -371,6 +389,7 @@ unsafe impl GlobalAlloc for Kheap {
     }
 
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        if SPARE_ON.load(Ordering::Relaxed) { return; }
         if let Some(c) = small_class(&l) { return locked(|h| h.small_free(p, c)); }
         if l.size() <= PAGE && l.align() <= PAGE {
             locked(|h| h.pages -= 1);
@@ -382,6 +401,7 @@ unsafe impl GlobalAlloc for Kheap {
     unsafe fn realloc(&self, p: *mut u8, l: Layout, new: usize) -> *mut u8 {
         let nl = Layout::from_size_align_unchecked(new, l.align());
         match (small_class(&l), small_class(&nl)) {
+            _ if SPARE_ON.load(Ordering::Relaxed) => {}
             (Some(a), Some(b)) if a == b => return p,
             (None, None) => match (l.size() <= PAGE && l.align() <= PAGE, new <= PAGE && l.align() <= PAGE) {
                 (true, true) => return p,

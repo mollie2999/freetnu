@@ -1679,7 +1679,6 @@ pub fn init() {
     // (there also when nothing is found: it says why)
     let _ = crate::fs::vfs::mkdir_p("/proc/driver", 0o555, 0, 0);
     let _ = crate::fs::vfs::create("/proc/driver/sound", crate::fs::vfs::Kind::Dev(crate::fs::vfs::Device::Attr(397)), 0o444, 0, 0);
-    let _ = crate::fs::vfs::create("/proc/driver/failed", crate::fs::vfs::Kind::Dev(crate::fs::vfs::Device::Attr(399)), 0o444, 0, 0);
     for d in devs {
         match probe(d, &mut log) {
             Ok(h) => {

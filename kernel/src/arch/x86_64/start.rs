@@ -28,5 +28,11 @@ global_asm!(
     "xor rbp, rbp",
     "call ap_help",
     "ud2",
+    ".global ap_rest",
+    "ap_rest:",
+    "cli",
+    "lock inc dword ptr [rip + AP_RESTS]",
+    "3: hlt",
+    "jmp 3b",
 );
-extern "C" { pub fn ap_trampoline(); pub fn ap_helper(); }
+extern "C" { pub fn ap_trampoline(); pub fn ap_helper(); pub fn ap_rest(); }

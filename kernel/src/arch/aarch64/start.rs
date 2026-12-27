@@ -38,5 +38,12 @@ global_asm!(
     "mov sp, x9",
     "mov x29, xzr", "mov x30, xzr",
     "br x10",
+    ".global ap_rest",
+    "ap_rest:",
+    "msr daifset, #15",
+    "adrp x9, AP_RESTS", "add x9, x9, :lo12:AP_RESTS",
+    "2: ldaxr w10, [x9]", "add w10, w10, #1", "stlxr w11, w10, [x9]", "cbnz w11, 2b",
+    "3: wfi",
+    "b 3b",
 );
-extern "C" { pub fn ap_trampoline(); pub fn ap_helper(); }
+extern "C" { pub fn ap_trampoline(); pub fn ap_helper(); pub fn ap_rest(); }

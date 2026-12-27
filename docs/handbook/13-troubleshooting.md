@@ -14,6 +14,19 @@
 Words can be added to the command line for one start: press `E` on an entry of
 the menu, change the line that begins with `cmdline`, and press F10.
 
+### It started by itself again, and something is missing
+
+A computer that stops within the first two minutes starts again more
+carefully: without the graphics driver, sound and the deep ways to save
+power. If it stops once more, also without network cards, battery, touchpad
+and all processors but one; and if that does not help either, the page with
+the reason stays on the screen. `cat /proc/driver/failed` shows why the last
+start stopped. After a careful start that went well the next one is an
+ordinary one again; when that stops too, FreeTNU stays careful until there is
+another version of the kernel. `careful=0` on the command line forgets all of
+it. (This needs UEFI, which keeps the note while the computer is off.
+Without it the page stays the first time.)
+
 ## A forgotten password
 
 1. In the boot menu, press `E` on the first entry.

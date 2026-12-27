@@ -223,6 +223,15 @@ The command line of the running system is in
 Do not use the ACPI tables of the firmware.
 .It Cm acpi=nopwrbtn
 Do not enable the ACPI power button event.
+.It Cm careful=0
+Start the ordinary way although the last start stopped within two minutes.
+Otherwise it is a careful one: without graphics driver, sound and deep power
+saving, and if that stopped too, without network cards, the ACPI byte code and
+all processors but one.
+.It Cm snd=off
+No sound.
+.It Cm nobsd
+None of the drivers from OpenBSD: most network cards and RAID controllers.
 .It Cm acpi.aml=0
 Do not load the ACPI byte code of the firmware.
 Batteries, the lid switch, hot keys, the keyboard backlight and I2C

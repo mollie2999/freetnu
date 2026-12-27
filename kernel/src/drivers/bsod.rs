@@ -57,12 +57,22 @@ pub fn show(name: &str, code: u32, params: [u64; 4], detail: &[String]) {
     let secs = crate::cmdline_arg("panic").and_then(|v| v.parse::<u64>().ok()).unwrap_or(if plain { 8 } else { 0 });
     text.push(String::from("Beginning dump of kernel state to the serial console"));
     text.push(String::from("Kernel state dump complete."));
-    if secs > 0 { text.push(format!("The computer will restart in {} seconds.", secs)); }
-    else { text.push(String::from("Press the power button to restart the computer.")); }
+    if secs > 0 && !plain { text.push(format!("The computer will restart in {} seconds.", secs)); }
+    else if !plain { text.push(String::from("Press the power button to restart the computer.")); }
 
     for l in &text { crate::kprintln!("{}", l); }
-    if plain { calm(secs > 0, name, params, detail); } else { draw(&text); }
+    // (what the next start should know comes after the page is there: who knows
+    // what the firmware does. Without splash the page always says what comes)
+    let mut again = secs > 0;
+    let last = || { super::virtio::gpu::last(); let mut w = Vec::from([String::from(name)]); w.extend(detail.iter().cloned()); crate::laststop::stopped(&w) };
+    if plain {
+        let careful = crate::laststop::level();
+        let mut small = Vec::from([format!("{} {} {:x} {:x} {:x} {:x}{}", crate::VERSION_STRING, name, params[0], params[1], params[2], params[3], if careful > 0 { format!(" careful {}", careful) } else { String::new() })]);
+        small.extend(detail.iter().take(5).cloned());
+        calm("The computer had a problem and had to stop.", || { again = last() && secs > 0; if again { "It starts again by itself in a moment." } else { OFF } }, &small);
+    } else { draw(&text); last(); }
     super::virtio::gpu::last();
+    let secs = if again { secs } else { 0 };
     if secs > 0 {
         let t = crate::arch::pit::uptime_ms();
         while crate::arch::pit::uptime_ms() < t + secs * 1000 { core::hint::spin_loop(); }
@@ -70,10 +80,23 @@ pub fn show(name: &str, code: u32, params: [u64; 4], detail: &[String]) {
     }
 }
 
+const OFF: &str = "Hold the power button to turn it off, then turn it on again.";
+
+/// The system cannot start, and the reason is known: no other start would be better,
+/// so the page stays. `what` and `hint` are for people, `why` for whoever helps them.
+pub fn cannot(what: &str, hint: &'static str, why: String) -> ! {
+    crate::arch::cpu::cli();
+    crate::kprintln!("\n\x1b[41;97m CANNOT START \x1b[0m {}", why);
+    if !super::splash::plain() { panic!("{}", why); }
+    calm(what, || hint, &[format!("{} {}", crate::VERSION_STRING, why)]);
+    super::virtio::gpu::last();
+    crate::arch::cpu::halt_forever()
+}
+
 /// The same for people who only use the computer: what happened and what comes
 /// next. Small and dim at the bottom is what a photograph of it has to say to
 /// whoever is asked for help: there is often no other trace of what happened.
-fn calm(restarts: bool, name: &str, params: [u64; 4], detail: &[String]) {
+fn calm(first: &str, second: impl FnOnce() -> &'static str, small: &[String]) {
     let Some((addr, width, height, stride, rs, gs, bs)) = fb_raw() else { return };
     let px = |x: usize, y: usize, c: u32| { if x < width && y < height { unsafe { (addr as *mut u32).add(y * stride + x).write_volatile(c << rs | c << gs | c << bs); } } };
     for y in 0..height { for x in 0..width { px(x, y, 0); } }
@@ -85,16 +108,16 @@ fn calm(restarts: bool, name: &str, params: [u64; 4], detail: &[String]) {
         }
     };
     let cw = get_raster_width(FontWeight::Regular, RasterHeight::Size24);
-    let lines = ["The computer had a problem and had to stop.", if restarts { "It starts again by itself in a moment." } else { "Hold the power button to turn it off, then turn it on again." }, "If it happens again, a photo of this page helps to find out why."];
-    for (i, l) in lines.iter().enumerate() { print(l, width.saturating_sub(l.len() * cw) / 2, height / 2 - 30 + i * 38, RasterHeight::Size24, if i == 0 { 8 } else { 5 }); }
+    let line = |i: usize, l: &str| print(l, width.saturating_sub(l.len() * cw) / 2, height / 2 - 30 + i * 38, RasterHeight::Size24, if i == 0 { 8 } else { 5 });
+    line(0, first);
     let cw = get_raster_width(FontWeight::Regular, RasterHeight::Size16);
-    let mut small = Vec::from([format!("{} {} {:x} {:x} {:x} {:x}", crate::VERSION_STRING, name, params[0], params[1], params[2], params[3])]);
-    small.extend(detail.iter().take(5).cloned());
     let wide = (width / cw).saturating_sub(4).max(20);
     let mut rows: Vec<String> = Vec::new();
-    for l in &small { let c: Vec<char> = l.chars().collect(); for part in c.chunks(wide) { rows.push(part.iter().collect()); } }
+    for l in small { let c: Vec<char> = l.chars().collect(); for part in c.chunks(wide) { rows.push(part.iter().collect()); } }
     let top = height.saturating_sub(rows.len() * 20 + 24);
     for (i, l) in rows.iter().enumerate() { print(l, 2 * cw, top + i * 20, RasterHeight::Size16, 5); }
+    line(2, "If it happens again, a photo of this page helps to find out why.");
+    line(1, second());
 }
 
 fn draw(lines: &[String]) {

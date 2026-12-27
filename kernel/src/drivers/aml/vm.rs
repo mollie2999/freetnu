@@ -285,7 +285,8 @@ impl Vm {
             V::Int(i) => i,
             V::Buf(b) => { let b = b.lock(); let n = self.width(); b.iter().take(n).enumerate().fold(0, |a, (i, x)| a | (*x as u64) << (8 * i)) }
             V::Str(s) => { let s = s.lock(); let t = s.strip_prefix(b"0x").or(s.strip_prefix(b"0X")).unwrap_or(&s); t.iter().map_while(|c| (*c as char).to_digit(16)).fold(0u64, |a, d| a << 4 | d as u64) }
-            V::None => return no("a value was never set"),
+            // (a local that was never set: Windows and Linux go on with 0, and firmware relies on it)
+            V::None => 0,
             _ => return no("not a number"),
         })
     }
@@ -294,6 +295,7 @@ impl Vm {
             V::Int(i) => i.to_le_bytes()[..self.width()].to_vec(),
             V::Buf(b) => b.lock().clone(),
             V::Str(s) => { let mut b = s.lock().clone(); b.push(0); b }
+            V::None => alloc::vec![0; self.width()],
             _ => return no("not a buffer"),
         })
     }
@@ -1189,15 +1191,15 @@ impl Vm {
     /// `_STA` and `_INI` of every device, from the root down.
     pub fn initialize(&mut self) -> usize {
         let mut n = 0;
-        for p in ["\\_INI", "\\_SB._INI"] { if self.lookup(p).is_some() { if let Err(e) = self.eval(p, Vec::new()) { self.say(&e); } } }
+        for p in ["\\_INI", "\\_SB._INI"] { if self.lookup(p).is_some() { if let Err(e) = self.eval(p, Vec::new()) { self.say(&format!("{}: {}", p, e)); } } }
         let mut todo = self.nodes[ROOT as usize].kids.clone();
         while let Some(d) = todo.pop() {
             if matches!(self.obj(d), Obj::Device | Obj::Processor | Obj::Thermal) {
                 let p = self.path(d);
-                let sta = match self.kid(d, b"_STA") { Some(_) => match self.eval(&format!("{}._STA", p), Vec::new()) { Ok(o) => if let Object::Integer(v) = &*o { *v } else { 0 }, Err(e) => { self.say(&e); 8 } }, None => 0xF };
+                let sta = match self.kid(d, b"_STA") { Some(_) => match self.eval(&format!("{}._STA", p), Vec::new()) { Ok(o) => if let Object::Integer(v) = &*o { *v } else { 0 }, Err(e) => { self.say(&format!("{}._STA: {}", p, e)); 8 } }, None => 0xF };
                 if sta & 1 != 0 {
                     n += 1;
-                    if self.kid(d, b"_INI").is_some() { if let Err(e) = self.eval(&format!("{}._INI", p), Vec::new()) { self.say(&e); } }
+                    if self.kid(d, b"_INI").is_some() { if let Err(e) = self.eval(&format!("{}._INI", p), Vec::new()) { self.say(&format!("{}._INI: {}", p, e)); } }
                 } else if sta & 8 == 0 { continue; }
             } else if !matches!(self.obj(d), Obj::None) { continue; }
             todo.extend(self.nodes[d as usize].kids.iter().copied());

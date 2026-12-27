@@ -185,6 +185,14 @@ pub fn rescue(what: impl FnOnce() -> String, rbp: u64) {
     unsafe { guard_leave(f) }
 }
 
+/// Something for the same list: what the last start ended with (laststop.rs).
+pub fn tell(l: String) { if let Some(mut t) = TOLD.try_lock() { t.push(l); } }
+/// The work that is being done here, for the stop screen.
+pub fn work() -> Option<String> {
+    let f = mine(false).map(|s| s.0.top.load(Relaxed) as *const Frame).filter(|f| !f.is_null())?;
+    let f = unsafe { &*f };
+    Some(core::str::from_utf8(&f.name[..f.len.min(40)]).unwrap_or("?").into())
+}
 /// How often it has happened.
 pub fn failures() -> u32 { FAILED.load(Acquire) }
 /// /proc/driver/failed

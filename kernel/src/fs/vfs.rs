@@ -292,7 +292,7 @@ pub fn init() {
 pub fn ensure(n: &Node) {
     let (loaded, img, vol, on_disk) = { let g = n.inner.lock(); (g.loaded, g.img, g.vol, g.on_disk) };
     if loaded { return; }
-    if vol >= super::procfs::FDINFO { super::procfs::load_dir(n, vol); } else if vol == super::overlay::OVERLAY { super::overlay::load(n); } else if img != 0 { load_image(n); } else if vol != 0 && !on_disk { crate::fs::volume::load(n); } else { crate::fs::diskroot::load(n); }
+    if vol == crate::drivers::efi::UNREAD { crate::drivers::efi::fill(n); } else if vol >= super::procfs::FDINFO { super::procfs::load_dir(n, vol); } else if vol == super::overlay::OVERLAY { super::overlay::load(n); } else if img != 0 { load_image(n); } else if vol != 0 && !on_disk { crate::fs::volume::load(n); } else { crate::fs::diskroot::load(n); }
 }
 
 /// Is the file's data, as it is now, in the boot image? (`img` goes when a
@@ -352,6 +352,7 @@ fn load_image(n: &Node) {
 /// Like `ensure`, for directories only (path walks never read file data).
 pub fn ensure_dir(n: &Node) {
     let (need, vol, on_disk) = { let g = n.inner.lock(); (!g.loaded && matches!(g.kind, Kind::Dir(_)), g.vol, g.on_disk) };
+    if need && vol == crate::drivers::efi::UNREAD { return crate::drivers::efi::fill(n); }
     if need && vol >= super::procfs::FDINFO { return super::procfs::load_dir(n, vol); }
     if need && vol == super::overlay::OVERLAY { return super::overlay::load(n); }
     if need { if vol != 0 && !on_disk { crate::fs::volume::load(n); } else { crate::fs::diskroot::load(n); } }

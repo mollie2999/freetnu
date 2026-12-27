@@ -492,7 +492,7 @@ pub fn halt_others() {
 // ---------------------------------------------------------------- bring-up
 
 pub use super::start::{MpInfo, MpResponse};
-use super::start::{ap_helper, ap_trampoline};
+use super::start::{ap_helper, ap_rest, ap_trampoline};
 
 const AP_STACK: usize = 64 * 1024;
 
@@ -559,8 +559,27 @@ fn new_stack() -> u64 {
     (stack.as_ptr() as u64 + AP_STACK as u64) & !0xF
 }
 
+/// Processors that rest for good.
+#[no_mangle]
+static AP_RESTS: AtomicU32 = AtomicU32::new(0);
+/// Who is not wanted (nosmp, maxcpus, more than MAX_CPUS) still waits in the boot loader's
+/// code, whose memory is about to be somebody else's and not for code: it would fault with
+/// nothing to handle that, and the computer would start again. It rests in the kernel's.
+fn put_away() {
+    let Some(r) = crate::limine::MP.response() else { return };
+    let mut n = 0;
+    for i in 0..r.cpu_count as usize {
+        let info = unsafe { &**r.cpus.add(i) };
+        if info.name() != r.first() && info.goto_address.compare_exchange(0, ap_rest as usize as u64, Ordering::SeqCst, Ordering::SeqCst).is_ok() { n += 1; }
+    }
+    let t0 = super::pit::uptime_us();
+    while AP_RESTS.load(Ordering::Acquire) < n && super::pit::uptime_us() - t0 < 200_000 { core::hint::spin_loop(); }
+    if n > 0 { crate::klog!("smp: {} of {} other processors are not used", AP_RESTS.load(Ordering::Acquire), n); }
+}
+
 /// Start the application processors (after init is running).
-pub fn start_aps() {
+pub fn start_aps() { start_them(); put_away(); }
+fn start_them() {
     if crate::cmdline_arg("nosmp").is_some() { crate::klog!("smp: disabled (nosmp)"); return; }
     if !super::lapic::setup_for_smp(super::pit::HZ) { crate::klog!("smp: no usable local APIC, staying on one CPU"); return; }
     let Some(r) = crate::limine::MP.response() else { crate::klog!("smp: the bootloader started no other CPUs"); return };
