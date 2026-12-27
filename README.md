@@ -109,7 +109,7 @@ run on it, from `bash` and `curl` to KDE Plasma 6 and Firefox.
 | **Firmware** | BIOS and UEFI (Limine). ACPI: poweroff, reboot, AML namespace, EC queries. |
 | **Graphics** | Native resolution through the firmware framebuffer, drawn by the CPU (Mesa llvmpipe/lavapipe). The kde-desktop edition also has the Intel (i915), Radeon and AMDGPU kernel drivers, from OpenBSD's port of Linux's: they are **new and not tested on real hardware yet**. If one hangs, or nobody logs in after its first start, the next boot leaves it off; *Safe graphics* in the boot menu does too. For NVIDIA GPUs from Turing (GTX 16, RTX 20) on there are NVIDIA's open kernel modules, installed by invidio together with NVIDIA's libraries: they load and look for the card in a simulation, and have **never run on a real one**; drawing on the laptop's panel through them (PRIME) is not there yet. See [invidio](https://github.com/tnuproject/invidio). |
 | **Backlight** | Intel PCH PWM (LCD) and eDP AUX DPCD (OLED). ACPI `_BCM` and brightness hotkeys. |
-| **Storage** | NVMe, AHCI (SATA SSD/HDD), eMMC (up to HS200) and SD card readers on PCI, USB mass storage (bulk-only SCSI), virtio-blk and virtio-scsi disks. GPT and MBR partitions. |
+| **Storage** | NVMe, also behind Intel VMD (RST), AHCI (SATA SSD/HDD), in Intel's RAID mode too, eMMC (up to HS200) and SD card readers on PCI, USB mass storage (bulk-only SCSI), virtio-blk and virtio-scsi disks. GPT and MBR partitions. |
 | **Filesystems** | ext3/ext4 root (JBD2 journal, extents, htree directories, page cache for large files, xattrs and POSIX ACLs). FAT12/16/32 and exFAT volumes read-write with long names; ext2/ext3/ext4 and NTFS volumes (USB disks, other partitions) read-write. Btrfs (subvolumes, zlib, LZO and zstd, checksums, all RAID levels, with a disk missing too) and XFS (versions 4 and 5) read-only. Swap on partitions and files. |
 | **USB** | xHCI (USB 2/3, MSI-X), hubs at any depth, HID boot keyboards and mice, mass storage, hot-plug. Every other device is reachable from user space through usbfs (`/dev/bus/usb`, libusb): fingerprint readers (libfprint/fprintd), `lsusb`, pyusb… |
 | **USB audio** | Headsets, microphones, speakers and converters (USB audio class 1 and 2), each as a sound card of its own, with their volume buttons. Tested with a simulated device, not with real ones yet. |
@@ -128,8 +128,8 @@ run on it, from `bash` and `curl` to KDE Plasma 6 and Firefox.
 The reference machine is an ASUS Vivobook (Intel Tiger Lake + NVIDIA RTX 3050,
 AX201 Wi-Fi, OLED panel). The full system is tested in QEMU on every change.
 
-**Firmware settings for real machines:** set SATA mode to AHCI (not RAID/RST),
-turn Intel VMD off (otherwise the disks are hidden), and turn Secure Boot off.
+**Firmware settings for real machines:** turn Secure Boot off. Intel VMD and RAID/RST
+mode may stay on; disks that are part of a RAID of the firmware's can only be read.
 
 ## Architecture
 

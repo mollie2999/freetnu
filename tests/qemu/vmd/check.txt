@@ -1,0 +1,19 @@
+WAIT login:
+SEND root\n
+WAIT assword
+SEND freetnu\n
+WAIT #
+SEND dmesg | grep -i "vmd\|nvme\|raid"; lspci | tail -8; echo ON"E"\n
+WAIT ONE
+SEND for d in /dev/nvme0n1 /dev/nvme1n1; do head -c 15 $d; echo; done; echo TW"O"\n
+WAIT behind a port
+WAIT behind a switch
+WAIT TWO
+SEND echo "written well" | dd of=/dev/nvme1n1 bs=512 seek=8 conv=notrunc,fsync 2>/dev/null; dd if=/dev/nvme1n1 bs=512 skip=8 count=1 2>/dev/null | head -c 12; echo; echo THRE"E"\n
+WAIT written well
+WAIT THREE
+SEND cat /sys/block/sda/ro; (echo x > /dev/sda) 2>&1; echo FOU"R"\n
+WAIT 1
+WAIT FOUR
+SEND poweroff\n
+SLEEP 4

@@ -217,8 +217,19 @@ pub enum Naming { Sd, Nvme, Vd, /// eMMC and SD cards
 
 pub fn register(dev: Box<dyn Disk>, nvme: bool) { register_as(dev, if nvme { Naming::Nvme } else { Naming::Sd }); }
 
+/// Is this one of the disks of a RAID that Intel's firmware has made? Whoever wrote
+/// to one of them alone would destroy it. Its description lies in the last sector
+/// but one, with the number of volumes at 0x39.
+fn raid_member(dev: &mut dyn Disk) -> bool {
+    let (n, ss) = (dev.sectors(), dev.sector_size());
+    if n < 2048 || !(512..=4096).contains(&ss) { return false; }
+    let mut b = alloc::vec![0u8; ss];
+    dev.read(n - 2, &mut b) && b.starts_with(b"Intel Raid ISM Cfg Sig. ") && b[0x39] != 0
+}
+
 /// Returns the index of the block device.
-pub fn register_as(dev: Box<dyn Disk>, naming: Naming) -> usize {
+pub fn register_as(mut dev: Box<dyn Disk>, naming: Naming) -> usize {
+    let raid = matches!(naming, Naming::Nvme | Naming::Sd) && raid_member(&mut *dev);
     let mut disks = DISKS.lock();
     // the lowest name not held by a disk that is still present (a removed
     // USB disk's letter is reused, as on Linux)
@@ -233,7 +244,8 @@ pub fn register_as(dev: Box<dyn Disk>, naming: Naming) -> usize {
     if !matches!(naming, Naming::Dm(_)) { crate::klog!("{}: {} {} [{} sectors of {} bytes, {}]", name, dev.kind(), dev.model(), dev.sectors(), dev.sector_size(), human(sz)); }
     let idx = disks.len();
     let sectors = dev.sectors();
-    let (ss, ro) = (dev.sector_size(), dev.read_only());
+    if raid { crate::klog!("{}: part of a RAID made by the firmware (Intel RST): it can only be read, so that the RAID stays whole", name); }
+    let (ss, ro) = (dev.sector_size(), dev.read_only() || raid);
     disks.push(Arc::new(Slot { ss: AtomicUsize::new(ss), sectors, ro, e: Mutex::new(DiskEntry { dev, name: name.clone(), major, minor_base, wrote: 1, safe: 0, flushing: None, lost: 0, line: VecDeque::new(), bytes: 0, want: 0 }) }));
     drop(disks);
     let b = add_blk(BlockDev { name, disk: idx, start: 0, count: sectors, part: 0, major, minor: minor_base, label: String::new(), uuid: String::new(), type_guid: String::new() });

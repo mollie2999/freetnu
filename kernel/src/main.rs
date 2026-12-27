@@ -350,6 +350,7 @@ extern "C" fn kmain() -> ! {
     compat::bsd::init();
     drivers::splash::at(24);
     // ------------------------------------------------------------- storage
+    guard::run("VMD", drivers::vmd::probe);
     let ndisks = guard::run("disks", crate::drivers::block::init).unwrap_or(0);
     klog!("block: {} disk(s) (SATA, NVMe, eMMC, VirtIO)", ndisks);
     guard::run("virtio", crate::drivers::virtio::init);

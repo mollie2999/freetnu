@@ -13,14 +13,14 @@ use alloc::{format, string::String, vec::Vec};
 
 type Range = (u64, u64); // first, last
 
-fn read(d: &PciDevice, r: u8) -> u32 { pci::read32(d.bus, d.dev, d.func, r) }
-fn write(d: &PciDevice, r: u8, v: u32) { pci::write32(d.bus, d.dev, d.func, r, v) }
+pub fn read(d: &PciDevice, r: u8) -> u32 { pci::read32(d.bus, d.dev, d.func, r) }
+pub fn write(d: &PciDevice, r: u8, v: u32) { pci::write32(d.bus, d.dev, d.func, r, v) }
 
-struct Bar { reg: u8, wide: bool, at: u64, size: u64 }
+pub struct Bar { pub reg: u8, pub wide: bool, pub at: u64, pub size: u64 }
 
 /// The memory BARs of a device. How large one is can only be asked by moving
 /// it, so the device does not answer to memory accesses meanwhile.
-fn bars(d: &PciDevice) -> Vec<Bar> {
+pub fn bars(d: &PciDevice) -> Vec<Bar> {
     let kind = (read(d, 0x0C) >> 16) & 0x7F;
     let (mut r, end) = (0x10u8, match kind { 0 => 0x28, 1 => 0x18, _ => return Vec::new() });
     let cmd = read(d, 4) & 0xFFFF;

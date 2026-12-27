@@ -37,8 +37,8 @@ On Windows, use a program such as Rufus in its "DD image" mode.
 
 ## Start from it
 
-1. In the firmware settings of the computer, turn **Secure Boot** off and set
-   the disk controller to **AHCI** (not RAID, RST or VMD).
+1. In the firmware settings of the computer, turn **Secure Boot** off. The disk
+   controller may be set to AHCI, RST or VMD.
 2. Choose the stick in the boot menu of the firmware, often F12, F11, F8 or Esc.
 3. The FreeTNU menu waits three seconds and starts the first entry.
 

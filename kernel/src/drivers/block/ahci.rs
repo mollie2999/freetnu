@@ -38,12 +38,24 @@ fn wait(mut f: impl FnMut() -> bool, ms: u64) -> bool {
 pub fn probe() {
     let devs: alloc::vec::Vec<PciDevice> = pci::DEVICES.lock().iter().filter(|d| d.class == 0x01 && (d.subclass == 0x06 || d.subclass == 0x04)).cloned().collect();
     for d in devs {
-        if d.subclass == 0x04 || d.prog_if != 0x01 {
-            crate::klog!("ahci: {:02x}:{:02x}.{} is in RAID/vendor mode ({:04x}:{:04x}); set SATA mode to AHCI in the firmware setup", d.bus, d.dev, d.func, d.vendor, d.device);
-            if d.subclass == 0x04 { continue; }
+        // Intel's chipsets in RAID mode ("RST") are the same controller with another
+        // class; the disks are there one by one (mod.rs: those of a RAID can only be read).
+        if d.subclass == 0x04 {
+            if d.vendor != 0x8086 || super::super::vmd::is(&d) || !unsafe { answers(&d) } { continue; }
+            crate::klog!("ahci: {:02x}:{:02x}.{} is in RAID mode ({:04x}:{:04x})", d.bus, d.dev, d.func, d.vendor, d.device);
         }
         crate::guard::run("SATA controller", || unsafe { attach(&d) });
     }
+}
+
+/// Are there AHCI's registers behind the sixth base address?
+unsafe fn answers(d: &PciDevice) -> bool {
+    let (base, io) = bar(d, 5);
+    if io || base == 0 { return false; }
+    enable(d);
+    let hba = map_mmio(base, 0x1100);
+    let (cap, pi, vs) = (r32(hba), r32(hba + 0x0C), r32(hba + 0x10));
+    cap != !0 && cap != 0 && pi != 0 && pi != !0 && matches!(vs >> 16, 0 | 1)
 }
 
 unsafe fn attach(d: &PciDevice) {

@@ -5,6 +5,7 @@ use crate::arch::cpu::{inl, outl};
 #[cfg(not(target_arch = "x86_64"))]
 use crate::arch::cpu::{mmio_read, mmio_write};
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
 use spin::Mutex;
 
 #[derive(Clone, Copy, Debug)]
@@ -17,21 +18,92 @@ pub struct PciDevice {
 pub static DEVICES: Mutex<Vec<PciDevice>> = Mutex::new(Vec::new());
 
 #[cfg(target_arch = "x86_64")]
-fn raw_read(bus: u8, dev: u8, func: u8, off: u8) -> u32 {
+fn own_read(bus: u8, dev: u8, func: u8, off: u8) -> u32 {
     let addr = 0x8000_0000u32 | (bus as u32) << 16 | (dev as u32) << 11 | (func as u32) << 8 | (off as u32 & 0xFC);
     unsafe { outl(0xCF8, addr); inl(0xCFC) }
 }
 #[cfg(target_arch = "x86_64")]
-fn raw_write(bus: u8, dev: u8, func: u8, off: u8, v: u32) {
+fn own_write(bus: u8, dev: u8, func: u8, off: u8, v: u32) {
     let addr = 0x8000_0000u32 | (bus as u32) << 16 | (dev as u32) << 11 | (func as u32) << 8 | (off as u32 & 0xFC);
     unsafe { outl(0xCF8, addr); outl(0xCFC, v) }
 }
 
 /// (without a PC's ports all of them are in memory)
 #[cfg(not(target_arch = "x86_64"))]
-fn raw_read(bus: u8, dev: u8, func: u8, off: u8) -> u32 { ecam(bus, dev, func).map_or(!0, |p| unsafe { mmio_read(crate::mm::phys_to_virt(p + (off & 0xFC) as u64) as *const u32) }) }
+fn own_read(bus: u8, dev: u8, func: u8, off: u8) -> u32 { own_ecam(bus, dev, func).map_or(!0, |p| unsafe { mmio_read(crate::mm::phys_to_virt(p + (off & 0xFC) as u64) as *const u32) }) }
 #[cfg(not(target_arch = "x86_64"))]
-fn raw_write(bus: u8, dev: u8, func: u8, off: u8, v: u32) { if let Some(p) = ecam(bus, dev, func) { unsafe { mmio_write(crate::mm::phys_to_virt(p + (off & 0xFC) as u64) as *mut u32, v) } } }
+fn own_write(bus: u8, dev: u8, func: u8, off: u8, v: u32) { if let Some(p) = own_ecam(bus, dev, func) { unsafe { mmio_write(crate::mm::phys_to_virt(p + (off & 0xFC) as u64) as *mut u32, v) } } }
+
+/// Buses of a PCI domain that is reached through a device (vmd.rs), at numbers
+/// that no other bus has: `count` from `at` on. In the domain the first of them
+/// is `first`; its configuration registers are in memory from `base` on.
+#[derive(Clone, Copy, Debug)]
+pub struct Window { pub base: u64, pub first: u8, pub at: u8, pub count: u8 }
+static WINDOWS: Mutex<Vec<Window>> = Mutex::new(Vec::new());
+static WINDOWED: AtomicBool = AtomicBool::new(false);
+
+fn window(bus: u8) -> Option<Window> {
+    if !WINDOWED.load(Ordering::Relaxed) { return None; }
+    WINDOWS.lock().iter().find(|w| bus >= w.at && bus - w.at < w.count).copied()
+}
+
+/// Numbers for `count` buses of a domain; fewer if there are not so many in a row.
+pub fn add_window(base: u64, first: u8, count: u8) -> Option<Window> {
+    let mut used = [false; 256];
+    used[0] = true;
+    for d in DEVICES.lock().iter() {
+        used[d.bus as usize] = true;
+        if (d.class, d.subclass) == (6, 4) { let r = read32(d.bus, d.dev, d.func, 0x18); for b in r >> 8 & 0xFF..=r >> 16 & 0xFF { used[b as usize] = true; } }
+    }
+    for w in WINDOWS.lock().iter() { for b in 0..w.count { used[(w.at + b) as usize] = true; } }
+    let (mut n, mut at) = (0u8, 0u8);
+    for b in (1..=255u8).rev() { if used[b as usize] { if n >= 2 { break; } n = 0; continue; } n += 1; at = b; if n == count { break; } }
+    if n < 2 { return None; }
+    let w = Window { base, first, at, count: n };
+    WINDOWS.lock().push(w);
+    WINDOWED.store(true, Ordering::Relaxed);
+    Some(w)
+}
+
+/// The function at an address, if there is one.
+pub fn look(bus: u8, dev: u8, func: u8) -> Option<PciDevice> {
+    let id = read32(bus, dev, func, 0);
+    if id & 0xFFFF == 0xFFFF || id == 0 { return None; }
+    let cls = read32(bus, dev, func, 0x08);
+    Some(PciDevice { bus, dev, func, vendor: id as u16, device: (id >> 16) as u16, class: (cls >> 24) as u8, subclass: (cls >> 16) as u8, prog_if: (cls >> 8) as u8 })
+}
+
+/// The bus numbers a bridge in a window has in its registers are the domain's.
+fn renumber(w: &Window, bus: u8, dev: u8, func: u8, v: u32, by: u8) -> u32 {
+    if (in_window(w, bus, dev, func, 0x0C) >> 16) & 0x7F != 1 { return v; }
+    let n = |i: u32| { let b = (v >> i) as u8; if v & 0xFF_FF00 == 0 { b as u32 } else { b.wrapping_add(by) as u32 } };
+    v & 0xFF00_0000 | n(16) << 16 | n(8) << 8 | n(0)
+}
+fn in_window(w: &Window, bus: u8, dev: u8, func: u8, off: u16) -> u32 {
+    let Some(p) = window_place(w, bus, dev, func) else { return !0 };
+    unsafe { core::ptr::read_volatile(crate::mm::phys_to_virt(p + (off & 0xFFC) as u64) as *const u32) }
+}
+fn window_place(w: &Window, bus: u8, dev: u8, func: u8) -> Option<u64> {
+    if dev > 31 || func > 7 { return None; }
+    let p = w.base + (((bus - w.at) as u64) << 20 | (dev as u64) << 15 | (func as u64) << 12);
+    crate::mm::paging::map_phys(p, 4096, true);
+    Some(p)
+}
+
+fn raw_read(bus: u8, dev: u8, func: u8, off: u8) -> u32 {
+    let Some(w) = window(bus) else { return own_read(bus, dev, func, off) };
+    let v = in_window(&w, bus, dev, func, off as u16);
+    if off & 0xFC == 0x18 { renumber(&w, bus, dev, func, v, w.at.wrapping_sub(w.first)) } else { v }
+}
+fn raw_write(bus: u8, dev: u8, func: u8, off: u8, v: u32) {
+    let Some(w) = window(bus) else { return own_write(bus, dev, func, off, v) };
+    let v = if off & 0xFC == 0x18 { renumber(&w, bus, dev, func, v, w.first.wrapping_sub(w.at)) } else { v };
+    if let Some(p) = window_place(&w, bus, dev, func) {
+        let p = crate::mm::phys_to_virt(p + (off & 0xFC) as u64) as *mut u32;
+        // (read back: what comes next may already need it)
+        unsafe { core::ptr::write_volatile(p, v); core::ptr::read_volatile(p); }
+    }
+}
 
 pub fn read32(bus: u8, dev: u8, func: u8, off: u8) -> u32 {
     if let Some(m) = masked(bus, dev, func, off) {
@@ -54,6 +126,10 @@ pub fn write32(bus: u8, dev: u8, func: u8, off: u8, v: u32) {
 static ECAM: spin::Once<Option<(u64, u8, u8)>> = spin::Once::new();
 
 fn ecam(bus: u8, dev: u8, func: u8) -> Option<u64> {
+    match window(bus) { Some(w) => window_place(&w, bus, dev, func), None => own_ecam(bus, dev, func) }
+}
+
+fn own_ecam(bus: u8, dev: u8, func: u8) -> Option<u64> {
     let (base, first, last) = (*ECAM.call_once(find_ecam))?;
     if bus < first || bus > last { return None; }
     let p = base + ((bus as u64) << 20 | (dev as u64) << 15 | (func as u64) << 12);

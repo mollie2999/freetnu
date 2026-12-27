@@ -104,9 +104,6 @@ pub struct NvmeNs { ctrl: Arc<Mutex<Ctrl>>, nsid: u32, sectors: u64, ss: usize, 
 pub fn probe() {
     let devs: alloc::vec::Vec<PciDevice> = pci::DEVICES.lock().iter().filter(|d| d.class == 0x01 && d.subclass == 0x08 && d.prog_if == 0x02).cloned().collect();
     for d in devs { crate::guard::run("NVMe drive", || unsafe { attach(&d) }); }
-    if pci::DEVICES.lock().iter().any(|d| d.vendor == 0x8086 && matches!(d.device, 0x201D | 0x467F | 0x4C3D | 0x7D0B | 0x9A0B | 0xA77F | 0xAD0B | 0x0B26 | 0x28C0)) {
-        crate::klog!("nvme: Intel VMD controller present: NVMe drives behind it are hidden; disable VMD (\"RST\") in the firmware setup");
-    }
 }
 
 /// Reset the controller and start it with the admin queue.
