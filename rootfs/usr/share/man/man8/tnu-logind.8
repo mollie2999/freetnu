@@ -1,5 +1,5 @@
 .\" FreeTNU manual page. BSD 2-Clause license, see LICENSE in the source tree.
-.Dd December 22, 2026
+.Dd December 27, 2026
 .Dt TNU-LOGIND 8
 .Os
 .Sh NAME
@@ -158,16 +158,24 @@ Any other method of the manager fails with
 The caller becomes the controller of the session.
 A previous controller loses control, whatever the
 .Ar force
-argument says.
+argument says: the display is taken back from it, so that the greeter need
+not have ended before the user's compositor shows its picture, and it gets the
+signal
+.Li PauseDevice
+with the reason
+.Ql gone
+for each of its devices.
 Control also ends when the controller leaves the bus.
 .It Li ReleaseControl
-Give control back.
+Give control and the display back.
 .It Li TakeDevice
 For the controller only: open the character device with the given major
 and minor number, read-write and non-blocking, and return the descriptor
 with
 .Ar inactive
 false.
+The descriptor of a graphics card is the one that may change the picture
+.Pq DRM master .
 The device node is
 .Pa /dev/dri/card Ns Ar N
 or
@@ -185,7 +193,8 @@ Errors:
 .Li org.freedesktop.DBus.Error.AccessDenied .
 .It Li ReleaseDevice
 Forget the device.
-The descriptor handed out stays usable.
+The descriptor handed out stays usable, but that of a graphics card changes
+the picture no more.
 .It Li Lock , Unlock
 Emit the signal of the same name on the session, for the screen locker of
 the desktop.
@@ -224,14 +233,15 @@ of the manager,
 .Li Lock
 and
 .Li Unlock
-of the session.
+of the session, and
+.Li PauseDevice
+to a controller that another one replaces.
 The other signals named in the introspection data
 .Po
 .Li SessionNew ,
 .Li SessionRemoved ,
 .Li SeatNew ,
 .Li SeatRemoved ,
-.Li PauseDevice ,
 .Li ResumeDevice
 .Pc
 and
@@ -403,7 +413,7 @@ more than one seat or session; switching of virtual terminals
 .Li SwitchTo
 answers and stays where it is
 .Pc ;
-pausing and resuming of devices; working inhibitor locks; idle and lock
+resuming of devices; working inhibitor locks; idle and lock
 hints that are remembered; handling of the lid and of the power and sleep
 keys;
 .Li Halt ,
