@@ -646,6 +646,9 @@ pub fn load_with_object(name: &str, layer: &str, path: &str) -> Result<(), i64> 
 /// The task that runs a driver's start (0: none).
 static STARTING: AtomicU32 = AtomicU32::new(0);
 
+/// Is this the start of an image?
+pub fn starting() -> bool { let s = STARTING.load(Ordering::Relaxed); s != 0 && s == crate::proc::current_pid() }
+
 /// A driver image did something the kernel cannot go on from (`what`) in the
 /// current task. While it starts, or in a thread of its own after that
 /// failed, the machine is worth more than the driver: the image is given up,
@@ -663,12 +666,13 @@ pub fn give_up(what: &str, rip: u64) -> bool {
     let failed = at.map_or(false, |i| images[i].state != State::Live);
     if !start && !failed { return false; }
     let place = at.map(|i| format!("{}+{:#x}", images[i].name, rip - images[i].base)).unwrap_or_else(|| format!("{:#x}", rip));
+    let wlan = images.last().map_or(false, |i| crate::drivers::wlan::FROM_LINUX.contains(&i.name.as_str()));
     let nvidia = images.last().map_or(false, |i| i.name.starts_with("nvidia"));
     if start { if let Some(i) = images.last_mut() { i.state = State::Failed(-5); } }
     drop(images);
     STARTING.store(0, Ordering::Relaxed);
     crate::klog!("\x1b[31mkmod: a driver failed: {} at {}\x1b[0m", what, place);
-    if start { crate::drivers::gpu::give_up(nvidia); }
+    if start && !wlan { crate::drivers::gpu::give_up(nvidia); }
     true
 }
 
@@ -770,7 +774,8 @@ pub fn init() {
 }
 
 /// /proc/modules, and /proc/sys/kernel/kmod_load: root writes a driver name
-/// to load its image, or `@gfx` for the GPU driver this machine needs.
+/// to load its image, `@gfx` for the GPU driver this machine needs, or
+/// `@wlan` for those of its wireless cards.
 pub const LOAD_ID: u16 = 2100;
 pub fn init_files() {
     use crate::fs::vfs::{self, Device, Kind, ProcFile};
@@ -785,6 +790,8 @@ pub fn attr_write(data: &[u8]) -> i64 {
     let name = s.trim();
     let r = if name == "@gfx" {
         if !crate::proc::cred::capable(CAP_SYS_MODULE) { Err(EPERM) } else { crate::drivers::gpu::load_driver() }
+    } else if name == "@wlan" {
+        if !crate::proc::cred::capable(CAP_SYS_MODULE) { Err(EPERM) } else { crate::drivers::wlan::load_drivers() }
     } else { load_for_caller(name) };
     match r { Ok(()) => data.len() as i64, Err(e) => e }
 }

@@ -9,12 +9,19 @@ pub mod ids;
 
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
 use spin::Mutex;
 
 /// Drivers with a native FreeTNU implementation (attach in drivers::net).
 /// All but iwx's second one, in Rust, are OpenBSD's (compat/bsd).
 pub const PORTED: &[&str] = &["acx", "an", "ath", "athn", "atu", "atw", "bwfm", "bwi", "ipw", "iwi", "iwm", "iwn", "iwx", "malo", "mtw", "mwx", "otus", "pgt", "qwx", "qwz", "ral", "rsu", "rtw", "rtwn", "rum", "run",
     "uath", "upgt", "ural", "urtw", "urtwn", "wi", "wpi", "zyd"];
+
+/// Drivers written for Linux, under licences that allow it, on our own copy of
+/// what they expect of Linux (compat/bsd/linuxwlan). Each is an image that is
+/// loaded where there is a card for it.
+pub const FROM_LINUX: &[&str] = &["rtw88", "rtw89", "ath9k", "ath10k", "mt76", "wlsimlx"];
+fn has_driver(name: &str) -> bool { PORTED.contains(&name) || FROM_LINUX.contains(&name) }
 
 pub struct Seen { pub bus: &'static str, pub vendor: u16, pub device: u16, pub location: String, pub driver: usize, pub oses: u8 }
 
@@ -41,7 +48,7 @@ fn report(bus: &'static str, v: u16, d: u16, loc: String) -> bool {
     let pick = m.iter().find(|(i, _)| !matches!(ids::DRIVERS[*i].0, "iwlwifi" | "rtw88" | "rtw89" | "mt76" | "ath10k" | "ath11k" | "ath12k")).unwrap_or(&m[0]);
     let (name, desc, fw, _) = ids::DRIVERS[pick.0];
     let others: Vec<&str> = m.iter().filter(|x| x.0 != pick.0).map(|x| ids::DRIVERS[x.0].0).collect();
-    let ported = PORTED.contains(&name);
+    let ported = has_driver(name);
     crate::klog!("wlan: {} {:04x}:{:04x} at {}: {} — BSD driver {}({}){}{}",
         bus, v, d, loc, desc, name, oses(pick.1),
         if others.is_empty() { String::new() } else { alloc::format!(", also {}", others.join(", ")) },
@@ -58,6 +65,57 @@ pub fn pci_device(d: &crate::drivers::pci::PciDevice) -> bool {
 /// Called by the xHCI driver for every enumerated USB device.
 pub fn usb_device(v: u16, d: u16, port: u8) -> bool { report("usb", v, d, alloc::format!("usb port {}", port)) }
 
+/// `@wlan` has been written to kmod_load: the files are there.
+static READY: AtomicBool = AtomicBool::new(false);
+
+/// The image for a card (`pci|usb vvvv:dddd NAME`, a line each: made with the
+/// images by tools/mkwlan.py).
+fn image_for(table: &[u8], bus: &str, v: u16, d: u16) -> Option<String> {
+    let id = alloc::format!("{:04x}:{:04x}", v, d);
+    core::str::from_utf8(table).ok()?.lines().find_map(|l| {
+        let mut f = l.split_whitespace();
+        if f.next()? == bus && f.next()? == id { f.next().map(String::from) } else { None }
+    })
+}
+
+fn load_image(name: &str) {
+    if crate::kmod::loaded(name) || !crate::kmod::exists(name) { return; }
+    match crate::cmdline_arg(name) {
+        Some("off") => crate::klog!("wlan: {} stays off (boot option {}=off)", name, name),
+        _ => { let _ = crate::kmod::load(name); }
+    }
+}
+
+/// `@wlan` written to /proc/sys/kernel/kmod_load: the images for the wireless
+/// cards that no other driver has taken. Those of cards that are plugged in
+/// later follow by themselves.
+pub fn load_drivers() -> Result<(), i64> {
+    if crate::cmdline_arg("wlansim") == Some("linux") { load_image("wlsimlx"); }
+    READY.store(true, Ordering::Relaxed);
+    let Some(table) = crate::kmod::read_table("modules.wlan") else { return Ok(()) };
+    let taken: Vec<(u8, u8, u8)> = crate::net::with(|n| n.ifs.iter().filter_map(|i| i.driver.pci()).collect());
+    let mut names: Vec<String> = Vec::new();
+    for d in crate::drivers::pci::DEVICES.lock().iter().filter(|d| d.class == 2 && !taken.contains(&(d.bus, d.dev, d.func))) {
+        if let Some(n) = image_for(&table, "pci", d.vendor, d.device) { if !names.contains(&n) { names.push(n); } }
+    }
+    for (v, d) in FREE.lock().drain(..) {
+        if let Some(n) = image_for(&table, "usb", v, d) { if !names.contains(&n) { names.push(n); } }
+    }
+    for n in names { load_image(&n); }
+    Ok(())
+}
+
+/// USB devices without a driver that were there before the files.
+static FREE: Mutex<Vec<(u16, u16)>> = Mutex::new(Vec::new());
+
+/// From the thread that attaches USB devices: nobody has taken this one.
+#[no_mangle]
+pub extern "C" fn freetnu_wlan_card(v: u32, d: u32) {
+    let (v, d) = (v as u16, d as u16);
+    if !READY.load(Ordering::Relaxed) { let mut f = FREE.lock(); if !f.contains(&(v, d)) && f.len() < 64 { f.push((v, d)); } return; }
+    if let Some(n) = crate::kmod::read_table("modules.wlan").and_then(|t| image_for(&t, "usb", v, d)) { load_image(&n); }
+}
+
 /// /proc/wlandevs
 pub fn proc_text() -> String {
     use core::fmt::Write;
@@ -66,7 +124,7 @@ pub fn proc_text() -> String {
     for e in SEEN.lock().iter() {
         let (name, desc, fw, _) = ids::DRIVERS[e.driver];
         let _ = writeln!(s, "{}\t{:04x}:{:04x}\t{}\t{}\t{}\t{}\t{}\t{}", e.bus, e.vendor, e.device, e.location, name, oses(e.oses),
-            if PORTED.contains(&name) { "native" } else { "recognized" }, if fw.is_empty() { "-" } else { fw }, desc);
+            if has_driver(name) { "native" } else { "recognized" }, if fw.is_empty() { "-" } else { fw }, desc);
     }
     s
 }

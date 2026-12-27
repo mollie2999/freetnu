@@ -579,7 +579,9 @@ static AIR: spin::Mutex<Option<WlSim>> = spin::Mutex::new(None);
 /// Is it asked for (`wlansim`; `wlansim=rust` is this file's own station)?
 #[no_mangle]
 pub extern "C" fn freetnu_wlsim_probe(mac: *mut u8) -> i32 {
-    if !crate::cmdline_arg("wlansim").is_some_and(|v| v != "rust") { return 0; }
+    // (wlansim=linux: for the simulated card of compat/bsd/linuxwlan, an image)
+    let taken = AIR.lock().is_some();
+    if taken || !crate::cmdline_arg("wlansim").is_some_and(|v| v != "rust" && (v != "linux" || crate::kmod::starting())) { return 0; }
     let (sim, m) = attach();
     unsafe { core::ptr::copy_nonoverlapping(m.as_ptr(), mac, 6); }
     *AIR.lock() = Some(sim);

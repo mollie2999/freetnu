@@ -1,0 +1,4 @@
+[Service]
+Description=Drivers of wireless cards that are images (/lib/modules/freetnu/modules.wlan)
+Type=oneshot
+Exec=/bin/tsh /etc/bootd/scripts/wlan-driver.sh

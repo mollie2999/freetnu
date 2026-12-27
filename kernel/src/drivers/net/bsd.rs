@@ -102,7 +102,9 @@ impl NetDriver for Bsd {
         let stopped = if self.wlan && error > 0 { alloc::format!(", stopped: {}", if error == 2 { String::from("its firmware is not installed") } else { alloc::format!("error {}", error) }) } else { String::new() };
         let n = unsafe { freetnu_if_describe(self.fi, b.as_mut_ptr(), b.len()) }.clamp(0, 79) as usize;
         let id = if at < 0 { String::new() } else { let id = crate::drivers::pci::read32((at >> 16) as u8, (at >> 8) as u8, at as u8, 0); alloc::format!(" {:04x}:{:04x} at {:02x}:{:02x}.{}", id & 0xffff, id >> 16, at >> 16, (at >> 8) & 255, at & 255) };
-        alloc::format!("OpenBSD {}{}{}{}{}", self.name.trim_end_matches(|c: char| c.is_ascii_digit()), id, if n > 0 { ", " } else { "" }, String::from_utf8_lossy(&b[..n]), stopped)
+        let name = self.name.trim_end_matches(|c: char| c.is_ascii_digit()).trim_end_matches('-');
+        let from = if crate::drivers::wlan::FROM_LINUX.iter().any(|f| name.starts_with(f)) { "Linux" } else { "OpenBSD" };
+        alloc::format!("{} {}{}{}{}{}", from, name, id, if n > 0 { ", " } else { "" }, String::from_utf8_lossy(&b[..n]), stopped)
     }
     fn pci(&self) -> Option<(u8, u8, u8)> { let at = unsafe { freetnu_if_location(self.fi) }; (at >= 0).then_some(((at >> 16) as u8, (at >> 8) as u8, at as u8)) }
     fn set_up(&mut self, up: bool) { unsafe { freetnu_if_request(self.fi, UP, up as c_long) } }
