@@ -842,7 +842,8 @@ impl Hc {
         // (an error that names no TRB is of the oldest)
         let Some(i) = self.asks.iter().position(|a| mine(a) && a.trbs.contains(&ptr)).or_else(|| self.asks.iter().position(|a| mine(a) && !ok)) else { return };
         let a = &mut self.asks[i];
-        if ok && a.trbs.last() != Some(&ptr) { if code == 13 { a.left = t[2] & 0xFF_FFFF; } return; }
+        // (the data stage speaks up only when it was short; not every controller calls it so)
+        if ok && a.trbs.last() != Some(&ptr) { a.left = t[2] & 0xFF_FFFF; return; }
         a.end = Some(if ok { 1 } else { code });
         crate::kthread::kwakeup(chan(a.id));
         if a.urb.is_some() {
@@ -1015,7 +1016,7 @@ impl Hc {
                 let _ = shown;
                 k.leds = Some((iface, lamps));
                 let Some(buf) = self.devs.iter().find(|d| d.slot == slot).map(|d| d.buf) else { continue };
-                let (rid, d) = k.lamps.as_ref().and_then(|l| touchpad::lamps(l, lamps)).unwrap_or((0, alloc::vec![lamps]));
+                let (rid, d) = k.lamps.as_ref().and_then(|l| touchpad::lamps(l, lamps)).filter(|(_, d)| d.len() < 256).unwrap_or((0, alloc::vec![lamps]));
                 unsafe { core::ptr::copy_nonoverlapping(d.as_ptr(), phys_to_virt(buf), d.len()); }
                 self.request_data(slot, [0x21, 9, rid, 2, iface, 0, d.len() as u8, 0], buf, d.len() as u16); // SET_REPORT(output)
                 return;
@@ -1055,6 +1056,8 @@ impl Hc {
             None => {
                 crate::klog!("usb {}-{}: {}-speed device: {}", self.index + 1, place, speed_name, if self.why.is_empty() { "cannot be set up" } else { self.why });
                 self.kbds.retain(|k| k.slot != slot);
+                self.mscs.retain(|m| m.slot != slot);
+                self.devs.retain(|d| d.slot != slot);
                 self.pipes.remove(&slot);
                 self.asks.retain(|a| a.slot != slot);
                 let off = self.command([0, 0, 0, (TRB_DISABLE_SLOT << 10) | ((slot as u32) << 24)]).is_some();
@@ -1067,12 +1070,11 @@ impl Hc {
     }
 
     fn setup_device(&mut self, slot: u8, root: u8, route: u32, depth: u8, speed: u32, parent: u8, pport: u8, tt: (u8, u8)) -> Option<&'static str> {
-        let out_ctx = pmm::alloc_zeroed()?;
+        let out_ctx = self.page()?;
         unsafe { *(phys_to_virt(self.dcbaa) as *mut u64).add(slot as usize) = out_ctx; }
-        let input = pmm::alloc_zeroed()?;
-        let ep0 = Ring::new()?;
+        let input = self.page()?;
+        let ep0 = self.ring()?;
         let ep0_at = ep0.phys;
-        self.scratch.extend([out_ctx, input, ep0_at]);
         self.pipes.insert(slot, Pipe { ring: ep0, halted: false });
         let mps: u32 = match speed { 2 => 8, 1 => 64, 3 => 64, _ => 512 };
         let slot_dw0 = route | (speed << 20) | (1 << 27);
@@ -1091,21 +1093,20 @@ impl Hc {
         self.why = "it does not take an address";
         self.command_for([input as u32, (input >> 32) as u32, 0, (TRB_ADDRESS_DEVICE << 10) | ((slot as u32) << 24)], 1000, true)?;
         self.rest(10); // it may take 2 ms to listen to its new address, some take more
-        let buf = pmm::alloc_zeroed()?;
-        self.scratch.push(buf);
+        let buf = self.page()?;
         let bv = phys_to_virt(buf);
         let mut dev = Dev { uid: UID.fetch_add(1, Ordering::Relaxed), slot, root, route, depth, speed, parent, pport, tt, input, buf, kind: Kind::Other, audio: false, children: [0; 16], hub_ports: 0, hub_ss: false, int_ring: None, int_dci: 0, int_addr: 0, int_changed: false, int_errs: 0, int_failed: false,
             desc: Vec::new(), cfg_val: 0, ueps: Vec::new(), max_dci: 1, claims: Vec::new(), offered: false, born: pit::uptime_ms() };
         // device descriptor (first 8 bytes) to learn the real EP0 max packet size
         self.why = "it does not answer";
-        let mut ok = false;
+        let mut real_mps = None;
         for i in 0..3 {
             if i > 0 { self.rest(20); }
-            if self.control(slot, [0x80, 6, 0, 1, 0, 0, 8, 0], buf, 8) && unsafe { *bv.add(1) } == 1 { ok = true; break; }
+            if let Some(d) = self.descriptor(slot, 1, 0, 0, buf, 8) { real_mps = d.get(7).map(|m| *m as u32); }
+            if real_mps.is_some() { break; }
         }
-        if !ok { return None; }
-        let real_mps = unsafe { *bv.add(7) } as u32;
-        if speed <= 3 && real_mps != 0 && real_mps != mps {
+        let real_mps = real_mps?;
+        if speed <= 3 && matches!(real_mps, 8 | 16 | 32 | 64) && real_mps != mps {
             unsafe {
                 core::ptr::write_bytes(phys_to_virt(input), 0, 4096);
                 *self.ctx(input, 0).add(1) = 0b10;
@@ -1113,33 +1114,34 @@ impl Hc {
             }
             self.command([input as u32, (input >> 32) as u32, 0, (TRB_EVALUATE_CTX << 10) | ((slot as u32) << 24)])?;
         }
-        let mut dev_class = 0u8;
-        let mut dev_proto = 0u8;
         // full device descriptor: identify WiFi adapters from the BSD tables
-        if self.control(slot, [0x80, 6, 0, 1, 0, 0, 18, 0], buf, 18) {
-            let (v, d) = unsafe { (u16::from_le_bytes([*bv.add(8), *bv.add(9)]), u16::from_le_bytes([*bv.add(10), *bv.add(11)])) };
-            dev_class = unsafe { *bv.add(4) };
-            dev_proto = unsafe { *bv.add(6) };
-            dev.desc = unsafe { core::slice::from_raw_parts(bv, 18) }.to_vec();
-            crate::drivers::wlan::usb_device(v, d, root);
+        self.why = "it does not say what it is";
+        for i in 0..3 {
+            if i > 0 { self.rest(20); }
+            dev.desc = self.descriptor(slot, 1, 0, 0, buf, 18).filter(|d| d.len() == 18).unwrap_or_default();
+            if !dev.desc.is_empty() { break; }
         }
-        // configuration descriptor (up to a page)
+        if dev.desc.is_empty() { return None; }
+        let (dev_class, dev_proto) = (dev.desc[4], dev.desc[6]);
+        crate::drivers::wlan::usb_device(dev.id().0, dev.id().1, root);
+        // configuration descriptor (up to a page), and those of the others, for the programs that
+        // choose one themselves (usbfs, sysfs)
         self.why = "it does not give its configuration";
-        if !self.control(slot, [0x80, 6, 0, 2, 0, 0, 9, 0], buf, 9) { return None; }
-        let total = (unsafe { u16::from_le_bytes([*bv.add(2), *bv.add(3)]) } as usize).clamp(9, 4096);
-        if !self.control(slot, [0x80, 6, 0, 2, 0, 0, (total & 0xFF) as u8, (total >> 8) as u8], buf, total as u16) { return None; }
-        let cfg: Vec<u8> = unsafe { core::slice::from_raw_parts(bv, total) }.to_vec();
-        let cfg_val = cfg[5];
-        if dev.desc.len() == 18 {
-            dev.desc.extend_from_slice(&cfg);
-            // the others, for the programs that choose one themselves (usbfs, sysfs)
-            for k in 1..dev.desc[17].min(8) {
-                if !self.control(slot, [0x80, 6, k, 2, 0, 0, 9, 0], buf, 9) { break; }
-                let n = (unsafe { u16::from_le_bytes([*bv.add(2), *bv.add(3)]) } as usize).clamp(9, 4096);
-                if !self.control(slot, [0x80, 6, k, 2, 0, 0, n as u8, (n >> 8) as u8], buf, n as u16) || unsafe { *bv.add(1) } != 2 { break; }
-                dev.desc.extend_from_slice(unsafe { core::slice::from_raw_parts(bv, n) });
-            }
+        let mut cfg = Vec::new();
+        for k in 0..dev.desc[17].clamp(1, 8) {
+            let all = |h: &mut Hc| {
+                let d = h.descriptor(slot, 2, k, 0, buf, 9)?;
+                let n = u16::from_le_bytes([*d.get(2)?, *d.get(3)?]).clamp(9, 4096);
+                h.descriptor(slot, 2, k, 0, buf, n).filter(|d| d.len() >= 9)
+            };
+            let Some(mut c) = all(self) else { if k == 0 { return None; } break };
+            // (its length is what came of it: whoever goes from one to the next relies on it)
+            let n = c.len() as u16;
+            c[2..4].copy_from_slice(&n.to_le_bytes());
+            dev.desc.extend_from_slice(&c);
+            if k == 0 { cfg = c; }
         }
+        let cfg_val = cfg[5];
         // interfaces we drive: HID boot keyboard/mouse, hub, mass storage (bulk-only SCSI)
         #[derive(Clone, Copy, PartialEq)] enum Want { None, Kbd, Mouse, Hub, Msc, Xbox }
         let mut want = Want::None;
@@ -1151,10 +1153,18 @@ impl Hc {
         // Microsoft's game controllers: (interface, which, endpoints in and out)
         let mut boxes: Vec<(u8, Xb, [Option<(u8, u32, u8)>; 2])> = Vec::new();
         let mut in_box = false;
+        // Endpoints by DCI that an interface has already (0 is the control pipe): each is there once,
+        // whatever the device says.
+        let mut seen = 1u32 | 2;
         let mut i = 0;
         while i + 2 <= cfg.len() {
             let len = cfg[i] as usize;
             if len < 2 || i + len > cfg.len() { break; }
+            if cfg[i + 1] == 5 && len >= 7 && (in_hid || in_box || in_sel) {
+                let bit = 1 << ep_dci(cfg[i + 2]);
+                if seen & bit != 0 || cfg[i + 2] & 0x70 != 0 { i += len; continue; }
+                seen |= bit;
+            }
             // every HID interface of the device: receivers and gaming mice have several
             match cfg[i + 1] {
                 4 if len >= 9 => {
@@ -1188,7 +1198,7 @@ impl Hc {
                 5 if len >= 7 && in_sel => {
                     eps.push((cfg[i + 2], cfg[i + 3] & 3, (u16::from_le_bytes([cfg[i + 4], cfg[i + 5]]) & 0x7FF) as u32, cfg[i + 6], 0));
                 }
-                0x30 if len >= 6 && in_sel => { if let Some(e) = eps.last_mut() { e.4 = cfg[i + 2]; } }
+                0x30 if len >= 6 && in_sel => { if let Some(e) = eps.last_mut() { e.4 = cfg[i + 2].min(15); } }
                 _ => {}
             }
             i += len;
@@ -1226,8 +1236,8 @@ impl Hc {
         if matches!(want, Want::None | Want::Kbd | Want::Mouse) && dev_class != 9 {
             for h in hids.iter_mut().filter(|h| h.ep.is_some()) {
                 let l = h.rlen.min(4096);
-                if l == 0 || !self.control(slot, [0x81, 6, 0, 0x22, h.iface, 0, l as u8, (l >> 8) as u8], buf, l) { continue; }
-                h.fields = touchpad::parse_descriptor(unsafe { core::slice::from_raw_parts(bv, l as usize) });
+                let Some(d) = (if l == 0 { None } else { self.descriptor(slot, 0x22, 0, h.iface as u16, buf, l) }) else { continue };
+                h.fields = touchpad::parse_descriptor(&d);
                 // a touch screen may have to be told to be one
                 if let Some((rid, mut set)) = hiddev::touch_mode(&h.fields) {
                     if rid != 0 { set.insert(0, rid); }
@@ -1266,7 +1276,7 @@ impl Hc {
                     let early = is_kbd && pit::uptime_ms() < 30_000;
                     self.control(slot, [0x21, 0x0A, 0, if early { 125 } else { 0 }, h.iface, 0, 0, 0], 0, 0);
                     let dci = ((addr & 0xF) * 2 + 1) as u32;
-                    let ring = Ring::new()?;
+                    let ring = self.ring()?;
                     conf.push((dci, 7, mps, int, 0, ring.phys));
                     let iface = h.iface;
                     dev.claims.push((iface, 0));
@@ -1281,7 +1291,7 @@ impl Hc {
                     // (a mouse with keys has no lamps, and some stop when they are sent one)
                     let lamps = h.outs.filter(|_| is_kbd);
                     let lit = is_kbd && lamps.as_ref().is_none_or(|l| touchpad::lamps(l, 0).is_some());
-                    new.push(Keyboard { slot, dci: dci as u8, ring, buf_phys: pmm::alloc_zeroed()?, port: root, mouse: !is_kbd, len, h: { let mut d = Hid::of(h.fields, &who(h.iface)); if boots { d.may_boot(); } d }, out: None, addr, again: None, errs: 0, leds: lit.then_some((h.iface, 0xFF)), lamps, idle: early.then(|| (iface, pit::uptime_ms() + 30_000)) });
+                    new.push(Keyboard { slot, dci: dci as u8, ring, buf_phys: self.page()?, port: root, mouse: !is_kbd, len, h: { let mut d = Hid::of(h.fields, &who(h.iface)); if boots { d.may_boot(); } d }, out: None, addr, again: None, errs: 0, leds: lit.then_some((h.iface, 0xFF)), lamps, idle: early.then(|| (iface, pit::uptime_ms() + 30_000)) });
                 }
                 self.configure(&dev, &conf, None)?;
                 for mut k in new {
@@ -1297,15 +1307,15 @@ impl Hc {
                 for (iface, way, eps) in boxes {
                     let Some((addr, mps, int)) = eps[0] else { continue };
                     let dci = ((addr & 0xF) * 2 + 1) as u32;
-                    let ring = Ring::new()?;
+                    let ring = self.ring()?;
                     conf.push((dci, 7, mps, int, 0, ring.phys));
                     let out = match eps[1] {
-                        Some((a, mps, int)) => { let (d, r) = (((a & 0xF) * 2) as u32, Ring::new()?); conf.push((d, 3, mps, int, 0, r.phys)); Some(Out { dci: d as u8, ring: r, buf: pmm::alloc_zeroed()?, n: 0 }) }
+                        Some((a, mps, int)) => { let (d, r) = (((a & 0xF) * 2) as u32, self.ring()?); conf.push((d, 3, mps, int, 0, r.phys)); Some(Out { dci: d as u8, ring: r, buf: self.page()?, n: 0 }) }
                         None => None,
                     };
                     dev.claims.push((iface, 0));
                     let (h, first) = Hid::xbox(way, who(iface));
-                    new.push((Keyboard { slot, dci: dci as u8, ring, buf_phys: pmm::alloc_zeroed()?, port: root, mouse: true, len: mps.clamp(1, 1024) as usize, h, out, addr, again: None, errs: 0, leds: None, lamps: None, idle: None }, first));
+                    new.push((Keyboard { slot, dci: dci as u8, ring, buf_phys: self.page()?, port: root, mouse: true, len: mps.clamp(1, 1024) as usize, h, out, addr, again: None, errs: 0, leds: None, lamps: None, idle: None }, first));
                 }
                 self.configure(&dev, &conf, None)?;
                 for (mut k, first) in new {
@@ -1318,7 +1328,7 @@ impl Hc {
                 "game controller"
             }
             Want::Hub => {
-                if depth >= 5 { return None; }
+                if depth >= 5 { self.why = "too many hubs one behind the other"; return None; }
                 self.setup_hub(&mut dev, dev_proto, &eps)?;
                 "hub"
             }
@@ -1326,19 +1336,19 @@ impl Hc {
                 let &(in_addr, _, in_mps, _, in_burst) = eps.iter().find(|e| e.0 & 0x80 != 0 && e.1 == 2)?;
                 let &(out_addr, _, out_mps, _, out_burst) = eps.iter().find(|e| e.0 & 0x80 == 0 && e.1 == 2)?;
                 let (in_dci, out_dci) = (((in_addr & 0xF) * 2 + 1) as u32, ((out_addr & 0xF) * 2) as u32);
-                let (in_ring, out_ring) = (Ring::new()?, Ring::new()?);
+                let (in_ring, out_ring) = (self.ring()?, self.ring()?);
                 self.configure(&dev, &[(in_dci, 6, in_mps, 0, in_burst, in_ring.phys), (out_dci, 2, out_mps, 0, out_burst, out_ring.phys)], None)?;
                 let data = pmm::alloc_contig(MSC_BUF / 4096)?;
-                let cmd = pmm::alloc_zeroed()?;
+                self.scratch.extend((0..MSC_BUF / 4096).map(|i| data + i as u64 * 4096));
+                let cmd = self.page()?;
                 // serial number: string descriptor iSerialNumber, UTF-16 in US English
                 let sn = dev.desc.get(16).copied().unwrap_or(0);
-                let serial = if sn != 0 && self.control(slot, [0x80, 6, sn, 3, 0x09, 0x04, 255, 0], buf, 255) {
-                    let d = unsafe { core::slice::from_raw_parts(bv, 255) };
-                    let n = if d[1] == 3 { (d[0] as usize).clamp(2, 254) & !1 } else { 2 };
-                    crate::drivers::block::ident(char::decode_utf16(d[2..n].chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]]))).filter_map(|c| c.ok()))
-                } else { String::new() };
+                let serial = match if sn != 0 { self.descriptor(slot, 3, sn, 0x409, buf, 255) } else { None } {
+                    Some(d) => { let n = (d[0] as usize).clamp(2, d.len().max(2)) & !1; crate::drivers::block::ident(char::decode_utf16(d.get(2..n).unwrap_or(&[]).chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]]))).filter_map(|c| c.ok())) }
+                    None => String::new(),
+                };
                 // the highest LUN (stalls on single-LUN devices: then 0)
-                let maxlun = if self.control(slot, [0xA1, 0xFE, 0, 0, iface, 0, 1, 0], buf, 1) { unsafe { *bv } } else { 0 };
+                let maxlun = if self.control(slot, [0xA1, 0xFE, 0, 0, iface, 0, 1, 0], buf, 1) && self.ctrl_resid == 0 { unsafe { *bv } } else { 0 };
                 let id = MSC_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                 self.mscs.push(Msc { id, disk: None, slot, iface, in_dci: in_dci as u8, out_dci: out_dci as u8, in_addr, out_addr, in_ring, out_ring, data, cmd, tag: 1, halted: 0, luns: maxlun.min(7) + 1, serial, job: None });
                 PENDING_MSC.lock().push(New { hc: self.index, id, lun: 0, since: 0, at: 0, empty: false });
@@ -1430,12 +1440,14 @@ impl Hc {
         let slot = dev.slot;
         // hub descriptor: USB 2 (0x29) or SuperSpeed (0x2A)
         let dt: u8 = if ss { 0x2A } else { 0x29 };
-        if !self.control(slot, [0xA0, 6, 0, dt, 0, 0, 12, 0], dev.buf, 12) { return None; }
+        self.why = "it does not say how many ports it has";
+        if !self.control(slot, [0xA0, 6, 0, dt, 0, 0, 12, 0], dev.buf, 12) || self.ctrl_resid > 5 || unsafe { *bv.add(2) } == 0 { return None; }
+        self.why = "its endpoints cannot be opened";
         let (ports, chars, pwr) = unsafe { (*bv.add(2), u16::from_le_bytes([*bv.add(3), *bv.add(4)]), *bv.add(5)) };
         let ports = ports.min(15);
         let &(ep_addr, _, ep_mps, ep_int, _) = eps.iter().find(|e| e.0 & 0x80 != 0 && e.1 == 3)?;
         let dci = ((ep_addr & 0xF) * 2 + 1) as u32;
-        let ring = Ring::new()?;
+        let ring = self.ring()?;
         // (A hub with a translator for each port, protocol 2, uses one for all of
         // them until its alternate setting is chosen: one is enough here.)
         let _ = proto;
@@ -1532,12 +1544,23 @@ impl Hc {
 
     /// String descriptor `id`, in US English.
     fn string(&mut self, slot: u8, id: u8, buf: u64) -> Option<String> {
-        if !self.control(slot, [0x80, 6, id, 3, 0x09, 0x04, 255, 0], buf, 255) { return None; }
-        let d = unsafe { core::slice::from_raw_parts(phys_to_virt(buf) as *const u8, 255) };
-        let n = if d[1] == 3 { (d[0] as usize).clamp(2, 254) & !1 } else { 2 };
-        let s: String = char::decode_utf16(d[2..n].chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]]))).filter_map(|c| c.ok()).filter(|c| !c.is_control()).collect();
+        let d = self.descriptor(slot, 3, id, 0x409, buf, 255)?;
+        let n = (d[0] as usize).clamp(2, d.len().max(2)) & !1;
+        let s: String = char::decode_utf16(d.get(2..n)?.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]]))).filter_map(|c| c.ok()).filter(|c| !c.is_control()).collect();
         Some(String::from(s.trim()))
     }
+    /// Ask a device for a descriptor of at most `len` bytes (a page): what it gives of it, if it is of this kind.
+    fn descriptor(&mut self, slot: u8, kind: u8, id: u8, lang: u16, buf: u64, len: u16) -> Option<Vec<u8>> {
+        let (l, n) = (lang.to_le_bytes(), len.to_le_bytes());
+        if !self.control(slot, [if kind == 0x22 { 0x81 } else { 0x80 }, 6, id, kind, l[0], l[1], n[0], n[1]], buf, len) { return None; }
+        let got = (len as usize).saturating_sub(self.ctrl_resid as usize);
+        let d = unsafe { core::slice::from_raw_parts(phys_to_virt(buf) as *const u8, got) }.to_vec();
+        // (the description of reports is no descriptor of the usual form)
+        (kind == 0x22 || d.len() >= 2 && d[1] == kind).then_some(d)
+    }
+    /// Memory for the device that is being set up: it is freed if that fails.
+    fn page(&mut self) -> Option<u64> { let p = pmm::alloc_zeroed()?; self.scratch.push(p); Some(p) }
+    fn ring(&mut self) -> Option<Ring> { let r = Ring::new()?; self.scratch.push(r.phys); Some(r) }
 
     /// A device went away: its children too, then its slot. What the controller reads and writes for
     /// it is freed only when it has let go of it.
@@ -2293,6 +2316,7 @@ fn usbfs_control(id: u16, uid: u32, key: usize, arg: u64, narrow: bool) -> Resul
 fn usbfs_bulk(id: u16, uid: u32, key: usize, arg: u64, narrow: bool) -> Result<i64, i64> {
     let b = crate::syscall::uslice(arg, if narrow { 16 } else { 24 })?.to_vec();
     let (ep, len, ms, data) = (rd32(&b, 0) as u8, rd32(&b, 4) as usize, rd32(&b, 8) as u64, if narrow { rd32(&b, 12) as u64 } else { rd64(&b, 16) });
+    if rd32(&b, 0) > 255 { return Err(-22); }
     let u = Urb::new(key, 0, narrow, 3, ep, 0, data, len, Vec::new())?;
     let u = usbfs_on(id, uid, |hc| { let seq = hc.submit(uid, u)?; hc.finish(seq, ms) })?;
     if u.status < 0 { return Err(u.status as i64); }

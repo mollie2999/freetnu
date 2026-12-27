@@ -93,10 +93,16 @@ def iphone_ok(log):
     sums = re.findall(r"^([0-9a-f]{64})  /tmp/f", log, re.M)
     return [("files arrive", len(sums) >= 4 and len(set(sums)) == 1), ("and are sent", log.count("SENT-WELL") == 2)]
 
+def usbfs_ok(log):
+    g = re.search(r"^longest pause: ([\d.]+) ms", log, re.M); a, b = after(log.split("AFIVE")[0], "AFOUR"), log.split("AFIVE")[-1]
+    return [("programs with 64 and with 32 bits", len(re.findall("^DEVCHECK-OK usbfs", log, re.M)) == 2),
+            ("nobody waits while something is plugged in" + (f" ({g[1]} ms)" if g else ""), bool(g) and float(g[1]) < 100), ("the hub and what is on it came", "of the hub in slot" in a), ("and went", "disconnected after" in b)]
+
 ok = lambda *words: lambda log: [(w, bool(re.search(w, log, re.M))) for w in words]
 # name: (script, arguments, verdict)
 CASES = {
     "devcheck": ("devcheck", lambda t: PROGS + "-audiodev none,id=a -device intel-hda -device hda-duplex,audiodev=a ", ok("DEVCHECK-OK sound", "DEVCHECK-OK hid")),
+    "usbfs": ("usbfs", lambda t: PROGS + X + "-device usb-ccid,bus=x.0,port=1 -device usb-mouse,bus=x.0,port=2 ", usbfs_ok),
     "usb": ("usb", usb, usb_ok),
     "usb-disk": ("usb-disk", disks, disks_ok),
     "mouse": ("mouse", lambda t: X + "-device usb-testmouse,bus=x.0 ", mouse_ok),

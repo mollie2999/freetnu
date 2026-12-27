@@ -264,16 +264,19 @@ pub fn register_as(mut dev: Box<dyn Disk>, naming: Naming) -> usize {
     let k = if let Naming::Dm(k) = naming { k as usize } else { (0..).find(|&k| !live.contains(&unit(k))).unwrap_or(0) };
     let name = unit(k);
     let (major, minor_base) = match naming { Naming::Nvme => (259, k as u32 * 64), Naming::Mmc => (179, k as u32 * 64), Naming::Sr => (11, k as u32), Naming::Sd => (8, k as u32 * 16), Naming::Vd => (254, k as u32 * 16), Naming::Dm(k) => (dm::MAJOR, k) };
-    let sz = dev.sectors() * dev.sector_size() as u64;
+    let sz = dev.sectors().wrapping_mul(dev.sector_size() as u64);
     if !matches!(naming, Naming::Dm(_)) { crate::klog!("{}: {} {} [{} sectors of {} bytes, {}]", name, dev.kind(), dev.model(), dev.sectors(), dev.sector_size(), human(sz)); }
     let idx = disks.len();
-    let sectors = dev.sectors();
+    // One with blocks that nothing here can work with (or none) has its name, and nothing in it.
+    let fits = matches!(naming, Naming::Dm(_)) || dev.sector_size().is_power_of_two() && (512..=4096).contains(&dev.sector_size()) && dev.sectors().checked_mul(dev.sector_size() as u64).is_some();
+    if !fits { crate::klog!("{}: blocks of {} bytes: it cannot be used", name, dev.sector_size()); }
+    let sectors = if fits { dev.sectors() } else { 0 };
     match raid {
         Some("AMD") => crate::klog!("{}: the controller is in AMD's RAID mode: the disk can only be read, because it may be part of a RAID. With SATA mode \"AHCI\" in the firmware's settings it can be written", name),
         Some(who) => crate::klog!("{}: part of a RAID made by the firmware ({}): it can only be read, so that the RAID stays whole", name, who),
         None => {}
     }
-    let (ss, ro) = (dev.sector_size(), dev.read_only() || raid.is_some());
+    let (ss, ro) = (if fits { dev.sector_size() } else { 512 }, dev.read_only() || raid.is_some());
     disks.push(Arc::new(Slot { ss: AtomicUsize::new(ss), sectors, ro, e: Mutex::new(DiskEntry { dev, name: name.clone(), major, minor_base, wrote: 1, safe: 0, flushing: None, lost: 0, line: VecDeque::new(), bytes: 0, want: 0 }) }));
     drop(disks);
     let b = add_blk(BlockDev { name, disk: idx, start: 0, count: sectors, part: 0, major, minor: minor_base, label: String::new(), uuid: String::new(), type_guid: String::new() });
@@ -373,6 +376,7 @@ pub fn scan_partitions(d: usize) {
         let e = d.e.lock();
         (e.name.clone(), e.major, e.minor_base, d.ss(), d.sectors)
     };
+    if total < 2 || ss < 512 { sysfs::disk(d); return; }
     let sep = if dname.as_bytes().last().map_or(false, |c| c.is_ascii_digit()) { "p" } else { "" };
     let mut sec = vec![0u8; ss];
     if !disk_read(d, 0, &mut sec) { sysfs::disk(d); return; }
@@ -443,6 +447,8 @@ fn disk_read(d: usize, lba: u64, buf: &mut [u8]) -> bool {
     let d = disk(d);
     let e = &mut d.e.lock();
     let ss = d.ss();
+    // (a mapped device gets its size later: 0 here)
+    if d.sectors != 0 && lba.checked_add((buf.len() / ss) as u64).is_none_or(|end| end > d.sectors) { return false; }
     let mx = e.dev.max_xfer().max(ss);
     // (what waits to be written there goes first; the rest waits for the read)
     if let Some(k) = e.waits(lba, (buf.len() / ss) as u64) { for _ in 0..=k { e.next(); } }

@@ -788,6 +788,7 @@ fn sys_lseek(fd: u64, off: i64, whence: u32) -> i64 {
             Kind::Dev(Device::Fb) => Ok(crate::drivers::fbdev::info().map(|i| (i.pitch * i.height) as i64).unwrap_or(0)),
             Kind::Dev(Device::Blk(b)) => Ok(crate::drivers::block::size(*b as usize) as i64),
             Kind::Dev(Device::BootFile(i)) => Ok(crate::fs::persist::boot_file(*i).len() as i64),
+            Kind::Dev(Device::Usb(..)) => if whence < 2 { Ok(0) } else { Err(EINVAL) },
             Kind::Dev(_) => Err(0),
             _ => Ok(0),
         },
