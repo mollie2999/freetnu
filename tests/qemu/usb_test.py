@@ -98,11 +98,19 @@ def usbfs_ok(log):
     return [("programs with 64 and with 32 bits", len(re.findall("^DEVCHECK-OK usbfs", log, re.M)) == 2),
             ("nobody waits while something is plugged in" + (f" ({g[1]} ms)" if g else ""), bool(g) and float(g[1]) < 100), ("the hub and what is on it came", "of the hub in slot" in a), ("and went", "disconnected after" in b)]
 
+def fail_ok(w):
+    def f(log):
+        b = log.split("ATWO")[-1].split("ATHREE")[0]
+        return [("the first is ended", "the program is ended" in b), ("the next one works", "DEVCHECK-OK usbfs" in b and "DEVCHECK-OK sound" in b)]
+    return f
+
 ok = lambda *words: lambda log: [(w, bool(re.search(w, log, re.M))) for w in words]
 # name: (script, arguments, verdict)
 CASES = {
     "devcheck": ("devcheck", lambda t: PROGS + "-audiodev none,id=a -device intel-hda -device hda-duplex,audiodev=a ", ok("DEVCHECK-OK sound", "DEVCHECK-OK hid")),
     "usbfs": ("usbfs", lambda t: PROGS + X + "-device usb-ccid,bus=x.0,port=1 -device usb-mouse,bus=x.0,port=2 ", usbfs_ok),
+    **{f"fail-{w}": ("usbfs-fail", lambda t, w=w: PROGS + X + "-device usb-ccid,bus=x.0,port=1 -device usb-mouse,bus=x.0,port=2 -audiodev none,id=a -device intel-hda -device hda-duplex,audiodev=a "
+        f"-fw_cfg name=opt/freetnu.cmdline,string=fail={w} ", fail_ok(w)) for w in ("usbfs", "snd")},
     "usb": ("usb", usb, usb_ok),
     "usb-disk": ("usb-disk", disks, disks_ok),
     "mouse": ("mouse", lambda t: X + "-device usb-testmouse,bus=x.0 ", mouse_ok),
@@ -131,7 +139,7 @@ def run(iso, name, port, keep):
         text = open(log, "rb").read().decode(errors="replace").replace("\r", "") if os.path.exists(log) else ""
         text = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", text)
         bad = [w for w, good in verdict(text) if not good]
-        bad += re.findall(r"KERNEL PANIC.*|SELF-TEST FAILED.*|lockup:.*|guard: .*", text)[:3]
+        bad += re.findall(r"KERNEL PANIC.*|SELF-TEST FAILED.*|lockup:.*" + ("" if name.startswith("fail-") else r"|guard: .*"), text)[:3]
         if "TIMEOUT" in r.stdout: bad.append(re.search(".*TIMEOUT.*", r.stdout)[0])
         # what a simulated device says that a real one would not accept
         bad += re.findall(r".*\bERROR\b.*", r.stderr)[:3]

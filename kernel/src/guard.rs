@@ -175,6 +175,7 @@ pub fn rescue(what: impl FnOnce() -> String, rbp: u64) {
     c.lazy = false;
     let Some(f) = f else {
         while c.bkl_depth > 1 { smp::bkl_exit(); }
+        crate::drivers::let_go();
         drop((task, trace, line));
         crate::kmod::abandon();
     };
@@ -183,6 +184,13 @@ pub fn rescue(what: impl FnOnce() -> String, rbp: u64) {
     crate::compat::bsd::recover(f.level);
     drop((task, trace, line));
     unsafe { guard_leave(f) }
+}
+
+/// The holder of this lock is gone, if it is taken still: a program ended in the middle of a driver.
+/// (Whoever works without the kernel lock has it for a moment only.)
+pub fn unlock<T>(m: &Mutex<T>) {
+    for _ in 0..10_000 { if !m.is_locked() { return; } crate::arch::pit::udelay(1); }
+    unsafe { m.force_unlock(); }
 }
 
 /// Something for the same list: what the last start ended with (laststop.rs).
@@ -205,8 +213,9 @@ pub fn part(name: &'static str, off: &AtomicU32, f: fn(), free: fn()) {
     if run(name, f).is_none() { free(); if off.fetch_add(1, Relaxed) == 2 { crate::klog!("guard: {} is not called any more", name); } }
 }
 
+/// (also called in the requests of programs to drivers, with their locks taken)
 #[inline(never)]
-fn test(name: &str) {
+pub fn test(name: &str) {
     static DONE: AtomicBool = AtomicBool::new(false);
     static WANT: spin::Once<[Option<&'static str>; 3]> = spin::Once::new();
     // (before the command line is known nothing is tested)

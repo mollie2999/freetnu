@@ -1,0 +1,16 @@
+# A program is ended in the middle of a request to a driver (guard.rs): what it had locked is free again, the next one works.
+# The arguments of usbfs.txt, and:  -audiodev none,id=a -device intel-hda -device hda-duplex,audiodev=a
+#   -fw_cfg name=opt/freetnu.cmdline,string="fail=usbfs"       (or fail=snd)
+WAIT login:
+SEND root\n
+WAIT assword
+SEND freetnu\n
+WAIT #
+SEND mkdir -p /mnt/d; mount /dev/sda /mnt/d; cp /mnt/d/devcheck* /tmp; f() { for d in /sys/bus/usb/devices/*; do [ "$(cat $d/idVendor 2>/dev/null):$(cat $d/idProduct 2>/dev/null)" = $1 ] && printf "/dev/bus/usb/%03d/%03d" $(cat $d/busnum) $(cat $d/devnum); done; }; R=$(f 08e6:4433); M=$(f 0627:0001); echo A"ONE"\n
+WAIT AONE
+SEND /tmp/devcheck usbfs $R $M | tail -3; /tmp/devcheck sound | tail -3; echo A"TWO"\n
+WAIT ATWO
+SEND /tmp/devcheck usbfs $R $M | tail -3; /tmp/devcheck sound | tail -3; cat /proc/driver/failed; echo A"THREE"\n
+WAIT ATHREE
+SEND poweroff\n
+SLEEP 3

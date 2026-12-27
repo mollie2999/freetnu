@@ -633,6 +633,13 @@ pub fn free() {
     unsafe { HDA.force_unlock(); PCM.force_unlock(); CAP.force_unlock(); REPORT.force_unlock(); }
 }
 
+/// After the failure of a program (guard.rs).
+pub fn let_go() {
+    use crate::guard::unlock;
+    unlock(&HDA); unlock(&PCM); unlock(&CAP); unlock(&TIMERS);
+    for c in &CTLS { unlock(c); }
+}
+
 pub fn tick() {
     super::uaudio::tick();
     if !PRESENT.load(Ordering::Relaxed) { return; }
@@ -916,6 +923,7 @@ fn control(key: usize, nr: u32, b: &mut [u8], arg: u64) -> i64 {
 fn pcm(dev: u8, key: usize, nr: u32, b: &mut [u8], data: &mut Data, nonblock: bool, append: bool) -> Ioctl {
     let mut hg = HDA.lock();
     let Some(h) = hg.as_mut() else { return Ioctl::Done(-19) };
+    crate::guard::test("snd-request");
     pcm_on(h, &mut pcm_of(dev).lock(), key, nr, b, data, nonblock, append)
 }
 

@@ -55,6 +55,12 @@ struct Now { down: [u64; 12], abs: Vec<i32>, sw: u64, led: u64, slots: Vec<[i32;
 pub struct Evdev { pub num: usize, pub spec: Spec, now: Mutex<Now>, files: Mutex<Vec<Arc<Client>>>, grab: AtomicUsize, gone: AtomicBool, maker: Option<Arc<Uinput>> }
 struct Client { id: usize, q: Mutex<VecDeque<[u8; 24]>> }
 
+/// After the failure of a program (guard.rs).
+pub fn let_go() {
+    use crate::guard::unlock;
+    unlock(&ALL); unlock(&NEWS);
+    for e in ALL.lock().iter() { unlock(&e.now); unlock(&e.files); for c in e.files.lock().iter() { unlock(&c.q); } }
+}
 static ALL: Mutex<Vec<Arc<Evdev>>> = Mutex::new(Vec::new());
 /// Devices that have come (true) or gone: their files are made and removed in
 /// process context.

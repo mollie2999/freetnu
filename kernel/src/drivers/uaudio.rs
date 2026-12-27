@@ -73,6 +73,8 @@ struct Flow {
 
 static CARDS: Mutex<Vec<Card>> = Mutex::new(Vec::new());
 static FLOWS: Mutex<Vec<Flow>> = Mutex::new(Vec::new());
+/// After the failure of a program (guard.rs).
+pub fn let_go() { crate::guard::unlock(&CARDS); crate::guard::unlock(&FLOWS); }
 /// the next moment `service` has a stream to end
 static LATER: AtomicU64 = AtomicU64::new(u64::MAX);
 

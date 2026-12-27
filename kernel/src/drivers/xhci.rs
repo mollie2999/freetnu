@@ -2276,12 +2276,19 @@ pub fn usbfs_ioctl(id: u16, uid: u32, key: usize, req: u64, arg: u64, nonblock: 
     Done(r.unwrap_or_else(|e| e))
 }
 
+/// After the failure of a program (guard.rs). Whoever locks the controllers next may have others locked.
+pub fn let_go() {
+    crate::guard::unlock(&HCS);
+    for h in HCS.lock().iter_mut() { h.naps = false; }
+}
+
 /// Do something with the controller of a device for a program. It may `nap`: nothing else is locked.
 fn usbfs_on<R>(id: u16, uid: u32, f: impl FnOnce(&mut Hc) -> Result<R, i64>) -> Result<R, i64> {
     let mut hcs = HCS.lock();
     let hc = hcs.get_mut(((id >> 8) as usize).wrapping_sub(1)).filter(|h| !h.off).ok_or(-19i64)?;
     hc.at(uid)?;
     hc.naps = true;
+    crate::guard::test("usbfs");
     let r = f(hc);
     hc.naps = false;
     r

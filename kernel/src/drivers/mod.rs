@@ -43,6 +43,9 @@ pub mod sleep;
 
 /// sysfs-style attribute files (vfs Device::Attr): 0-299 gpu, 300-379 ACPI, 380+ laptop,
 /// 1000-1099 power, 2000-2099 /proc/sys and /proc/net/filter, 2100-2104 one file each
+/// A program was ended in the middle of a request to a driver (guard.rs): what it had locked is free
+/// for the others.
+pub fn let_go() { xhci::let_go(); sound::let_go(); uvc::let_go(); uaudio::let_go(); evdev::let_go(); uhid::let_go(); }
 pub fn attr_read(id: u16) -> alloc::string::String {
     match id { crate::cgroup::FIRST_ID.. => crate::cgroup::attr_read(id), 0..=299 => gpu::attr_read(id), 300..=379 => aml::attr_read(id), 393 => input::devices(), 394 => xhci::report(), 395 => touchpad::report(), 396 => sound::cards(), 397 => sound::report(), 398 => alloc::string::String::new(), 399 => crate::guard::report(), 2103 => net::report(), 2104 => keyboard::escaped(), 1000..=1099 => power::attr_read(id), 2101 => splash::read(), 2102 => crate::sysctl::uuid(), 2000..=2099 => crate::sysctl::attr_read(id), crate::binfmt::FIRST_ID..=crate::binfmt::LAST_ID => crate::binfmt::attr_read(id), _ => laptop::attr_read(id) }
 }

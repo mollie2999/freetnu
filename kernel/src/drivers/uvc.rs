@@ -52,6 +52,8 @@ struct Cam {
 }
 
 static CAMS: Mutex<Vec<Cam>> = Mutex::new(Vec::new());
+/// After the failure of a program (guard.rs).
+pub fn let_go() { crate::guard::unlock(&CAMS); }
 
 fn u16at(d: &[u8], o: usize) -> u16 { d.get(o..o + 2).map_or(0, |b| u16::from_le_bytes([b[0], b[1]])) }
 fn u32at(d: &[u8], o: usize) -> u32 { d.get(o..o + 4).map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])) }

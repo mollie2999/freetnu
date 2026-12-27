@@ -19,6 +19,8 @@ const EVENT: usize = 4 + 128 + 64 + 64 + 2 + 2 + 4 * 4 + 4096;
 
 struct Uhid { h: Mutex<Option<Hid>>, q: Mutex<VecDeque<Vec<u8>>> }
 static ALL: Mutex<Vec<Arc<Uhid>>> = Mutex::new(Vec::new());
+/// After the failure of a program (guard.rs).
+pub fn let_go() { crate::guard::unlock(&ALL); for u in ALL.lock().iter() { crate::guard::unlock(&u.h); crate::guard::unlock(&u.q); } }
 
 pub fn open(flags: u32) -> i64 { crate::fs::devfile::install(Arc::new(File(Arc::new(Uhid { h: Mutex::new(None), q: Mutex::new(VecDeque::new()) }))), flags) }
 
