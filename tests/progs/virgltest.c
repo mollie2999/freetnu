@@ -238,7 +238,6 @@ static void buffers(void)
         no(DRM_IOCTL_VIRTGPU_RESOURCE_CREATE_BLOB, &z, EINVAL, "unknown flags of a blob");
         z.blob_flags = 0; z.cmd = 8; z.cmd_size = 64;
         no(DRM_IOCTL_VIRTGPU_RESOURCE_CREATE_BLOB, &z, EINVAL, "commands with a blob of ours");
-        if (has3d && visible) window();
         if (!has3d) { z = (struct drm_virtgpu_resource_create_blob){ .blob_mem = VIRTGPU_BLOB_MEM_HOST3D, .size = 4096 }; no(DRM_IOCTL_VIRTGPU_RESOURCE_CREATE_BLOB, &z, EINVAL, "a blob of the host without 3D"); }
     }
 }
@@ -439,7 +438,8 @@ int main(int argc, char **argv)
     if (!strcmp(what, "limits")) limits();
     else if (!strcmp(what, "hold")) hold(argc > 2 ? atoi(argv[2]) : 10, argc > 3);
     else if (!strcmp(what, "wait")) wait_size();
-    else { kms(); buffers(); if (has3d) commands(); }
+    /* (`buffers` asks for things after which a host takes nothing more from this context) */
+    else { kms(); if (has3d && visible) window(); buffers(); if (has3d) commands(); }
     if (failed) printf("virgltest: %d of %d checks FAILED\n", failed, checks);
     else printf("virgltest: all %d checks passed\n", checks);
     return failed != 0;
