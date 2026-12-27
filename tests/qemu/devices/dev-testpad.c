@@ -9,6 +9,9 @@
  * until the certification blob has been read. A finger moves in a cycle of
  * ten seconds: 0-1 s one finger, 2-3 s two, 4 s a tap, 6 s a click with three.
  *
+ * screen=1 puts a touch screen on the same controller, at address 0x10: a
+ * finger draws a line for a second in every three.
+ *
  * What the driver does wrong is reported on standard error as "pad: ERROR".
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
@@ -36,6 +39,7 @@ struct TestPad {
     /* the pad */
     bool awake, powered, blob, reset_answer; int mode; int64_t t0, last; int down; uint8_t part[2][32]; int parts, len;
     unsigned reports;
+    uint32_t screen; bool screen_on, screen_told, screen_down; int64_t screen_last;
     uint32_t gsi, vendor, noaddr; int part_at; QEMUTimer *tick; bool up;         /* the interrupt line, if it has one */
 };
 
@@ -111,6 +115,35 @@ static void answer(TestPad *s)
     } else PERR("read of register %x after %d bytes", reg, s->nw);
 }
 
+#undef FINGER
+#define FINGER 0x05,0x0d, 0x09,0x22, 0xa1,2, 0x09,0x42, 0x15,0, 0x25,1, 0x75,1, 0x95,1, 0x81,2, 0x95,7, 0x81,3, \
+    0x09,0x51, 0x25,0x7f, 0x75,8, 0x95,1, 0x81,2, 0x05,1, 0x09,0x30, 0x26,0xff,0x0f, 0x75,16, 0x81,2, 0x09,0x31, 0x81,2, 0xc0
+static const uint8_t screen_rdesc[] = { 0x05,0x0d, 0x09,4, 0xa1,1, 0x85,3, FINGER, FINGER, 0x05,0x0d, 0x09,0x54, 0x25,10, 0x75,8, 0x95,1, 0x81,2, 0xc0,
+    0x09,0x0e, 0xa1,1, 0x85,9, 0x09,0x23, 0xa1,2, 0x09,0x52, 0x09,0x53, 0x15,0, 0x25,10, 0x75,8, 0x95,2, 0xb1,2, 0xc0, 0xc0 };
+static void screen_answer(TestPad *s)
+{
+    memset(s->r, 0, sizeof s->r); s->nr = s->at = 0;
+    int reg = s->nw >= 2 ? lduw_le_p(s->w) : 3;
+    if (reg == 1) {
+        uint16_t d[15] = { 30, 0x100, sizeof screen_rdesc, 2, 3, 16, 4, 0, 5, 6, 0x56a, 0x51b0, 1, 0, 0 };
+        for (int i = 0; i < 15; i++) stw_le_p(s->r + 2 * i, d[i]);
+        s->nr = 30;
+    } else if (reg == 2) { memcpy(s->r, screen_rdesc, sizeof screen_rdesc); s->nr = sizeof screen_rdesc; }
+    else if (reg == 3 && s->screen_on && s->screen_told && now_ms() - s->screen_last >= 100) {
+        int t = now_ms() % 3000; bool down = t < 1000;
+        if (!down && !s->screen_down) return;
+        s->screen_down = down; s->screen_last = now_ms();
+        uint8_t *b = s->r; stw_le_p(b, 16); b[2] = 3; b[3] = down; b[4] = 5; stw_le_p(b + 5, 100 + t); stw_le_p(b + 7, 200 + t / 2); b[15] = 1; s->nr = 16;
+    }
+}
+static void screen_command(TestPad *s)
+{
+    if (s->nw < 4 || lduw_le_p(s->w) != 5) { PERR("screen: write of %d bytes", s->nw); return; }
+    if (s->w[3] == 8) { s->screen_on = !(s->w[2] & 3); PLOG("screen: power %s", s->screen_on ? "on" : "off"); }
+    else if (s->w[3] == 1) { s->screen_on = true; s->screen_told = false; PLOG("screen: reset"); }
+    else if (s->w[3] == 3) { s->screen_told = s->w[2] == 0x39 && s->nw == 11 && s->w[8] == 9 && s->w[9] == 2; PLOG("screen: mode %d", s->w[9]); }
+}
+
 static void line(TestPad *s, bool up)
 {
     if (!s->gsi || up == s->up) return;
@@ -145,25 +178,26 @@ static void command(TestPad *s)
 static void data_cmd(TestPad *s, uint32_t v)
 {
     if (!(s->reg[0x6c / 4] & 1)) { PERR("data while the controller is off"); return; }
+    bool screen = s->screen && (s->reg[1] & 0x3ff) == 0x10;
     if (s->raw & 0x40) return;                                  /* aborted: flushed until it is cleared */
     if (!s->busy) {
         bool idle = s->mode == 3 && !fingers((now_ms() - s->t0) % 10000) && !s->down && s->part_at >= s->parts && !s->reset_answer;
         s->busy = true; s->reading = false; s->nw = 0;
-        s->nack = (s->reg[1] & 0x3ff) != 0x15 || !s->awake || (idle && (v & 0x100));
-        s->awake = true;
+        s->nack = !screen && ((s->reg[1] & 0x3ff) != 0x15 || !s->awake || (idle && (v & 0x100)));
+        if (!screen) s->awake = true;
         if (s->nack) { s->busy = false; s->raw |= 0x40; s->abrt = 1; return; }
     }
     if (v & 0x100) {
         if (!s->reading) {
             if (s->nw && !(v & 0x400)) PERR("no repeated start between write and read");
             s->reading = true;
-            if (!s->powered && s->nw && lduw_le_p(s->w) == 2) PERR("report descriptor read while the pad sleeps");
-            answer(s);
+            if (!screen && !s->powered && s->nw && lduw_le_p(s->w) == 2) PERR("report descriptor read while the pad sleeps");
+            if (screen) screen_answer(s); else answer(s);
         }
         if (s->nrx == FIFO) { PERR("receive FIFO overrun"); return; }
         s->rx[(s->head + s->nrx++) % FIFO] = s->at < s->nr ? s->r[s->at] : 0; s->at++;
     } else if (s->nw < sizeof s->w) s->w[s->nw++] = v;
-    if (v & 0x200) { if (!s->reading) command(s); s->busy = false; s->raw |= 0x200; }
+    if (v & 0x200) { if (!s->reading) { if (screen) screen_command(s); else command(s); } s->busy = false; s->raw |= 0x200; }
 }
 
 static uint64_t pad_read(void *op, hwaddr a, unsigned size)
@@ -219,7 +253,7 @@ static void pad_realize(PCIDevice *pci, Error **errp)
     pci_register_bar(pci, 0, PCI_BASE_ADDRESS_SPACE_MEMORY | PCI_BASE_ADDRESS_MEM_TYPE_64, &s->bar);
 }
 static void pad_reset(DeviceState *d) { TestPad *s = TESTPAD(d); s->resets = s->raw = s->nrx = 0; s->busy = s->awake = s->powered = s->blob = false; s->mode = 0; memset(s->reg, 0, sizeof s->reg); }
-static const Property pad_props[] = { DEFINE_PROP_UINT32("gsi", TestPad, gsi, 0), DEFINE_PROP_UINT32("noaddr", TestPad, noaddr, 0), DEFINE_PROP_UINT32("vendor", TestPad, vendor, 0x04f3) };
+static const Property pad_props[] = { DEFINE_PROP_UINT32("gsi", TestPad, gsi, 0), DEFINE_PROP_UINT32("screen", TestPad, screen, 0), DEFINE_PROP_UINT32("noaddr", TestPad, noaddr, 0), DEFINE_PROP_UINT32("vendor", TestPad, vendor, 0x04f3) };
 static void pad_class_init(ObjectClass *klass, const void *data)
 {
     PCIDeviceClass *k = PCI_DEVICE_CLASS(klass);

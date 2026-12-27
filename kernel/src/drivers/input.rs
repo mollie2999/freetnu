@@ -100,13 +100,15 @@ pub fn write(d: usize, data: &[u8]) -> i64 {
 static EVENTS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 pub fn events() -> u64 { EVENTS.load(Ordering::Relaxed) }
 
-fn push(d: usize, typ: u16, code: u16, value: i32) {
-    if typ != EV_SYN && typ != EV_LED {
-        EVENTS.fetch_add(1, Ordering::Relaxed);
-        if super::power::waiting() { super::power::look_now(); }
-    }
-    if OPEN[d].load(Ordering::Relaxed) == 0 { return; }
-    if PAUSED.load(Ordering::Relaxed) && d != BUTTONS { return; }
+/// Something was pressed or moved: what sleeps may want to wake.
+pub fn stir() {
+    EVENTS.fetch_add(1, Ordering::Relaxed);
+    if super::power::waiting() { super::power::look_now(); }
+}
+pub fn paused() -> bool { PAUSED.load(Ordering::Relaxed) }
+
+/// struct input_event, now
+pub fn event(typ: u16, code: u16, value: i32) -> [u8; 24] {
     let us = crate::arch::pit::uptime_us();
     let mut e = [0u8; 24];
     e[0..8].copy_from_slice(&((us / 1_000_000) as i64).to_le_bytes());
@@ -114,6 +116,14 @@ fn push(d: usize, typ: u16, code: u16, value: i32) {
     e[16..18].copy_from_slice(&typ.to_le_bytes());
     e[18..20].copy_from_slice(&code.to_le_bytes());
     e[20..24].copy_from_slice(&value.to_le_bytes());
+    e
+}
+
+fn push(d: usize, typ: u16, code: u16, value: i32) {
+    if typ != EV_SYN && typ != EV_LED { stir(); }
+    if OPEN[d].load(Ordering::Relaxed) == 0 { return; }
+    if paused() && d != BUTTONS { return; }
+    let e = event(typ, code, value);
     let mut g = DEVS[d].lock();
     if g.q.len() >= 2048 { g.q.drain(..512); }
     g.q.push_back(e);
@@ -336,15 +346,32 @@ fn bitmap(bits: &[usize]) -> String {
     s
 }
 
+/// What the files in /sys say of a device; `parent` is below /sys/devices.
+pub struct Sys {
+    pub d: usize, pub name: String, pub phys: String, pub id: [u16; 4], pub ev: Vec<usize>, pub tag_ev: Vec<usize>, pub keys: Vec<usize>, pub rel: Vec<usize>, pub msc: Vec<usize>, pub sw: Vec<usize>,
+    pub led: Vec<usize>, pub abs: Vec<usize>, pub props: Vec<usize>, pub parent: String, pub uevent: &'static str, pub tag: String, pub gid: u32,
+}
+fn sys(d: usize) -> Sys {
+    let x = desc(d);
+    // libudev-zero takes any device with EV_REL for a relative one, and then
+    // finds no X and Y: the property it reads leaves the wheels out (programs
+    // see them through EVIOCGBIT and capabilities/ev)
+    let tag_ev = if d == TABLET { alloc::vec![0, 1, 3] } else { x.ev.to_vec() };
+    let tag = match d { KBD => "KEYBOARD=1\nID_INPUT_KEY", MOUSE | TABLET => "MOUSE", TOUCHPAD => "TOUCHPAD", _ => "KEY" };
+    Sys { d, name: dev_name(d), phys: String::from(x.phys), id: ids(d), ev: x.ev.to_vec(), tag_ev, keys: (x.keys)(), rel: x.rel.to_vec(), msc: x.msc.to_vec(), sw: x.sw.to_vec(),
+        led: if d == KBD { LAMPS.to_vec() } else { Vec::new() }, abs: x.abs.to_vec(), props: (x.props)(), parent: String::from(x.parent), uevent: x.uevent, tag: format!("ID_INPUT=1\nID_INPUT_{}=1", tag), gid: 13 }
+}
+/// One of the fixed devices is there.
+pub fn register(d: usize) { describe(&sys(d)); }
+
 /// /dev/input/event<d> and its sysfs description (Linux layout: libudev(-zero)
 /// enumerates /sys/dev/char and reads the capabilities to tag the device).
-pub fn register(d: usize) {
+pub fn describe(x: &Sys) {
     use crate::fs::vfs::{self, Device, Kind};
-    let x = desc(d);
+    let d = x.d;
     let file = |p: &str, t: &str| { let _ = vfs::create(p, Kind::File(Vec::from(t.as_bytes())), 0o444, 0, 0); };
     let link = |p: &str, t: &str| { let _ = vfs::create(p, Kind::Symlink(String::from(t)), 0o777, 0, 0); };
     let _ = vfs::mkdir_p("/dev/input", 0o755, 0, 0);
-    let _ = vfs::create(&format!("/dev/input/event{}", d), Kind::Dev(Device::Input(d as u8)), 0o660, 0, 13);
     for p in ["/sys/class/input", "/sys/dev/char", "/sys/dev/block", "/sys/bus/serio/devices"] { let _ = vfs::mkdir_p(p, 0o755, 0, 0); }
     let pdir = format!("/sys/devices/{}", x.parent);
     let idir = format!("{}/input/input{}", pdir, d);
@@ -354,29 +381,20 @@ pub fn register(d: usize) {
     let _ = vfs::mkdir_p(&edir, 0o755, 0, 0);
     // relative path back to /sys from a directory n levels below it
     let up = |dir: &str| "../".repeat(dir.trim_start_matches("/sys/").split('/').count());
-    file(&format!("{}/uevent", pdir), x.uevent);
+    if !x.uevent.is_empty() { file(&format!("{}/uevent", pdir), x.uevent); link(&format!("{}/device", idir), "../.."); }
     if let Some(serio) = x.parent.strip_prefix("platform/i8042/") {
         link(&format!("{}/subsystem", pdir), &format!("{}bus/serio", up(&pdir)));
         link(&format!("/sys/bus/serio/devices/{}", serio), &format!("../../../devices/{}", x.parent));
     }
-    let keys = (x.keys)();
-    let (ev, key, rel, msc, sw, abs) = (bitmap(x.ev), bitmap(&keys), bitmap(x.rel), bitmap(x.msc), bitmap(x.sw), bitmap(x.abs));
-    let props = bitmap(&(x.props)());
-    let led = bitmap(if d == KBD { &LAMPS } else { &[] });
-    // libudev-zero takes any device with EV_REL for a relative one, and then
-    // finds no X and Y: the property it reads leaves the wheels out (programs
-    // see them through EVIOCGBIT and capabilities/ev)
-    let tag_ev = if d == TABLET { bitmap(&[0, 1, 3]) } else { ev.clone() };
-    let name = dev_name(d);
-    let id = ids(d);
+    let (ev, key, rel, msc, sw, abs, led, props) = (bitmap(&x.ev), bitmap(&x.keys), bitmap(&x.rel), bitmap(&x.msc), bitmap(&x.sw), bitmap(&x.abs), bitmap(&x.led), bitmap(&x.props));
+    let id = x.id;
     let product = format!("{:x}/{:x}/{:x}/{:x}", id[0], id[1], id[2], id[3]);
-    file(&format!("{}/name", idir), &format!("{}\n", name));
+    file(&format!("{}/name", idir), &format!("{}\n", x.name));
     file(&format!("{}/phys", idir), &format!("{}\n", x.phys));
     file(&format!("{}/properties", idir), &format!("{}\n", props));
     file(&format!("{}/uevent", idir), &format!("PRODUCT={}\nNAME=\"{}\"\nPHYS=\"{}\"\nPROP={}\nEV={}\nKEY={}\nREL={}\nABS={}\nMSC={}\nLED={}\nSW={}\n",
-        product, name, x.phys, props, tag_ev, key, rel, abs, msc, led, sw));
+        product, x.name, x.phys, props, bitmap(&x.tag_ev), key, rel, abs, msc, led, sw));
     link(&format!("{}/subsystem", idir), &format!("{}class/input", up(&idir)));
-    link(&format!("{}/device", idir), "../..");
     for (f, v) in [("bustype", id[0]), ("vendor", id[1]), ("product", id[2]), ("version", id[3])] {
         file(&format!("{}/id/{}", idir, f), &format!("{:04x}\n", v));
     }
@@ -392,10 +410,19 @@ pub fn register(d: usize) {
     link(&format!("/sys/class/input/input{}", d), &rel_i);
     link(&format!("/sys/class/input/event{}", d), &format!("{}/event{}", rel_i, d));
     link(&format!("/sys/dev/char/13:{}", 64 + d), &format!("../../devices/{}/input/input{}/event{}", x.parent, d, d));
-    let tag = match d { KBD => "KEYBOARD=1\nID_INPUT_KEY", MOUSE | TABLET => "MOUSE", TOUCHPAD => "TOUCHPAD", _ => "KEY" };
-    let tag = format!("ID_INPUT=1\nID_INPUT_{}=1", tag);
-    crate::net::uevent("add", &idir, "input", &format!("PRODUCT={}\nNAME=\"{}\"\n{}", product, name, tag));
-    crate::net::uevent("add", &edir, "input", &format!("MAJOR=13\nMINOR={}\nDEVNAME=input/event{}\n{}", 64 + d, d, tag));
+    let _ = vfs::create(&format!("/dev/input/event{}", d), Kind::Dev(Device::Input(d as u8)), 0o660, 0, x.gid);
+    crate::net::uevent("add", &idir, "input", &format!("PRODUCT={}\nNAME=\"{}\"\n{}", product, x.name, x.tag));
+    crate::net::uevent("add", &edir, "input", &format!("MAJOR=13\nMINOR={}\nDEVNAME=input/event{}\n{}", 64 + d, d, x.tag));
+}
+
+/// Device `d`, which `describe` put below "virtual", is gone.
+pub fn forget(d: usize) {
+    use crate::fs::vfs;
+    let idir = format!("/sys/devices/virtual/input/input{}", d);
+    for p in [format!("/dev/input/event{}", d), format!("/sys/class/input/event{}", d), format!("/sys/class/input/input{}", d), format!("/sys/dev/char/13:{}", 64 + d)] { let _ = vfs::unlink(&p, false); }
+    crate::net::uevent("remove", &format!("{}/event{}", idir, d), "input", &format!("MAJOR=13\nMINOR={}\nDEVNAME=input/event{}", 64 + d, d));
+    crate::net::uevent("remove", &idir, "input", "");
+    super::usbsysfs::rmtree(&idir);
 }
 
 /// Bus, vendor, product, version: programs look settings for a model up by them.
@@ -490,13 +517,12 @@ pub fn ioctl(d: usize, req: u64, arg0: u32) -> Option<(Vec<u8>, i64)> {
 /// /proc/bus/input/devices
 pub fn devices() -> String {
     let mut s = String::new();
-    for d in 0..NDEV {
-        if crate::fs::vfs::lookup(&format!("/dev/input/event{}", d), true).is_err() { continue; }
-        let x = desc(d);
+    let fixed = (0..NDEV).filter(|d| crate::fs::vfs::lookup(&format!("/dev/input/event{}", d), true).is_ok()).map(sys);
+    for x in fixed.chain(super::evdev::list()) {
         s.push_str(&format!("I: Bus={:04x} Vendor={:04x} Product={:04x} Version={:04x}\nN: Name=\"{}\"\nP: Phys={}\nS: Sysfs=/devices/{}/input/input{}\nU: Uniq=\nH: Handlers=event{} \nB: PROP={}\nB: EV={}\n",
-            ids(d)[0], ids(d)[1], ids(d)[2], ids(d)[3], dev_name(d), x.phys, x.parent, d, d, bitmap(&(x.props)()), bitmap(x.ev)));
-        for (n, b) in [("KEY", bitmap(&(x.keys)())), ("REL", bitmap(x.rel)), ("ABS", bitmap(x.abs)), ("MSC", bitmap(x.msc)), ("LED", bitmap(if d == KBD { &LAMPS } else { &[] })), ("SW", bitmap(x.sw))] {
-            if b != "0" { s.push_str(&format!("B: {}={}\n", n, b)); }
+            x.id[0], x.id[1], x.id[2], x.id[3], x.name, x.phys, x.parent, x.d, x.d, bitmap(&x.props), bitmap(&x.ev)));
+        for (n, l) in [("KEY", &x.keys), ("REL", &x.rel), ("ABS", &x.abs), ("MSC", &x.msc), ("LED", &x.led), ("SW", &x.sw)] {
+            if !l.is_empty() { s.push_str(&format!("B: {}={}\n", n, bitmap(l))); }
         }
         s.push('\n');
     }

@@ -23,13 +23,20 @@
 //! A pad that does not answer is tried again for a minute, on a slower bus
 //! too, and then those that the firmware calls absent.
 //!
+//! What else is there on these controllers (touch screens, their pens, some
+//! keyboards) each has a thread of its own (`Other`), reads by the clock or its
+//! interrupt too, and ends up in hiddev.rs. Two devices can share a
+//! controller: they take turns (`Bus`).
+//!
 //! Diagnostics: /proc/driver/touchpad
 use super::aml::{self, buf, int};
+use super::hid::Hid;
 use super::input::{self, MT_SLOTS};
 use super::pci::{self, PciDevice};
 use super::aml::{Object, WrappedObject};
 use alloc::format;
-use alloc::string::String;
+use alloc::string::{String, ToString};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt::Write;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
@@ -51,7 +58,27 @@ const IC_STATUS: usize = 0x70; const IC_TXFLR: usize = 0x74; const IC_RXFLR: usi
 const IC_TX_ABRT_SOURCE: usize = 0x80; const IC_ENABLE_STATUS: usize = 0x9C; const IC_COMP_PARAM_1: usize = 0xF4; const IC_COMP_TYPE: usize = 0xFC;
 const LPSS_RESETS: usize = 0x204;
 
-struct Dw { base: usize, tx_depth: usize, rx_depth: usize, addr: u16 }
+struct Dw { base: usize, tx_depth: usize, rx_depth: usize, addr: u16, bus: Arc<Bus> }
+
+/// A controller: whose turn it is, whom it is set to, whether it is set up.
+struct Bus { phys: u64, busy: AtomicBool, target: AtomicU32, up: AtomicBool }
+static BUSES: Mutex<Vec<Arc<Bus>>> = Mutex::new(Vec::new());
+impl Bus {
+    fn at(phys: u64) -> Arc<Bus> {
+        let mut l = BUSES.lock();
+        if let Some(b) = l.iter().find(|b| b.phys == phys) { return b.clone(); }
+        l.push(Arc::new(Bus { phys, busy: AtomicBool::new(false), target: AtomicU32::new(0), up: AtomicBool::new(false) }));
+        l.last().unwrap().clone()
+    }
+    fn take(self: &Arc<Self>) -> Turn {
+        // (who had it for this long will not give it back)
+        let end = crate::arch::pit::uptime_ms() + 3000;
+        while self.busy.swap(true, Ordering::Acquire) && crate::arch::pit::uptime_ms() < end { pause(1); }
+        Turn(self.clone())
+    }
+}
+struct Turn(Arc<Bus>);
+impl Drop for Turn { fn drop(&mut self) { self.0.busy.store(false, Ordering::Release); } }
 
 impl Dw {
     fn r(&self, o: usize) -> u32 { unsafe { core::ptr::read_volatile((self.base + o) as *const u32) } }
@@ -87,6 +114,13 @@ impl Dw {
 
     /// Write `wr`, then (repeated start) read `rd.len()` bytes; one STOP at the end.
     fn xfer(&self, wr: &[u8], rd: &mut [u8]) -> Result<(), String> {
+        let _turn = self.bus.take();
+        if self.bus.target.load(Ordering::Relaxed) != self.addr as u32 {
+            self.enable(false);
+            self.w(IC_TAR, self.addr as u32 & 0x3FF);
+            self.enable(true);
+            self.bus.target.store(self.addr as u32, Ordering::Relaxed);
+        }
         self.r(IC_CLR_INTR);
         let total = wr.len() + rd.len();
         if total == 0 { return Ok(()); }
@@ -144,8 +178,10 @@ pub(super) struct Field {
     pub(super) kind: Kind, pub(super) rid: u8, bit: usize, size: usize, count: usize, pub(super) page: u16, pub(super) usage: u16,
     pub(super) lmin: i32, pub(super) lmax: i32, pmin: i32, pmax: i32, exp: i32, unit: u32, pub(super) variable: bool, pub(super) relative: bool,
     /// innermost application/logical collection (page, usage), and the finger index (PTP)
-    pub(super) top: (u16, u16), finger: Option<usize>, in_finger: bool,
+    pub(super) top: (u16, u16), pub(super) finger: Option<usize>, in_finger: bool,
 }
+
+impl Field { pub(super) fn end(&self) -> usize { self.bit + self.size * self.count.max(1) } }
 
 fn sext(v: u32, bytes: usize) -> i32 {
     match bytes { 1 => v as u8 as i8 as i32, 2 => v as u16 as i16 as i32, _ => v as i32 }
@@ -257,6 +293,27 @@ pub(super) fn parse_descriptor(d: &[u8]) -> Vec<Field> {
     out
 }
 
+/// Units per millimetre of an axis, from its physical size (0: not known).
+pub(super) fn res(f: &Field) -> i32 {
+    // centimetres or inches, and their exponent
+    let span = (f.pmax - f.pmin) as i64;
+    if span <= 0 { return 0; }
+    let mut mm = span as f64 * if f.unit & 0xF == 3 { 25.4 } else { 10.0 };
+    let mut e = f.exp;
+    while e < 0 { mm /= 10.0; e += 1; }
+    while e > 0 { mm *= 10.0; e -= 1; }
+    if mm < 10.0 { return 0; }
+    ((f.lmax - f.lmin) as f64 / mm) as i32
+}
+
+/// The report of a setting, with only that one set.
+pub(super) fn filled(all: &[Field], f: &Field, v: u32) -> Vec<u8> {
+    let bits = all.iter().filter(|x| x.kind == f.kind && x.rid == f.rid).map(|x| x.end()).max().unwrap_or(0);
+    let mut d = alloc::vec![0u8; bits.div_ceil(8)];
+    set_bits(&mut d, f.bit, f.size, v);
+    d
+}
+
 fn get_bits(r: &[u8], bit: usize, size: usize) -> u32 {
     let mut v = 0u32;
     for k in 0..size.min(32) {
@@ -301,6 +358,8 @@ struct Pad {
     /// contact id -> slot, tracking ids
     slot_of: [Option<u32>; MT_SLOTS], track: [i32; MT_SLOTS], next_track: i32,
     reports: u64, dups: u64, errors: u64, failing: u32, last_err: String,
+    /// not the touchpad: where its reports go
+    other: Option<Hid>,
 }
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -484,7 +543,85 @@ fn interrupt(gsi: usize) {
 /// Called once the ACPI namespace is loaded.
 pub fn init() {
     if super::laptop::hid_i2c_devices().is_empty() { return; }
-    crate::kthread::spawn("touchpad", || if let Some(p) = find() { serve(p) });
+    crate::kthread::spawn("touchpad", || {
+        let pad = find();
+        // what else the firmware says is there
+        crate::kthread::spawn("i2c-hid", || for (path, hid, _) in super::laptop::hid_i2c_devices().into_iter().filter(|d| d.2) {
+            for round in 0..4 {
+                if known(&path) { break; }
+                if round > 0 { pause(500 << round); }
+                match crate::guard::run("i2c-hid", || setup(&path, &hid, false, true)) {
+                    Some(Ok(p)) => { if p.other.is_some() { begin(p); } break; }
+                    Some(Err(e)) => if round == 0 || round == 3 { note(&format!("{} ({}): {}", path, hid, e)); },
+                    None => break,
+                }
+            }
+        });
+        if let Some(p) = pad { serve(p) }
+    });
+}
+
+/// Devices that work, by their path, and their place: (path, controller, address)
+static KNOWN: Mutex<Vec<(String, u64, u16)>> = Mutex::new(Vec::new());
+fn known(path: &str) -> bool { KNOWN.lock().iter().any(|k| k.0 == path) }
+fn works(p: &Pad) { let mut k = KNOWN.lock(); if !k.iter().any(|k| k.0 == p.path) { k.push((p.path.clone(), p.dw.bus.phys, p.dw.addr)); } }
+
+// ------------------------------------------------------------------ touch screens and the like
+
+struct Other { path: String, line: AtomicU32, pending: AtomicBool, irqs: AtomicU32, night: AtomicU8, about: String, counts: Mutex<(u64, u64, String)> }
+static OTHERS: Mutex<Vec<Arc<Other>>> = Mutex::new(Vec::new());
+
+fn other_interrupt(gsi: usize) {
+    super::irq::gsi_mask(gsi as u32, true);
+    if let Some(o) = OTHERS.lock().iter().find(|o| o.line.load(Ordering::Relaxed) == gsi as u32 + 1) {
+        o.irqs.fetch_add(1, Ordering::Relaxed);
+        o.pending.store(true, Ordering::Release);
+        crate::kthread::kwakeup(Arc::as_ptr(o) as usize);
+    }
+}
+
+fn begin(mut p: Pad) {
+    works(&p);
+    let o = Arc::new(Other { path: p.path.clone(), line: AtomicU32::new(0), pending: AtomicBool::new(false), irqs: AtomicU32::new(0), night: AtomicU8::new(AWAKE), about: p.about(), counts: Mutex::new((0, 0, String::new())) });
+    OTHERS.lock().push(o.clone());
+    if let Some((n, level, low)) = p.irq {
+        o.line.store(n + 1, Ordering::Release);
+        if super::irq::establish_gsi(n, level, low, "i2c-hid", super::irq::Handler::Rust(other_interrupt), n as usize).is_none() { o.line.store(0, Ordering::Release); }
+    }
+    crate::kthread::spawn("i2c-hid", move || {
+        let chan = Arc::as_ptr(&o) as usize;
+        let (mut nothing, mut last, mut reads) = (0, crate::arch::pit::uptime_ms(), 0u64);
+        let mut before: Vec<u8> = Vec::new();
+        loop {
+            let line = o.line.load(Ordering::Relaxed);
+            if o.night.load(Ordering::Acquire) == TO_SLEEP {
+                if line != 0 { super::irq::gsi_mask(line - 1, true); }
+                sleep_until_morning(&mut p, &o.night, chan);
+                o.pending.store(false, Ordering::Release);
+                if line != 0 { super::irq::gsi_mask(line - 1, false); }
+            }
+            let now = crate::arch::pit::uptime_ms();
+            let ms = if p.failing > 2 { 100 << p.failing.min(6) } else if line != 0 && o.irqs.load(Ordering::Relaxed) > 0 { 2000 } else if now - last < 500 { 8 } else { 50 };
+            if !o.pending.load(Ordering::Acquire) { crate::kthread::ksleep(chan, ms, false); }
+            let raised = o.pending.swap(false, Ordering::AcqRel);
+            // (read by the clock, the same report can come more than once)
+            let got = p.fetch();
+            reads += 1;
+            if let Some(r) = &got {
+                if raised || *r != before {
+                    p.reports += 1;
+                    if let Some(h) = p.other.as_mut() { h.report(r); }
+                    before = r.clone();
+                }
+                last = crate::arch::pit::uptime_ms();
+            }
+            if raised {
+                nothing = if got.is_some() { 0 } else { nothing + 1 };
+                if nothing < 200 { super::irq::gsi_mask(line - 1, false); } else { note(&format!("{}: interrupt {} says nothing: reading by the clock", p.path, line - 1)); o.line.store(0, Ordering::Release); }
+            }
+            *o.counts.lock() = (p.reports, reads, p.last_err.clone());
+        }
+    });
 }
 
 /// Find, wake and set up the touchpad.
@@ -495,8 +632,10 @@ fn find() -> Option<Pad> {
         for (path, hid, there) in super::laptop::hid_i2c_devices() {
             // what the firmware calls absent may be a mistake of its (or ours)
             if !there && round < 2 { continue; }
-            match setup(&path, &hid, round % 2 == 1) {
-                Ok(p) => return Some(p),
+            if known(&path) { continue; }
+            match setup(&path, &hid, round % 2 == 1, false) {
+                Ok(p) if p.other.is_some() => begin(p),
+                Ok(p) => { works(&p); return Some(p); }
                 Err(e) => {
                     let e = format!("{} ({}): {}", path, hid, e);
                     if !said.contains(&e) { note(&e); said.push(e); }
@@ -549,7 +688,8 @@ static COUNTS: Mutex<(u64, u64, u64)> = Mutex::new((0, 0, 0));
 static LAST_ERR: Mutex<String> = Mutex::new(String::new());
 static ABOUT: Mutex<String> = Mutex::new(String::new());
 
-fn setup(path: &str, hid: &str, slow: bool) -> Result<Pad, String> {
+/// `second`: there is a touchpad already.
+fn setup(path: &str, hid: &str, slow: bool, second: bool) -> Result<Pad, String> {
     let crs = match aml::eval_opt(&format!("{}._CRS", path), Vec::new())?.as_deref() {
         Some(Object::Buffer(b)) => b.clone(),
         _ => return Err(String::from("no _CRS")),
@@ -558,7 +698,7 @@ fn setup(path: &str, hid: &str, slow: bool) -> Result<Pad, String> {
     let ctrl = if ctrl.starts_with('\\') { ctrl } else { format!("\\{}", ctrl) };
     note(&format!("{} ({}): I2C address {:#x}, {} kHz, on {}", path, hid, addr, speed / 1000, ctrl));
     // power: ACPI's and, on PCI, D0
-    power_on(&ctrl);
+    if !second { power_on(&ctrl); }
     let (phys, lpss) = match controller(&ctrl) {
         Some(p) => {
             note(&format!("controller {:02x}:{:02x}.{} [{:04x}:{:04x}]", p.bus, p.dev, p.func, p.vendor, p.device));
@@ -583,12 +723,18 @@ fn setup(path: &str, hid: &str, slow: bool) -> Result<Pad, String> {
         }
     };
     if phys == 0 { return Err(String::from("the firmware gave the controller no address")); }
+    if second && KNOWN.lock().iter().any(|k| k.0 != path && k.1 == phys && k.2 == addr) { return Err(String::from("another name for one that works")); }
     crate::mm::paging::map_phys(phys, 0x1000, true);
+    let bus = Bus::at(phys);
+    // (others on a controller that works are not cut off by this one)
+    let shared = second && bus.up.load(Ordering::Acquire);
+    let turn = bus.take();
+    if second && !shared { power_on(&ctrl); }
     let base = crate::mm::phys_to_virt(phys) as usize;
     // through reset (function and DMA): the firmware may have left it halfway
     // through something
-    if lpss { for v in [0, 7] { unsafe { core::ptr::write_volatile((base + LPSS_RESETS) as *mut u32, v); } pause(2); } }
-    let mut dw = Dw { base, tx_depth: 32, rx_depth: 32, addr };
+    if lpss && !shared { for v in [0, 7] { unsafe { core::ptr::write_volatile((base + LPSS_RESETS) as *mut u32, v); } pause(2); } }
+    let mut dw = Dw { base, tx_depth: 32, rx_depth: 32, addr, bus: bus.clone() };
     let comp = dw.r(IC_COMP_TYPE);
     if comp != 0x4457_0140 { return Err(format!("not a DesignWare I2C controller (component type {:#x})", comp)); }
     let p1 = dw.r(IC_COMP_PARAM_1);
@@ -597,12 +743,15 @@ fn setup(path: &str, hid: &str, slow: bool) -> Result<Pad, String> {
     let (ss, fs) = (timing(&ctrl, "SSCN"), timing(&ctrl, "FMCN"));
     let fast = speed >= 400_000 && !slow;
     note(&format!("FIFO {}/{}, timings SS {:?} FS {:?} ({})", dw.tx_depth, dw.rx_depth, ss, fs, if fast { "400 kHz" } else { "100 kHz" }));
-    if !dw.setup(fast, ss, fs) { return Err(String::from("controller does not enable")); }
+    if !shared && !dw.setup(fast, ss, fs) { return Err(String::from("controller does not enable")); }
+    bus.target.store(if shared { 0 } else { addr as u32 }, Ordering::Relaxed);
+    bus.up.store(true, Ordering::Release);
+    drop(turn);
     power_on(path);
     let desc_reg = hid_desc_reg(path).unwrap_or(1);
     let mut pad = Pad { dw, path: String::from(path), hid: String::from(hid), input_reg: 0, cmd_reg: 0, data_reg: 0, max_input: 0, vid: 0, pid: 0,
         irq: irq_resource(&crs), fields: Vec::new(), ptp: None, mode_ok: false, last_scan: None, last_raw: Vec::new(), pending: Vec::new(), expect: 0,
-        slot_of: [None; MT_SLOTS], track: [-1; MT_SLOTS], next_track: 1, reports: 0, dups: 0, errors: 0, failing: 0, last_err: String::new() };
+        slot_of: [None; MT_SLOTS], track: [-1; MT_SLOTS], next_track: 1, reports: 0, dups: 0, errors: 0, failing: 0, last_err: String::new(), other: None };
     // the first address byte may only wake the device up
     let mut d = Err(String::new());
     for wait in [0, 1, 10, 50, 100, 200] {
@@ -635,7 +784,21 @@ fn setup(path: &str, hid: &str, slow: bool) -> Result<Pad, String> {
     }
     let rdesc = rdesc.map_err(|e| format!("report descriptor: {}", e))?;
     pad.fields = parse_descriptor(&rdesc);
-    if !pad.fields.iter().any(|f| f.kind == Kind::Input && (f.top == (0x0D, 0x05) || f.top.0 == 1 && matches!(f.top.1, 1 | 2))) {
+    let pointer = pad.fields.iter().any(|f| f.kind == Kind::Input && (f.top == (0x0D, 0x05) || f.top.0 == 1 && matches!(f.top.1, 1 | 2)));
+    // a touch screen can have a mouse in it, for systems that know no better
+    let own = super::hiddev::wanted(&pad.fields) && !pad.fields.iter().any(|f| f.top == (0x0D, 0x05));
+    if own || second && pointer || pad.fields.iter().any(|f| f.kind == Kind::Input && f.top == (1, 6)) && !pointer {
+        if let Some((rid, set)) = super::hiddev::touch_mode(&pad.fields) { if let Err(e) = pad.set_feature(rid, &set) { note(&format!("touch screen mode: {}", e)); } }
+        let who = super::hiddev::Who { name: format!("{}:00 {:04X}:{:04X}", hid, pad.vid, pad.pid), phys: format!("i2c-{}:00", hid), id: [0x18, pad.vid, pad.pid, 0x100] };
+        // (after a sleep it keeps the device files it has)
+        if second && known(path) { return Ok(pad); }
+        let input: Vec<Field> = pad.fields.iter().filter(|f| f.kind == Kind::Input).cloned().collect();
+        let h = Hid::of(input, &who);
+        if h.absolute() { super::xhci::TABLET_NEW.store(true, Ordering::Release); }
+        pad.other = Some(h);
+        return Ok(pad);
+    }
+    if !pointer {
         return Err(format!("{:04x}:{:04x} is no pointer (its first use is {:04x}:{:04x})", pad.vid, pad.pid, pad.fields.first().map_or(0, |f| f.top.0), pad.fields.first().map_or(0, |f| f.top.1)));
     }
     // a Precision Touchpad: an input report with fingers inside a touch pad collection
@@ -650,17 +813,6 @@ fn setup(path: &str, hid: &str, slow: bool) -> Result<Pad, String> {
         }
         let x = pad.fields.iter().find(|f| f.rid == rid && f.in_finger && f.page == 1 && f.usage == 0x30).cloned().unwrap();
         let y = pad.fields.iter().find(|f| f.rid == rid && f.in_finger && f.page == 1 && f.usage == 0x31).cloned().unwrap_or(x.clone());
-        let res = |f: &Field| -> i32 {
-            // physical size in mm from the unit (cm or inch) and exponent
-            let span = (f.pmax - f.pmin) as i64;
-            if span <= 0 { return 0; }
-            let mut mm = span as f64 * if f.unit & 0xF == 3 { 25.4 } else { 10.0 };
-            let mut e = f.exp;
-            while e < 0 { mm /= 10.0; e += 1; }
-            while e > 0 { mm *= 10.0; e -= 1; }
-            if mm < 10.0 { return 0; }
-            ((f.lmax - f.lmin) as f64 / mm) as i32
-        };
         let (rx, ry) = (res(&x), res(&y));
         let clickpad = !pad.fields.iter().any(|f| f.kind == Kind::Input && f.rid == rid && f.page == 9 && f.usage == 2);
         *input::PAD.lock() = Some(input::PadInfo {
@@ -775,15 +927,15 @@ fn ptp_report(p: &mut Pad, rid: u8, data: &[u8]) {
 
 impl Pad {
     /// Read the input register once. False: it had nothing to say.
-    fn read(&mut self) -> bool {
+    fn read(&mut self) -> bool { match self.fetch() { Some(r) => { handle(self, &r); true } None => false } }
+    fn fetch(&mut self) -> Option<Vec<u8>> {
         let mut b = alloc::vec![0u8; self.max_input];
         match self.dw.xfer(&[], &mut b) {
             Ok(()) => {
                 self.failing = 0;
                 let len = u16::from_le_bytes([b[0], b[1]]) as usize;
-                if len <= 2 || len > self.max_input { return false; }
-                handle(self, &b[2..len]);
-                true
+                if len <= 2 || len > self.max_input { return None; }
+                Some(Vec::from(&b[2..len]))
             }
             Err(e) => {
                 // A pad nobody touches may be asleep and not answer at all: that is
@@ -794,7 +946,7 @@ impl Pad {
                     if self.failing == 3 { self.dw.enable(false); self.dw.enable(true); }
                 }
                 self.last_err = e;
-                false
+                None
             }
         }
     }
@@ -803,7 +955,7 @@ impl Pad {
     fn about(&self) -> String {
         let mut s = String::new();
         let _ = writeln!(s, "device: {} ({}) {:04x}:{:04x}, I2C address {:#x}", self.path, self.hid, self.vid, self.pid, self.dw.addr);
-        let _ = writeln!(s, "mode: {}", if self.mode_ok { "multitouch (/dev/input/event3)" } else { "mouse (/dev/input/event1)" });
+        let _ = writeln!(s, "mode: {}", if let Some(h) = &self.other { h.kinds() } else if self.mode_ok { "multitouch (/dev/input/event3)" } else { "mouse (/dev/input/event1)" });
         s.push('\n');
         let _ = writeln!(s, "report fields:");
         for f in self.fields.iter().take(80) {
@@ -825,8 +977,12 @@ pub fn report() -> String {
         let _ = writeln!(s, "{}\nnow: {}, {} interrupts, {} reads, {} frames, {} repeated reads dropped, {} errors{}\n{}", head,
             if ACTIVE.load(Ordering::Relaxed) { "working" } else { "off" }, IRQS.load(Ordering::Relaxed), READS.load(Ordering::Relaxed), frames, dups, errors,
             if last.is_empty() { String::new() } else { format!(" (last: {})", last) }, fields);
-    } else if s.is_empty() {
+    } else if s.is_empty() && OTHERS.lock().is_empty() {
         s.push_str("no HID-over-I2C device found (the ACPI namespace must be loaded: see /sys/firmware/acpi/aml)\n");
+    }
+    for o in OTHERS.lock().iter() {
+        let c = o.counts.lock();
+        let _ = writeln!(s, "\n{}now: {} interrupts, {} reads, {} reports{}", o.about.split_once("\n\n").map_or(&o.about[..], |x| x.0).trim_end().to_string() + "\n", o.irqs.load(Ordering::Relaxed), c.1, c.0, if c.2.is_empty() { String::new() } else { format!(" (last error: {})", c.2) });
     }
     s
 }
@@ -838,6 +994,10 @@ static NIGHT: AtomicU8 = AtomicU8::new(AWAKE);
 
 /// The touchpad goes to sleep, before the threads of the kernel stop.
 pub fn suspend() {
+    let others = OTHERS.lock().clone();
+    for o in &others { o.night.store(TO_SLEEP, Ordering::Release); crate::kthread::kwakeup(Arc::as_ptr(o) as usize); }
+    let t = crate::arch::pit::uptime_ms();
+    while others.iter().any(|o| o.night.load(Ordering::Acquire) != ASLEEP) && crate::arch::pit::uptime_ms() - t < 1000 { pause(5); }
     if !ACTIVE.load(Ordering::Acquire) { return; }
     NIGHT.store(TO_SLEEP, Ordering::Release);
     crate::kthread::kwakeup(&CHAN as *const _ as usize);
@@ -846,26 +1006,33 @@ pub fn suspend() {
 }
 /// Both may have forgotten everything: they are set up from the start.
 pub fn resume() {
-    if NIGHT.load(Ordering::Acquire) == AWAKE { return; }
-    NIGHT.store(TO_WAKE, Ordering::Release);
-    crate::kthread::kwakeup(&CHAN as *const _ as usize);
+    if NIGHT.load(Ordering::Acquire) != AWAKE { NIGHT.store(TO_WAKE, Ordering::Release); crate::kthread::kwakeup(&CHAN as *const _ as usize); }
+    for o in OTHERS.lock().iter() { if o.night.load(Ordering::Acquire) != AWAKE { o.night.store(TO_WAKE, Ordering::Release); crate::kthread::kwakeup(Arc::as_ptr(o) as usize); } }
 }
 /// In the thread: the pad sleeps until the machine is back.
 fn night(p: &mut Pad, line: Option<u32>) {
     if let Some(n) = line { super::irq::gsi_mask(n, true); }
+    sleep_until_morning(p, &NIGHT, &CHAN as *const _ as usize);
+    PENDING.store(false, Ordering::Release);
+    if let Some(n) = line { super::irq::gsi_mask(n, false); }
+}
+fn sleep_until_morning(p: &mut Pad, night: &AtomicU8, chan: usize) {
     let _ = p.command(0x08, 0x01, &[]); // SET_POWER, sleep
     let _ = aml::eval_opt(&format!("{}._PS3", p.path), Vec::new());
-    p.dw.enable(false);
-    NIGHT.store(ASLEEP, Ordering::Release);
-    while NIGHT.load(Ordering::Acquire) != TO_WAKE { crate::kthread::ksleep(&CHAN as *const _ as usize, 1000, false); }
-    LOG.lock().clear();
+    // (the last on a controller switches it off)
+    if !OTHERS.lock().iter().any(|o| o.night.load(Ordering::Acquire) == TO_SLEEP && o.path != p.path) { let _turn = p.dw.bus.take(); p.dw.enable(false); p.dw.bus.target.store(0, Ordering::Relaxed); }
+    p.dw.bus.up.store(false, Ordering::Release);
+    night.store(ASLEEP, Ordering::Release);
+    while night.load(Ordering::Acquire) != TO_WAKE { crate::kthread::ksleep(chan, 1000, false); }
+    let second = p.other.is_some();
+    if !second { LOG.lock().clear(); }
+    let mine = p.other.take();
     for round in 0..5 {
-        match setup(&p.path, &p.hid, round % 2 == 1) {
+        match setup(&p.path, &p.hid, round % 2 == 1, second) {
             Ok(n) => { *p = n; break; }
             Err(e) => { note(&format!("after the sleep: {}", e)); pause(200 << round); }
         }
     }
-    PENDING.store(false, Ordering::Release);
-    NIGHT.store(AWAKE, Ordering::Release);
-    if let Some(n) = line { super::irq::gsi_mask(n, false); }
+    p.other = mine;
+    night.store(AWAKE, Ordering::Release);
 }

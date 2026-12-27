@@ -157,7 +157,7 @@ pub fn rdev_of(d: Device) -> u64 {
     let (maj, min) = match d {
         Device::Null => (1, 3), Device::Zero => (1, 5), Device::Full => (1, 7), Device::Random => (1, 8), Device::Urandom => (1, 9), Device::Kmsg => (1, 11),
         Device::Tty => (5, 0), Device::Num(n, _) => ((n >> 20) as u64, (n & 0xF_FFFF) as u64),
-        Device::Console => (5, 1), Device::Vt(n) => (4, n as u64 + 1), Device::Fb => (29, 0), Device::Kbd => (10, 150), Device::Tun => (10, 200), Device::Uhid => (10, 239), Device::Rfkill => (10, 242), Device::DmControl => (10, 236),
+        Device::Console => (5, 1), Device::Vt(n) => (4, n as u64 + 1), Device::Fb => (29, 0), Device::Kbd => (10, 150), Device::Tun => (10, 200), Device::Uhid => (10, 239), Device::Uinput => (10, 223), Device::Rfkill => (10, 242), Device::DmControl => (10, 236),
         Device::Blk(b) => return crate::drivers::block::rdev(b as usize),
         Device::BootFile(_) | Device::Attr(_) | Device::Efi(_) => return 0,
         Device::Snd(d) => (116, crate::drivers::sound::minor(d) as u64),
@@ -446,6 +446,12 @@ pub fn open_how(tf: &mut TrapFrame, dirfd: i64, p: u64, flags: u32, mode: u32, h
     }
     if let Some(Device::Tun) = dev {
         if flags & O_PATH == 0 { return crate::net::virt::open(flags & !(O_CREAT | O_EXCL | O_TRUNC)); }
+    }
+    if let Some(Device::Uinput) = dev {
+        if flags & O_PATH == 0 { return crate::drivers::evdev::uinput(flags & !(O_CREAT | O_EXCL | O_TRUNC)); }
+    }
+    if let Some(Device::Input(n)) = dev {
+        if flags & O_PATH == 0 && n as usize >= crate::drivers::evdev::FIRST { return crate::drivers::evdev::open(n as usize, node.clone(), flags & !(O_CREAT | O_EXCL | O_TRUNC)); }
     }
     if let Some(Device::Uhid) = dev {
         if flags & O_PATH == 0 { return crate::drivers::uhid::open(flags & !(O_CREAT | O_EXCL | O_TRUNC)); }

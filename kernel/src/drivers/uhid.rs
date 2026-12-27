@@ -2,8 +2,9 @@
 //! (include/uapi/linux/uhid.h). tnu-btd uses it for Bluetooth keyboards and
 //! mice. Every open file is one device; it lasts until it is destroyed or
 //! closed. Its keys and movements join those of the other devices
-//! (input.rs), so nothing new appears in /dev/input.
+//! (input.rs); a game controller gets a device file of its own (hiddev.rs).
 use super::hid::Hid;
+use super::hiddev::Who;
 use super::touchpad;
 use alloc::collections::VecDeque;
 use alloc::string::String;
@@ -37,7 +38,7 @@ impl File {
     }
     fn destroy(&self) -> bool {
         ALL.lock().retain(|u| !Arc::ptr_eq(u, &self.0));
-        match self.0.h.lock().take() { Some(mut h) => { h.release(); true } None => false }
+        match self.0.h.lock().take() { Some(mut h) => { h.release(); super::evdev::service(); true } None => false }
     }
 }
 impl Drop for File { fn drop(&mut self) { self.destroy(); } }
@@ -60,10 +61,12 @@ impl crate::fs::devfile::DevFile for File {
                 let size = r16(260);
                 let Some(rd) = d.get(280..280 + size).filter(|r| !r.is_empty() && size <= 4096) else { return -22 };
                 if self.0.h.lock().is_some() { return -114; }
-                let h = Hid::new(touchpad::parse_descriptor(rd));
+                let text = |b: &[u8]| String::from_utf8_lossy(&b[..b.iter().position(|c| *c == 0).unwrap_or(b.len())]).into_owned();
+                let who = Who { name: text(&d[4..132]), phys: text(&d[132..196]), id: [r16(262) as u16, r16(264) as u16, r16(268) as u16, r16(272) as u16] };
+                let h = Hid::of(touchpad::parse_descriptor(rd), &who);
                 if h.absolute() && crate::fs::vfs::lookup("/dev/input/event4", true).is_err() { super::input::register(super::input::TABLET); }
-                let name = &d[4..132];
-                crate::klog!("uhid: {}", String::from_utf8_lossy(&name[..name.iter().position(|c| *c == 0).unwrap_or(128)]));
+                crate::klog!("uhid: {}", who.name);
+                super::evdev::service();
                 *self.0.h.lock() = Some(h);
                 ALL.lock().push(self.0.clone());
                 self.tell(START, &0u64.to_le_bytes());
@@ -71,7 +74,7 @@ impl crate::fs::devfile::DevFile for File {
             }
             INPUT2 => {
                 let Some(r) = d.get(6..6 + r16(4)) else { return -22 };
-                match self.0.h.lock().as_mut() { Some(h) => h.report(r), None => return -22 }
+                match self.0.h.lock().as_mut() { Some(h) => { h.report(r); } None => return -22 }
                 crate::proc::event();
             }
             DESTROY => { if !self.destroy() { return -22; } self.tell(STOP, &[]); }

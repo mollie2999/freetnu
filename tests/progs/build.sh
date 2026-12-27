@@ -19,6 +19,7 @@ zig cc -target x86_64-linux-musl $cflags "$here/stacklayout.c" -o "$out/bin/stac
 zig cc -target x86-linux-musl $cflags "$here/stacklayout.c" -o "$out/bin/stacklayout32"
 zig cc -target x86_64-linux-musl $cflags "$here/aio.c" -o "$out/bin/aio"
 zig cc -target x86_64-linux-musl $cflags "$here/epoll.c" -o "$out/bin/epoll"
+zig cc -target x86_64-linux-musl $cflags "$here/inputdev.c" -o "$out/bin/inputdev"
 zig cc -target x86_64-linux-musl $cflags "$here/regress.c" -o "$out/bin/regress64"
 zig cc -target x86-linux-musl $cflags "$here/regress.c" -o "$out/bin/regress32"
 zig cc -target x86_64-linux-musl $cflags -pthread "$here/posix.c" -o "$out/bin/posix64"

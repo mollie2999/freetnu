@@ -19,6 +19,8 @@ pub mod vtd;
 pub mod vmd;
 pub mod xhci;
 pub mod hid;
+pub mod hiddev;
+pub mod evdev;
 pub mod rfkill;
 pub mod uhid;
 pub mod usbsysfs;

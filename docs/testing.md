@@ -88,6 +88,15 @@ as `pad: ERROR`. `ssdt.py ssdt.bin 22` and `gsi=22` connect its interrupt to an
 input of the I/O APIC (without them the kernel has to ask by the clock);
 `vendor=0x1234` is another maker's; `noaddr=1300` leaves the controller without
 an address for the first 1300 ms, as the firmware of some laptops does.
+`screen=1` (and `ssdt.py ssdt.bin 40 screen`) puts a touch screen beside it on
+the same controller: `tests/qemu/touchscreen.txt`, with a sleep in the middle.
+
+Game controllers, pens, touch screens and `/dev/uinput` are checked by
+`tests/progs/inputdev.c` (`tests/qemu/inputdev.txt`), which makes the devices
+itself through `/dev/uhid`. Microsoft's controllers speak a language of their
+own: `dev-testxpad.c` is one, `-device usb-testxpad,kind=N` with 0 for a wired
+Xbox 360 controller, 1 for the receiver of the wireless ones and 2 for an Xbox
+One; `tests/qemu/xpad.txt` prints what the system gets of it.
 
 A whole laptop, to look at Plasma's power pages, is `dev-testlaptop.c`: battery,
 mains, lid and what an ASUS switches by WMI. Its table comes from
