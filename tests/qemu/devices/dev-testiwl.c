@@ -13,6 +13,7 @@
  *   mute=N       the firmware never answers its Nth command, once
  *   rfkill=1     the switch for the radio is off
  *   swap=N       every Nth frame of a block arrives after the one that follows it
+ *   amsdu=N      every Nth frame of a block travels with the one that follows it, in one A-MSDU, sent twice
  *   log=1        what the driver says, on stderr; what it does wrong is always told, as "iwl: ERROR"
  */
 #include "qemu/osdep.h"
@@ -61,12 +62,13 @@ struct Iwl {
     NICState *nic;
     NICConf conf;
     char *ssid, *pass;
-    uint32_t irq, vectors, crash, crashes, away, mute, rfkill, swap, log;
+    uint32_t irq, vectors, crash, crashes, away, mute, rfkill, swap, amsdu, log;
     uint8_t reg[BAR];
     GHashTable *prph;
     QEMUBH *bh;
     QEMUTimer *boot, *scan, *eapol, *fail, *beacon, *prot, *ini, *leave;
     bool gone, filter; int missed;
+    Msg *half; int half_q, half_sn;
     int ict;
     bool level;
     /* the firmware */
@@ -332,12 +334,13 @@ static void leave_step(void *o)
 /* An Ethernet frame for the station: to the queue that the hash of its addresses chooses, or to queue 0 (which does what
    is not IP for one receiver). In a block each frame carries its number and up to where all have come. */
 static void held_out(Iwl *s) { if (s->held) { put(s, s->held_q, s->held); s->held = NULL; } }
+static void half_out(Iwl *s) { if (s->half) { stl_le_p(s->half->b + 24, s->baid << 24 | s->half_sn << 12 | ((s->half_sn + 1) & 0xfff)); put(s, s->half_q, s->half); s->half = NULL; } }
 static void rx_data(Iwl *s, const uint8_t *eth, int n, bool enc)
 {
     bool mc = eth[0] & 1, ip = !mc && (lduw_be_p(eth + 12) == 0x800 || lduw_be_p(eth + 12) == 0x86dd), ba = s->ba && !mc;
     int hn = mc ? 24 : 26, iv = enc ? 8 : 0, pad = mc ? 0 : 2, bn = iv + pad + 8 + n - 14 + (enc ? 8 : 0), q = 0;
     uint8_t h[26] = { mc ? 0x08 : 0x88, 0x02 | (enc ? 0x40 : 0) }, *d, *p; Msg *m;
-    uint16_t sn = mc ? s->seq++ & 0xfff : s->dseq++ & 0xfff;
+    uint16_t sn = mc ? s->seq++ & 0xfff : s->dseq++ & 0xfff; bool second;
     if (!s->assoc) { ERR(s, "data for a station that is not here"); return; }
     if (!hears(s, s->on)) { SAY(s, "the card is on another channel: a frame is lost"); if (!mc) { s->dseq--; } return; }
     if (ip && s->has_rss) {
@@ -346,6 +349,8 @@ static void rx_data(Iwl *s, const uint8_t *eth, int n, bool enc)
         q = s->rss[x & 127];
         if (q >= s->nrx) { ERR(s, "frames go to queue %d, which does not exist", q); q = 0; }
     }
+    second = s->half && ba && s->half_q == q;
+    if (second) { sn = s->half_sn; s->dseq--; s->pn--; h[1] |= 8; } else { half_out(s); }
     memcpy(h + 4, eth, 6); memcpy(h + 10, s->on->bssid, 6); memcpy(h + 16, eth + 6, 6); stw_le_p(h + 22, sn << 4);
     d = mpdu(s, q, s->on, h, hn, bn, &m);
     p = d + 64 + hn;
@@ -357,6 +362,11 @@ static void rx_data(Iwl *s, const uint8_t *eth, int n, bool enc)
     else { stl_le_p(d + 36, 3 << 14 | 2 << 8 | 1 << 5 | 7); }
     if (!mc && ++s->nrxd % 64 == 0) { SAY(s, "%u frames for the station, this one of %d bytes to queue %d", s->nrxd, n, q); }
     if (!ba) { held_out(s); put(s, q, m); return; }
+    if (second) {                               /* (the card takes A-MSDUs apart: the same numbers in all the pieces) */
+        uint8_t *a = s->half->b + 8;
+        a[3] |= 0x40; a[4] = 1; a[64 + 1] |= 8; stl_le_p(a + 16, s->baid << 24 | sn << 12 | sn); put(s, q, s->half); s->half = NULL;
+        d[3] |= 0x40; d[4] = 0x82; stl_le_p(d + 16, s->baid << 24 | sn << 12 | ((sn + 1) & 0xfff)); put(s, q, m); return;
+    }
     if (s->held && s->held_q != q) { held_out(s); }
     if (s->held) {                              /* this one first, then the one it has overtaken */
         stl_le_p(d + 16, s->baid << 24 | sn << 12 | s->held_sn); put(s, q, m);
@@ -364,6 +374,7 @@ static void rx_data(Iwl *s, const uint8_t *eth, int n, bool enc)
         return;
     }
     stl_le_p(d + 16, s->baid << 24 | sn << 12 | ((sn + 1) & 0xfff));
+    if (s->amsdu && s->nrxd % s->amsdu == 0) { s->half = m; s->half_q = q; s->half_sn = sn; timer_mod(s->ini, NOW() + 2); return; }
     if (s->swap && s->nrxd % s->swap == 0) { s->held = m; s->held_q = q; s->held_sn = sn; timer_mod(s->ini, NOW() + 2); return; }
     put(s, q, m);
 }
@@ -578,7 +589,7 @@ static void prot_step(void *o)
 static void ini_step(void *o)                   /* what takes the firmware some time after a command */
 {
     Iwl *s = o;
-    if (s->held) { held_out(s); qemu_bh_schedule(s->bh); return; }
+    if (s->held || s->half) { held_out(s); half_out(s); qemu_bh_schedule(s->bh); return; }
     if (s->st == S_RUNS) { notif(s, 0, 0x04, NULL, 0); }
 }
 static void fail_step(void *o)
@@ -772,6 +783,7 @@ static void forget(Iwl *s)
 {
     for (int q = 0; q < NRX; q++) { while (!g_queue_is_empty(&s->rx[q].q)) { msg_free(g_queue_pop_head(&s->rx[q].q)); } s->rx[q].on = false; }
     if (s->held) { msg_free(s->held); s->held = NULL; }
+    if (s->half) { msg_free(s->half); s->half = NULL; }
     memset(s->tx, 0, sizeof(s->tx)); memset(s->mac, 0, sizeof(s->mac)); memset(s->phy, 0, sizeof(s->phy)); memset(s->link, 0, sizeof(s->link)); memset(s->sta, 0, sizeof(s->sta));
     s->nrx = 1; s->filter = s->has_rss = s->scans = s->prot_on = s->prot_asked = s->authed = s->assoc = s->keyed = s->has_gtk = s->ba = false; s->peer = s->baid = -1; s->step = 0;
     timer_del(s->scan); timer_del(s->prot); timer_del(s->ini); timer_del(s->eapol); timer_del(s->fail); timer_del(s->beacon);
@@ -957,7 +969,7 @@ static const Property iwl_props[] = {
     DEFINE_PROP_STRING("ssid", Iwl, ssid), DEFINE_PROP_STRING("pass", Iwl, pass),
     DEFINE_PROP_UINT32("irq", Iwl, irq, 1), DEFINE_PROP_UINT32("vectors", Iwl, vectors, 16),
     DEFINE_PROP_UINT32("crash", Iwl, crash, 0), DEFINE_PROP_UINT32("crashes", Iwl, crashes, ~0u), DEFINE_PROP_UINT32("away", Iwl, away, 0), DEFINE_PROP_UINT32("mute", Iwl, mute, 0), DEFINE_PROP_UINT32("rfkill", Iwl, rfkill, 0),
-    DEFINE_PROP_UINT32("swap", Iwl, swap, 0), DEFINE_PROP_UINT32("log", Iwl, log, 0),
+    DEFINE_PROP_UINT32("swap", Iwl, swap, 0), DEFINE_PROP_UINT32("amsdu", Iwl, amsdu, 0), DEFINE_PROP_UINT32("log", Iwl, log, 0),
 };
 static void iwl_class(ObjectClass *c, const void *d)
 {
