@@ -1,0 +1,15 @@
+WAIT login:
+SEND root\n
+WAIT assword
+SEND freetnu\n
+WAIT #
+SEND cat /proc/driver/usb; dmesg | grep -i "ehci\|ohci\|uhci\|usb"; echo ON"E"\n
+WAIT ONE
+SEND d=$(ls /sys/block | grep sd | head -1); time dd if=/dev/$d bs=1M count=16 2>/dev/null | md5sum; echo TW"O"\n
+WAIT TWO
+SEND dd if=/dev/urandom of=/tmp/r bs=1M count=3 2>/dev/null; dd if=/tmp/r of=/dev/$d bs=1M seek=20 conv=fsync 2>/dev/null; echo 3 > /proc/sys/vm/drop_caches; dd if=/dev/$d bs=1M skip=20 count=3 iflag=direct 2>/dev/null | cmp - /tmp/r && echo sa"me"\n
+WAIT same
+SEND lsusb; ls /dev/input; ip -br link; echo THRE"E"\n
+WAIT THREE
+SEND poweroff\n
+SLEEP 3

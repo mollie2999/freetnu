@@ -263,7 +263,7 @@ extern "C" fn kmain() -> ! {
     }
     else { klog!("input: no i8042 controller found"); }
     let usb_kbds = guard::run("USB", crate::drivers::xhci::init).unwrap_or(0);
-    klog!("usb: {} HID keyboard(s) attached via native xHCI", usb_kbds);
+    klog!("usb: {} HID keyboard(s) attached", usb_kbds);
     if let Some(k) = cmdline_arg("keymap") { if keyboard::set_layout(k) { klog!("input: keymap set to '{}'", k); } }
     // the others come as a module where a passphrase is asked for early
     if let Some(m) = limine::MODULES.response() {

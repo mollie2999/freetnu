@@ -1,0 +1,9 @@
+WAIT login:
+SEND root\n
+WAIT assword
+SEND freetnu\n
+WAIT #
+SEND time sndtest; echo TW"O"\n
+WAIT TWO
+SEND dmesg | tail -4; poweroff\n
+SLEEP 3
