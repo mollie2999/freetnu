@@ -162,7 +162,15 @@ card with any number whose registers answer nonsense (`tests/qemu/deadwifi.txt`)
 rings of its copy engines, with an access point with WPA2 and an open one behind it that lead to
 a `-netdev` of QEMU (`tests/qemu/ath10k.txt`): it says what the driver does wrong on
 stderr (`ath: ERROR`); with `msi=0` no interrupt ever arrives, with `crash=4000` its firmware
-fails 4 s after each association.
+fails 4 s after each association. `dev-testiwl.c` is the same for Intel's BE200 and the
+driver `iwlwifi` (`tests/qemu/iwlwifi.txt`; start `tests/qemu/file_server.py 9590` first, from
+which it takes 60 MB and to which it sends them back). `swap=7` changes the order of
+frames, `amsdu=5` packs some together and sends them twice, `vectors=0` leaves it one
+interrupt, `irq=0` none. `tests/qemu/iwlfail.txt` checks that the connection comes back by
+itself: with `crash=4000,crashes=3` the firmware fails, with `mute=45` it falls silent, with
+`away=8000` the access point is gone for 12 s. The firmware itself does not run in it: the
+file `iwlwifi-gl-c0-fm-c0-c101.ucode` has to be in `/lib/firmware/intel/iwlwifi`, but what
+answers is the simulator.
 `devices/ps2-pad.patch` makes QEMU's PS/2 mouse a touchpad of Synaptics or Elantech
 (`tests/qemu/ps2pad.txt`).
 
