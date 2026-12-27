@@ -7,12 +7,11 @@
 //! PS/2 set-1 scancodes for the common keyboard layer (layouts, repeat).
 //!
 //! usbfs: every device is also /dev/bus/usb/BBB/DDD with the Linux usbdevfs
-//! interface (descriptors by read(), control/bulk/interrupt URBs, claiming
-//! interfaces), so libusb and the user-space drivers built on it
+//! interface (descriptors by read(), control/bulk/interrupt/isochronous URBs,
+//! claiming interfaces), so libusb and the user-space drivers built on it
 //! (libfprint fingerprint readers, SANE scanners, game controllers, SDR,
 //! firmware tools) drive devices the kernel has no driver for.
-//! Isochronous transfers exist inside the kernel only (`Stream`: webcams,
-//! drivers/uvc.rs); usbfs refuses them.
+//! Inside the kernel, `Stream` keeps such transfers going (webcams, sound).
 //!
 //! Devices of no class above are offered to OpenBSD's drivers (Ethernet and
 //! wireless adapters, phones): the calls at the end of this file, and
@@ -122,7 +121,8 @@ struct Dev {
 }
 
 /// An endpoint opened through usbfs
-struct UEp { addr: u8, dci: u8, iface: u8, ring: Ring, halted: bool, mps: u32 }
+/// (`ty` as in the descriptor: 1 isochronous, 2 bulk, 3 interrupt; `burst`: packets more in one go)
+struct UEp { addr: u8, dci: u8, iface: u8, ring: Ring, halted: bool, mps: u32, ty: u8, burst: u32 }
 
 /// UEp.iface of an endpoint one of OpenBSD's drivers has opened
 const BSD_IFACE: u8 = 0xFE;
@@ -136,7 +136,17 @@ struct Urb {
     key: usize, uptr: u64, slot: u8, dci: u8, ty: u8, flags: u32,
     ubuf: u64, len: usize, pages: Vec<u64>, trbs: Vec<(u64, u32)>, first: (u64, u32),
     done: bool, status: i32, actual: usize, seq: u64,
+    /// the pieces of memory in their order, of at most 64 KiB; for the ring, once it has room
+    /// (`waits`). The bytes, and whether a transfer ends with it
+    parts: Vec<(u64, u32, bool)>, waits: bool,
+    /// isochronous: the packets, and for each TRB which it is of
+    packets: Vec<Packet>, of: Vec<u16>,
 }
+struct Packet { len: u32, actual: u32, status: i32, done: bool }
+/// More packets in one request are refused, as by Linux.
+const MAX_PACKETS: usize = 128;
+/// Work of usbfs on a ring at most; the rest waits its turn.
+const RING_FULL: usize = RING_TRBS - 8;
 
 /// Data that keeps coming in, for a driver of the kernel: every transfer goes
 /// back to the ring when `sink` has seen what it brought (in the interrupt).
@@ -1772,6 +1782,21 @@ pub fn usbfs_ioctl(id: u16, key: usize, req: u64, arg: u64, nonblock: bool) -> U
     }
 }
 
+/// Bytes `at..at + len` of these pages as pieces for the controller: none
+/// crosses 64 KiB. One transfer, whose last piece says so.
+fn pieces(pages: &[u64], at: usize, len: usize, out: &mut Vec<(u64, u32, bool)>) {
+    let from = out.len();
+    let (mut off, end) = (at, at + len);
+    while off < end {
+        let p = pages[off / 4096] + (off % 4096) as u64;
+        let n = (4096 - off % 4096).min(end - off) as u32;
+        match out[from..].last_mut() { Some(l) if l.0 + l.1 as u64 == p && l.0 >> 16 == p >> 16 => l.1 += n, _ => out.push((p, n, false)) }
+        off += n as usize;
+    }
+    if out.len() == from { out.push((pages[0], 0, false)); }
+    out.last_mut().unwrap().2 = true;
+}
+
 fn ep_dci(ep: u8) -> u8 { (ep & 0xF) * 2 + if ep & 0x80 != 0 { 1 } else { 0 } }
 
 /// Copy the received bytes of a URB into user memory at `ubuf + skip`
@@ -1796,6 +1821,7 @@ impl Hc {
         if let Some(i) = self.urbs.iter().position(|u| u.slot == slot && u.dci == dci && !u.done && u.trbs.iter().any(|x| x.0 == ptr)) {
             ours = true;
             if code == 26 || code == 27 { return true; } // stopped (a cancel is in progress)
+            if self.urbs[i].ty == 0 { self.packet_event(i, ptr, code, resid as u32); self.feed(slot, dci); return true; }
             let u = &mut self.urbs[i];
             let j = u.trbs.iter().position(|x| x.0 == ptr).unwrap_or(0);
             let before: usize = u.trbs[..j].iter().map(|x| x.1 as usize).sum();
@@ -1808,23 +1834,54 @@ impl Hc {
             u.done = true;
             if code != 1 && code != 13 {
                 if let Some(d) = self.devs.iter_mut().find(|d| d.slot == slot) { if let Some(e) = d.ueps.iter_mut().find(|e| e.dci == dci) { e.halted = true; } }
-            }
+            } else { self.feed(slot, dci); }
         } else if self.devs.iter().any(|d| d.slot == slot && d.ueps.iter().any(|e| e.dci == dci)) {
             ours = true; // a late event of a finished or cancelled URB
         }
         ours
     }
 
+    /// A packet of isochronous request `i` has ended. Those before it that
+    /// said nothing were left out: their time was missed.
+    fn packet_event(&mut self, i: usize, ptr: u64, code: u32, resid: u32) {
+        let (slot, dci, seq) = (self.urbs[i].slot, self.urbs[i].dci, self.urbs[i].seq);
+        for u in self.urbs.iter_mut().filter(|u| u.slot == slot && u.dci == dci && !u.done && u.seq < seq) { u.done = true; }
+        let u = &mut self.urbs[i];
+        let j = u.trbs.iter().position(|x| x.0 == ptr).unwrap_or(0);
+        let k = u.of[j];
+        let p = &mut u.packets[k as usize];
+        if p.done { return; } // (a short one tells twice)
+        let before: u32 = (0..j).filter(|&x| u.of[x] == k).map(|x| u.trbs[x].1).sum();
+        p.actual = (before + u.trbs[j].1).saturating_sub(resid).min(p.len);
+        // babble: EOVERFLOW; no answer: EPROTO; too late: EXDEV
+        p.status = match code { 1 | 13 => 0, 3 | 31 => -75, 4 | 6 => -71, 23 => -18, _ => -71 };
+        p.done = true;
+        u.actual += p.actual as usize;
+        if k as usize + 1 == u.packets.len() { u.done = true; }
+    }
+
     fn reap(&mut self, key: usize, arg: u64) -> Option<i64> {
         let i = self.urbs.iter().enumerate().filter(|(_, u)| u.key == key && u.done && u.uptr != 0).min_by_key(|(_, u)| u.seq).map(|(i, _)| i)?;
-        let u = self.urbs.remove(i);
-        if u.status >= 0 && u.actual > 0 && (u.ty == 2 || u.dci & 1 == 1) {
+        let mut u = self.urbs.remove(i);
+        if u.ty == 0 {
+            // (each packet has its place, however much came)
+            if u.dci & 1 == 1 { let n = core::mem::replace(&mut u.actual, u.len); copy_out(&u, u.ubuf, 0); u.actual = n; }
+            let mut bad = 0i32;
+            for (j, p) in u.packets.iter().enumerate() {
+                bad += (p.status != 0) as i32;
+                let mut b = [0u8; 8];
+                b[..4].copy_from_slice(&p.actual.to_le_bytes()); b[4..].copy_from_slice(&p.status.to_le_bytes());
+                let _ = crate::syscall::put_bytes(u.uptr + 60 + 12 * j as u64, &b);
+            }
+            if u.status == -115 { u.status = 0; }
+            let _ = crate::syscall::put_bytes(u.uptr + 40, &bad.to_le_bytes());
+        } else if u.status >= 0 && u.actual > 0 && (u.ty == 2 || u.dci & 1 == 1) {
             // IN data (control: after the 8-byte setup packet)
             copy_out(&u, u.ubuf, if u.ty == 2 { 8 } else { 0 });
         }
         let _ = crate::syscall::put_bytes(u.uptr + 4, &(u.status).to_le_bytes());
         let _ = crate::syscall::put_bytes(u.uptr + 28, &(u.actual as i32).to_le_bytes());
-        let _ = crate::syscall::put_bytes(u.uptr + 40, &0i32.to_le_bytes());
+        if u.ty != 0 { let _ = crate::syscall::put_bytes(u.uptr + 40, &0i32.to_le_bytes()); }
         for p in u.pages { pmm::free(p); }
         Some(match crate::syscall::put_bytes(arg, &u.uptr.to_le_bytes()) { Ok(()) => 0, Err(e) => e })
     }
@@ -1880,7 +1937,7 @@ impl Hc {
             if l < 2 || i + l > c.len() { break; }
             match c[i + 1] {
                 4 if l >= 9 => sel = c[i + 2] == iface && c[i + 3] == alt,
-                5 if l >= 7 && sel => eps.push((c[i + 2], c[i + 3] & 3, (u16::from_le_bytes([c[i + 4], c[i + 5]]) & 0x7FF) as u32, c[i + 6], 0)),
+                5 if l >= 7 && sel => { let w = u16::from_le_bytes([c[i + 4], c[i + 5]]); eps.push((c[i + 2], c[i + 3] & 3, (w & 0x7FF) as u32, c[i + 6], if self.devs[di].speed == 3 && c[i + 3] & 1 != 0 { (w >> 11 & 3).min(2) as u8 } else { 0 })) }
                 0x30 if l >= 6 && sel => { if let Some(e) = eps.last_mut() { e.4 = c[i + 2]; } }
                 _ => {}
             }
@@ -1890,20 +1947,25 @@ impl Hc {
         let old: Vec<u8> = self.devs[di].ueps.iter().filter(|e| e.iface == iface).map(|e| e.dci).collect();
         let mut add: Vec<(u32, u32, u32, u8, u8, u64)> = Vec::new();
         let mut new_eps: Vec<UEp> = Vec::new();
+        let mut iso = false;
         for (addr, attr, mps, int, burst) in eps {
-            if attr == 1 { continue; } // isochronous: not supported
+            if attr == 1 && mps == 0 { continue; } // (the setting that takes no bandwidth)
+            iso |= attr == 1;
             let Some(ring) = Ring::new() else { return -12 };
             let dci = ep_dci(addr);
             let ty = attr as u32 + if addr & 0x80 != 0 { 4 } else { 0 };
             add.push((dci as u32, ty, mps, int, burst, ring.phys));
-            new_eps.push(UEp { addr, dci, iface, ring, halted: false, mps });
+            new_eps.push(UEp { addr, dci, iface, ring, halted: false, mps, ty: attr, burst: burst as u32 });
         }
         let mut drop_mask = 0u32;
         for d in &old { drop_mask |= 1 << d; }
         let keep_max = self.devs[di].ueps.iter().filter(|e| e.iface != iface).map(|e| e.dci as u32).max().unwrap_or(1);
         let max_dci = add.iter().map(|e| e.0).max().unwrap_or(1).max(keep_max).max(if self.devs[di].int_dci != 0 { self.devs[di].int_dci as u32 } else { 1 });
         if add.is_empty() && drop_mask == 0 { return 0; }
-        if self.cfg_eps(di, drop_mask, &add, max_dci).is_none() { return -5; }
+        // (bandwidth is kept for isochronous endpoints: there may be none left)
+        if self.cfg_eps(di, drop_mask, &add, max_dci).is_none() { for e in new_eps { pmm::free(e.ring.phys); } return if iso { -28 } else { -5 }; }
+        let slot = self.devs[di].slot;
+        for u in self.urbs.iter_mut().filter(|u| u.slot == slot && old.contains(&u.dci) && !u.done) { u.done = true; u.status = -108; u.actual = 0; u.trbs.clear(); }
         for e in self.devs[di].ueps.iter().filter(|e| e.iface == iface) { pmm::free(e.ring.phys); }
         self.devs[di].ueps.retain(|e| e.iface != iface);
         self.devs[di].ueps.extend(new_eps);
@@ -1967,10 +2029,10 @@ impl Hc {
                 if ok && setup[0] == 1 && setup[1] == 11 { if let Some(d) = dev_of(self, slot) { self.open_iface(d, setup[4], setup[2]); } }
                 let pages: Vec<u64> = (0..pages_n).map(|k| buf + 4096 * k as u64).collect();
                 let actual = if !ok { 0 } else if input { wl.saturating_sub(resid) } else { wl };
-                self.urbs.push(Urb { key, uptr, slot, dci: 1, ty, flags, ubuf, len, pages, trbs: Vec::new(), first: (0, 0), done: true, status: if ok { 0 } else { -32 }, actual, seq });
+                self.urbs.push(Urb { key, uptr, slot, dci: 1, ty, flags, ubuf, len, pages, trbs: Vec::new(), first: (0, 0), done: true, status: if ok { 0 } else { -32 }, actual, seq, parts: Vec::new(), waits: false, packets: Vec::new(), of: Vec::new() });
                 0
             }
-            1 | 3 => {
+            0 | 1 | 3 => {
                 let dci = ep_dci(ep);
                 if !self.devs[di].ueps.iter().any(|e| e.dci == dci) {
                     // as Linux, the first use of an endpoint claims its interface
@@ -1989,11 +2051,36 @@ impl Hc {
                     if !self.devs[di].ueps.iter().any(|e| e.dci == dci) { return -2; }
                 }
                 let k = self.devs[di].ueps.iter().position(|e| e.dci == dci).unwrap();
+                let (kind, mps) = { let e = &self.devs[di].ueps[k]; (e.ty, e.mps as usize) };
+                if (ty == 0) != (kind == 1) { return -22; }
                 if self.devs[di].ueps[k].halted { self.reset_uep(di, k); }
+                let mut packets = Vec::new();
+                let mut len = len;
+                if ty == 0 {
+                    // usbdevfs_iso_packet_desc { length, actual_length, status } behind the request
+                    let n = match crate::syscall::uslice(uptr + 36, 4) { Ok(s) => rd32(s, 0) as usize, Err(e) => return e };
+                    if n == 0 || n > MAX_PACKETS { return -22; }
+                    let d = match crate::syscall::uslice(uptr + 56, n * 12) { Ok(s) => s, Err(e) => return e };
+                    let most = mps * (self.devs[di].ueps[k].burst as usize + 1);
+                    for j in 0..n {
+                        let l = rd32(d, j * 12);
+                        if l as usize > most { return -22; }
+                        packets.push(Packet { len: l, actual: 0, status: -18, done: false });
+                    }
+                    len = packets.iter().map(|p| p.len as usize).sum();
+                }
                 if len > 1 << 20 { return -22; }
+                // memory in pieces as large as there are
                 let n = len.div_ceil(4096).max(1);
-                let mut pages = Vec::new();
-                for _ in 0..n { match pmm::alloc_zeroed() { Some(p) => pages.push(p), None => { for p in pages { pmm::free(p); } return -12; } } }
+                let mut pages: Vec<u64> = Vec::with_capacity(n);
+                while pages.len() < n {
+                    let mut want = (n - pages.len()).min(16);
+                    let at = loop { match if want == 1 { pmm::alloc_zeroed() } else { pmm::alloc_contig(want) } { Some(p) => break Some(p), None if want == 1 => break None, None => want /= 2 } };
+                    let Some(at) = at else { for p in pages { pmm::free(p); } return -12 };
+                    // (nothing that was in it before may reach the program)
+                    if want > 1 { unsafe { core::ptr::write_bytes(phys_to_virt(at), 0, want * 4096); } }
+                    for j in 0..want { pages.push(at + 4096 * j as u64); }
+                }
                 if ep & 0x80 == 0 && len > 0 {
                     let src = match crate::syscall::uslice(ubuf, len) { Ok(s) => s, Err(e) => { for p in pages { pmm::free(p); } return e; } };
                     for (j, &p) in pages.iter().enumerate() {
@@ -2001,22 +2088,59 @@ impl Hc {
                         unsafe { core::ptr::copy_nonoverlapping(src[a..].as_ptr(), phys_to_virt(p), m); }
                     }
                 }
-                let ring = &mut self.devs[di].ueps[k].ring;
-                let first = (ring.phys + (ring.idx * 16) as u64, ring.cycle);
-                let mut trbs = Vec::new();
-                for (j, &p) in pages.iter().enumerate() {
-                    let m = if len == 0 { 0 } else { (len - j * 4096).min(4096) };
-                    let last = j + 1 == n;
-                    let fl = (TRB_NORMAL << 10) | (1 << 2) | if last { 1 << 5 } else { 1 << 4 };
-                    let at = ring.push([p as u32, (p >> 32) as u32, m as u32 | (((n - 1 - j) as u32).min(31) << 17), fl]);
-                    trbs.push((at, m as u32));
+                let (mut parts, mut of) = (Vec::new(), Vec::new());
+                if ty == 0 {
+                    let mut at = 0;
+                    for (j, p) in packets.iter().enumerate() { pieces(&pages, at, p.len as usize, &mut parts); of.resize(parts.len(), j as u16); at += p.len as usize; }
+                } else {
+                    pieces(&pages, 0, len, &mut parts);
+                    // USBDEVFS_URB_ZERO_PACKET: the other side knows by a short packet that this was all
+                    if flags & 0x40 != 0 && ep & 0x80 == 0 && len > 0 && len % mps.max(1) == 0 { parts.push((pages[0], 0, true)); }
                 }
-                w32(self.db + 4 * slot as u64, dci as u32);
-                self.urbs.push(Urb { key, uptr, slot, dci, ty, flags, ubuf, len, pages, trbs, first, done: false, status: -115, actual: 0, seq });
+                if parts.len() > RING_FULL { for p in pages { pmm::free(p); } return -12; }
+                self.urbs.push(Urb { key, uptr, slot, dci, ty, flags, ubuf, len, pages, trbs: Vec::new(), first: (0, 0), done: false, status: -115, actual: 0, seq, parts, waits: true, packets, of });
+                self.feed(slot, dci);
                 0
             }
-            _ => -22, // isochronous (webcams, USB audio): not supported
+            _ => -22,
         }
+    }
+
+    /// Put the requests that wait on the ring, in their order, as far as it has room.
+    fn feed(&mut self, slot: u8, dci: u8) {
+        let Some(di) = dev_of(self, slot) else { return };
+        let Hc { devs, urbs, .. } = self;
+        let Some(e) = devs[di].ueps.iter_mut().find(|e| e.dci == dci) else { return };
+        let mut some = false;
+        loop {
+            // (the ring is in use from the oldest request that has not ended)
+            let mine = |u: &&mut Urb| u.slot == slot && u.dci == dci && !u.done;
+            let used = match urbs.iter_mut().filter(|u| mine(u) && !u.waits).min_by_key(|u| u.seq) {
+                Some(u) => (e.ring.idx + RING_TRBS - 1 - ((u.first.0 - e.ring.phys) / 16) as usize) % (RING_TRBS - 1), None => 0,
+            };
+            let Some(u) = urbs.iter_mut().filter(|u| mine(u) && u.waits).min_by_key(|u| u.seq) else { break };
+            if used + u.parts.len() > RING_FULL { break; }
+            u.waits = false;
+            u.first = (e.ring.phys + (e.ring.idx * 16) as u64, e.ring.cycle);
+            let (mut begins, per) = (true, e.burst + 1);
+            let n = u.parts.len();
+            for j in 0..n {
+                let (at, m, ends) = u.parts[j];
+                // packets still to come in this transfer
+                let left: u32 = u.parts[j + 1..].iter().scan(!ends, |go, p| { if !*go { return None; } *go = !p.2; Some(p.1) }).sum();
+                let kind = if u.ty == 0 && begins {
+                    let packets = u.packets[u.of[j] as usize].len.div_ceil(e.mps.max(1)).max(1);
+                    (TRB_ISOCH << 10) | 1 << 31 | (packets.div_ceil(per) - 1) << 7 | ((packets - 1) % per) << 16
+                } else { TRB_NORMAL << 10 };
+                // the last of a transfer tells; of many packets only the last interrupts
+                let fl = kind | 1 << 2 | if ends { 1 << 5 } else { 1 << 4 } | if u.ty == 0 && j + 1 < n { 1 << 9 } else { 0 };
+                let p = e.ring.push([at as u32, (at >> 32) as u32, m | left.div_ceil(e.mps.max(1)).min(31) << 17, fl]);
+                u.trbs.push((p, m));
+                begins = ends;
+            }
+            some = true;
+        }
+        if some { w32(self.db + 4 * slot as u64, dci as u32); }
     }
 
     /// Recover a halted usbfs endpoint and restart it at its oldest pending URB.
@@ -2030,7 +2154,7 @@ impl Hc {
 
     /// Point an endpoint's dequeue at its oldest pending URB, or at the enqueue position.
     fn set_deq(&mut self, slot: u8, dci: u8) {
-        let ptr = match self.urbs.iter().filter(|u| u.slot == slot && u.dci == dci && !u.done).min_by_key(|u| u.seq) {
+        let ptr = match self.urbs.iter().filter(|u| u.slot == slot && u.dci == dci && !u.done && !u.waits).min_by_key(|u| u.seq) {
             Some(u) => u.first.0 | u.first.1 as u64,
             None => {
                 let Some(d) = dev_of(self, slot) else { return };
@@ -2057,6 +2181,7 @@ impl Hc {
             u.trbs.clear();
         }
         self.set_deq(slot, dci);
+        self.feed(slot, dci);
         if self.urbs.iter().any(|u| u.slot == slot && u.dci == dci && !u.done) { w32(self.db + 4 * slot as u64, dci as u32); }
     }
 }
@@ -2170,7 +2295,7 @@ impl Hc {
         let max = self.bsd_max_dci(di).max(dci as u32);
         let kind = ty as u32 + if ep & 0x80 != 0 { 4 } else { 0 };
         if self.cfg_eps(di, 0, &[(dci as u32, kind, mps, int, burst, ring.phys)], max).is_none() { pmm::free(ring.phys); return 5; }
-        self.devs[di].ueps.push(UEp { addr: ep, dci, iface: BSD_IFACE, ring, halted: false, mps });
+        self.devs[di].ueps.push(UEp { addr: ep, dci, iface: BSD_IFACE, ring, halted: false, mps, ty: 0, burst: 0 });
         self.devs[di].max_dci = max;
         0
     }

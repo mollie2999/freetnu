@@ -39,23 +39,26 @@ impl Bt {
         if self.bus.is_some() || !fs::exists(dbus::SYSTEM_BUS) { return; }
         let Ok(mut b) = Bus::connect(dbus::SYSTEM_BUS) else { return };
         if !b.own("org.bluez") { return eprintln!("tnu-btd: another program is org.bluez"); }
+        b.own("org.hsphfpd");
         b.add_match("type='signal',interface='org.freedesktop.DBus',member='NameOwnerChanged'");
         self.bus = Some(b);
         self.cache = Objects::new();
         self.dirty = true;
     }
     pub fn dbus_error(&mut self, m: &Msg, n: &str, t: &str) { if let Some(b) = self.bus.as_mut() { b.error(m, n, t); } }
-    fn ok(&mut self, m: &Msg, v: &[Val]) { if let Some(b) = self.bus.as_mut() { b.reply(m, v); } }
+    pub fn ok(&mut self, m: &Msg, v: &[Val]) { if let Some(b) = self.bus.as_mut() { b.reply(m, v); } }
 
     fn objects(&self) -> Objects {
         let mut m = Objects::new();
         m.insert(String::from("/org/bluez"), vec![("org.bluez.AgentManager1", vec![]), ("org.bluez.ProfileManager1", vec![])]);
-        let a = uuid16(0x110A);
+        let (a, g) = (uuid16(0x110A), uuid16(0x111F));
+        let ours = if self.hf_wanted() { vec![a.as_str(), g.as_str()] } else { vec![a.as_str()] };
         m.insert(String::from(HCI), vec![(ADAPTER, vec![("Address", s(&dev::show(&self.hci.addr))), ("AddressType", s("public")), ("Name", s(&self.name)), ("Alias", s(&self.name)), ("Class", Val::U(0x1C010C)),
             ("Powered", Val::B(self.on)), ("PowerState", s(if self.on { "on" } else { "off" })), ("Discoverable", Val::B(self.visible)), ("DiscoverableTimeout", Val::U(180)), ("Pairable", Val::B(true)), ("PairableTimeout", Val::U(0)),
-            ("Discovering", Val::B(self.scanning)), ("UUIDs", as_(&[a.as_str()])), ("Modalias", s("usb:v1D6Bp0246d0550")), ("Roles", as_(&["central"]))]), (MEDIA, vec![("SupportedUUIDs", as_(&[a.as_str()]))])]);
+            ("Discovering", Val::B(self.scanning)), ("UUIDs", as_(&ours)), ("Modalias", s("usb:v1D6Bp0246d0550")), ("Roles", as_(&["central"]))]), (MEDIA, vec![("SupportedUUIDs", as_(&[a.as_str()]))])]);
         for d in &self.devs { m.insert(path(&d.addr), device(d)); }
         for x in self.streams.iter().filter(|x| x.now as u8 >= audio::Now::Setting as u8) { m.insert(x.path.clone(), vec![(TRANSPORT, audio::props(x))]); }
+        for (p, x) in self.hf_objects() { m.insert(p, vec![(crate::hfp::ENDPOINT, x)]); }
         m
     }
     /// Say what has changed.
@@ -77,6 +80,8 @@ impl Bt {
                 b.props_changed(&p, i, props.into_iter().filter(|x| !w.1.contains(x)).collect());
             }
         }
+        // (it has been told that they are gone: now they are there again)
+        for x in self.hfs.iter_mut().filter(|x| x.hidden) { x.hidden = false; self.dirty = true; }
     }
 
     // -------------------------------------------------------------- the agent
@@ -122,6 +127,7 @@ impl Bt {
         self.endpoints.retain(|e| e.owner != who);
         let v: Vec<u16> = self.streams.iter().filter(|x| x.ep.as_ref().is_some_and(|e| e.0 == who)).map(|x| x.h).collect();
         for h in v { self.audio_close(h); }
+        if self.hf_agent.as_ref().is_some_and(|x| x.who == who) { self.hf_agent_left(); }
         self.scan_owners.retain(|x| x != who);
         if self.scan_owners.is_empty() && self.scanning && self.scan_bus { self.scan_bus = false; self.discover(false); }
     }
@@ -132,6 +138,7 @@ impl Bt {
         if m.kind == dbus::RETURN || m.kind == dbus::ERROR {
             if self.asked.iter().any(|x| x.0 == m.reply_to) { return self.agent_said(&m); }
             if let Some(i) = self.apps.iter().position(|x| x.0 == m.reply_to) { let (_, call) = self.apps.remove(i); return self.app_told(call, &m); }
+            if self.hf_reply(&m) { return; }
             self.audio_reply(&m);
             return;
         }
@@ -141,6 +148,7 @@ impl Bt {
         let at = addr_of(&m.path);
         match (m.iface.as_str(), m.member.as_str()) {
             ("org.freedesktop.DBus.Peer", "Ping") => self.ok(&m, &[]),
+            (crate::hfp::MANAGER | crate::hfp::ENDPOINT, _) => self.hf_call(m),
             (_, "Introspect") => { let x = self.introspect(&m.path); self.ok(&m, &[s(&x)]) }
             (_, "GetManagedObjects") => { let v = self.objects().into_iter().map(|(p, l)| Val::E(Box::new(o(&p)), Box::new(dbus::asasv(l)))).collect(); self.ok(&m, &[Val::A("{oa{sa{sv}}}".into(), v)]) }
             (PROPS, "GetAll" | "Get") => {

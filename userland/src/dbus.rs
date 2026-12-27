@@ -390,9 +390,10 @@ impl Bus {
         self.serial
     }
 
-    pub fn call(&mut self, dest: &str, path: &str, iface: &str, member: &str, body: &[Val]) -> u32 {
+    pub fn call(&mut self, dest: &str, path: &str, iface: &str, member: &str, body: &[Val]) -> u32 { self.call_fd(dest, path, iface, member, body, None) }
+    pub fn call_fd(&mut self, dest: &str, path: &str, iface: &str, member: &str, body: &[Val], fd: Option<i32>) -> u32 {
         let (d, p, i, m) = (dest.to_string(), path.to_string(), iface.to_string(), member.to_string());
-        self.send(CALL, &|w| { field(w, 1, Val::O(p.clone())); field(w, 2, s(&i)); field(w, 3, s(&m)); field(w, 6, s(&d)); }, body, None)
+        self.send(CALL, &|w| { field(w, 1, Val::O(p.clone())); field(w, 2, s(&i)); field(w, 3, s(&m)); field(w, 6, s(&d)); }, body, fd)
     }
     /// Call and wait for the answer; other traffic is queued for `recv`.
     pub fn call_wait(&mut self, dest: &str, path: &str, iface: &str, member: &str, body: &[Val]) -> Option<Msg> { self.call_wait_for(25_000, dest, path, iface, member, body) }

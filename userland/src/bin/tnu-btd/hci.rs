@@ -13,12 +13,14 @@ pub struct Hci {
     pub addr: [u8; 6], pub manufacturer: u16, pub version: u8, pub le: bool,
     /// data packets the controller has room for: (free, size), and for LE if it keeps them apart
     pub acl: (usize, usize), pub lepool: Option<(usize, usize)>,
+    /// the largest voice packet; whether mSBC passes through it unharmed
+    pub sco: usize, pub wide: bool,
 }
 
 pub fn now() -> u64 { sys::clock_monotonic_ms() }
 
 impl Hci {
-    pub fn new(usb: Usb) -> Hci { Hci { usb, q: VecDeque::new(), busy: None, later: VecDeque::new(), addr: [0; 6], manufacturer: 0, version: 0, le: false, acl: (0, 27), lepool: None } }
+    pub fn new(usb: Usb) -> Hci { Hci { usb, q: VecDeque::new(), busy: None, later: VecDeque::new(), addr: [0; 6], manufacturer: 0, version: 0, le: false, acl: (0, 27), lepool: None, sco: 64, wide: false } }
 
     pub fn cmd(&mut self, op: u16, p: &[u8]) { self.q.push_back((op, p.to_vec())); self.pump(); }
     /// Send what waits. A command without an answer for 5 s is given up.
@@ -70,6 +72,9 @@ impl Hci {
         let f = self.sync(0x1003, &[], 2000)?;
         self.le = f[5] & 0x40 != 0;
         let b = self.sync(0x1005, &[], 2000)?;
+        self.sco = b[3] as usize;
+        // transparent voice over eSCO; chips of other makers often say so and garble it
+        self.wide = f[3] & 8 != 0 && f[4] & 0x80 != 0 && matches!(self.manufacturer, 2 | 70 | 93);
         self.acl = (u16::from_le_bytes([b[4], b[5]]) as usize, u16::from_le_bytes([b[1], b[2]]) as usize);
         self.sync(0x0C01, &[0xFF, 0xFF, 0xFB, 0xFF, 0x07, 0xF8, 0xBF, 0x3D], 2000)?;
         if f[7] & 0x08 != 0 { let _ = self.sync(0x0C56, &[1], 2000); } // simple pairing

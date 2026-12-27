@@ -3,7 +3,7 @@
 //! Drives the USB controller through usbfs (usb.rs, hci.rs; intel.rs loads
 //! Intel's firmware) and speaks the protocols above it: L2CAP and service
 //! discovery (l2cap.rs), Low Energy pairing and attributes (le.rs), audio
-//! (audio.rs). Keyboards and mice become input devices through /dev/uhid.
+//! (audio.rs), headsets with a microphone (hfp.rs). Keyboards and mice become input devices through /dev/uhid.
 //!
 //! Two ways in: the D-Bus interface of BlueZ, org.bluez, which desktops use
 //! (bluez.rs), and a socket for the command `bluetooth` (ctl.rs), which works
@@ -17,6 +17,7 @@ mod crypto;
 mod ctl;
 mod dev;
 mod hci;
+mod hfp;
 mod intel;
 mod realtek;
 mod l2cap;
@@ -44,12 +45,15 @@ pub struct Conn {
     rx: Vec<u8>, pub sent: usize,
     pub chans: Vec<l2cap::Chan>, pub next: u16, pub sig: u8, pub held: Vec<(u8, u16, u16)>,
     pub sdp: Option<Vec<u8>>, pub smp: Option<le::Smp>, pub att: le::Att,
+    pub since: u64, pub hf_tried: bool,
 }
 
 pub struct Bt {
     pub hci: Hci, pub bus: Option<Bus>, pub on: bool, pub name: String,
     pub conns: Vec<Conn>, pub devs: Vec<Dev>, pub txq: VecDeque<(u16, Vec<u8>)>,
     pub streams: Vec<audio::Stream>, pub endpoints: Vec<audio::Endpoint>, pub serial: u32,
+    /// headsets; the sound server that takes their voice
+    pub hfs: Vec<hfp::Hf>, pub hf_agent: Option<hfp::Agent>,
     pub dirty: bool, save: bool,
     /// discovery: wanted; what the radio does now (inquiry, LE scan) and until when
     pub scanning: bool, inquiry: bool, le_scan: u8, phase: u64, pub scan_owners: Vec<String>,
@@ -162,7 +166,7 @@ impl Bt {
     fn profiles(&mut self, h: u16) {
         let Some(d) = self.dev_of(h) else { return };
         if d.le() { return self.gatt_begin(h); }
-        if d.uuids.is_empty() || (d.has(0x1124) && d.desc.is_empty()) || !d.resolved && !d.bonded { self.sdp_start(h) } else { self.services_known(h) }
+        if d.uuids.is_empty() || (d.has(0x1124) && d.desc.is_empty()) || (d.has(0x111E) && d.hfp == 0) || !d.resolved && !d.bonded { self.sdp_start(h) } else { self.services_known(h) }
     }
     pub fn services_known(&mut self, h: u16) {
         self.save = true;
@@ -170,7 +174,7 @@ impl Bt {
         let out = self.conn(h).is_some_and(|c| c.out);
         let Some(d) = self.dev_of(h) else { return };
         d.resolved = true;
-        let (want, hid, audio, le) = (d.connecting.is_some(), d.has(0x1124), d.has(0x110B), d.le());
+        let (want, hid, audio, le, hf) = (d.connecting.is_some(), d.has(0x1124), d.has(0x110B), d.le(), d.hfp != 0);
         if le {
             if d.has(0x1812) && !d.desc.is_empty() { self.hid_attach(h); }
             return self.connected_ok(h);
@@ -179,6 +183,11 @@ impl Bt {
         if !want && !out { return; }
         if hid && !self.opening(h, l2cap::HID_CTRL) { self.l2_open(h, l2cap::HID_CTRL); }
         else if audio && !self.opening(h, l2cap::AVDTP) { self.l2_open(h, l2cap::AVDTP); }
+        else if !hid && !audio && hf { // a headset for calls only
+            if !self.hf_wanted() { self.connect_failed(h, if self.hci.usb.voice() { "no sound server is running" } else { "this controller carries no voice" }); }
+            else if self.hfs.iter().any(|x| x.h == h && x.ready) { self.connected_ok(h); }
+            else if !self.opening(h, l2cap::RFCOMM) { self.hf_connect(h); }
+        }
         else if !hid && !audio && want { self.connect_failed(h, "nothing on this device can be used: only keyboards, mice and audio can"); }
         else if hid && self.chan(h, l2cap::HID_INTR).is_some() || self.streams.iter().any(|s| s.h == h && s.now as u8 >= audio::Now::Ready as u8) { self.connected_ok(h); }
     }
@@ -200,6 +209,7 @@ impl Bt {
             l2cap::HID_CTRL if x.out => { self.l2_open(h, l2cap::HID_INTR); }
             l2cap::HID_INTR => { if self.dev_of(h).is_some_and(|d| d.desc.is_empty()) { self.sdp_start(h); } else { self.hid_attach(h); } self.connected_ok(h); }
             l2cap::AVDTP => self.audio_opened(h, x.cid, x.out),
+            l2cap::RFCOMM => self.hf_opened(h, x.cid, x.out),
             _ => {}
         }
     }
@@ -208,6 +218,7 @@ impl Bt {
             l2cap::SDP if x.out => { if let Some(c) = self.conn(h) { c.sdp = None; } self.connect_failed(h, "the device does not tell its services"); }
             l2cap::HID_CTRL | l2cap::HID_INTR => { self.hid_detach(h); self.connect_failed(h, "the device refused the connection"); if x.psm == l2cap::HID_INTR { self.drop_link(h); } }
             l2cap::AVDTP => { self.connect_failed(h, "the device refused the audio connection"); self.audio_close(h); }
+            l2cap::RFCOMM => { self.hf_closed(h); if self.dev_of(h).is_some_and(|d| !d.has(0x110B)) { self.connect_failed(h, "the device refused the connection"); } }
             _ => {}
         }
     }
@@ -322,7 +333,7 @@ impl Bt {
     }
     pub fn forget(&mut self, a: &Addr) {
         if let Some(h) = self.dev(a).and_then(|d| d.conn) { self.drop_link(h); }
-        if let Some(d) = self.dev(a) { (d.bonded, d.trusted, d.link_key, d.ltk, d.irk, d.hog, d.resolved, d.seen) = (false, false, None, None, None, None, false, 0); d.desc.clear(); d.uuids.clear(); }
+        if let Some(d) = self.dev(a) { (d.bonded, d.trusted, d.link_key, d.ltk, d.irk, d.hog, d.resolved, d.seen, d.hfp) = (false, false, None, None, None, None, false, 0, 0); d.desc.clear(); d.uuids.clear(); }
         self.devs.retain(|d| d.addr != *a || d.conn.is_some());
         (self.dirty, self.save) = (true, true);
     }
@@ -348,13 +359,15 @@ impl Bt {
         d.conn = Some(h);
         let (known, asked) = (d.bonded, d.pairing.is_some() || d.connecting.is_some());
         let nameless = d.name.is_empty();
-        self.conns.push(Conn { h, le: kind != CLASSIC, out, enc: false, peer: (a, kind & 1), rx: Vec::new(), sent: 0, chans: Vec::new(), next: 0x3F, sig: 0, held: Vec::new(), sdp: None, smp: None, att: Default::default() });
+        self.conns.push(Conn { h, le: kind != CLASSIC, out, enc: false, peer: (a, kind & 1), rx: Vec::new(), sent: 0, chans: Vec::new(), next: 0x3F, sig: 0, held: Vec::new(), sdp: None, smp: None, att: Default::default(), since: now(), hf_tried: false });
         self.phase = now() + 2000;
         if nameless && kind == CLASSIC { self.ask_name(&a); }
         if known || asked { self.secure(h); }
     }
     fn unlinked(&mut self, h: u16) {
+        if self.hf_unlinked(h) { return; }
         self.audio_close(h);
+        self.hf_closed(h);
         self.hid_detach(h);
         if let Some(c) = self.conns.iter().find(|c| c.h == h) { let n = c.sent; match (c.le, self.hci.lepool.as_mut()) { (true, Some(p)) => p.0 += n, _ => self.hci.acl.0 += n } }
         self.txq.retain(|q| q.0 != h);
@@ -379,7 +392,7 @@ impl Bt {
 
     fn event(&mut self, e: &[u8]) {
         let (code, p) = (e[0], &e[2..]);
-        let need = match code { 3 => 11, 4 => 10, 5 => 4, 6 | 8 => 3, 0x0E => 3, 0x0F => 4, 0x16 | 0x17 | 0x31 => 6, 0x18 => 23, 0x32 => 9, 0x33 | 0x3B => 10, 0x34 => 6, 0x36 => 7, 0x3E => 2, 0x2F => 255, 0x22 => 1, 2 => 1, 7 => 7, _ => 0 };
+        let need = match code { 3 => 11, 4 => 10, 5 => 4, 6 | 8 => 3, 0x0E => 3, 0x0F => 4, 0x16 | 0x17 | 0x31 => 6, 0x18 => 23, 0x32 => 9, 0x33 | 0x3B => 10, 0x34 => 6, 0x36 => 7, 0x3E => 2, 0x2C => 17, 0x2F => 255, 0x22 => 1, 2 => 1, 7 => 7, _ => 0 };
         if p.len() < need { return; }
         let a6 = |o: usize| -> Addr { p[o..o + 6].try_into().unwrap() };
         let h = |o: usize| u16::from_le_bytes([p[o], p[o + 1]]) & 0xFFF;
@@ -391,6 +404,7 @@ impl Bt {
                 if p[0] != 0 { match op {
                     0x200D => { if let Some((a, _)) = self.le_busy.take() { let k = self.dev(&a).map_or(0, |d| d.kind); self.no_link(&a, k, p[0]); } }
                     0x0405 => { let v: Vec<Addr> = self.devs.iter().filter(|d| !d.le() && d.conn.is_none() && (d.pairing.is_some() || d.connecting.is_some())).map(|d| d.addr).collect(); for a in v { self.no_link(&a, CLASSIC, p[0]); } }
+                    0x0428 => { let v: Vec<Addr> = self.hfs.iter().filter(|x| x.voice == hfp::Voice::Linking).map(|x| x.dev).collect(); for a in v { self.hf_linked(&a, Err(p[0])); } }
                     0x2025 => self.smp_own_key(false, &[]), 0x2026 => self.smp_dhkey(false, &[]),
                     _ => {}
                 } }
@@ -417,12 +431,15 @@ impl Bt {
             0x2F => { let c = p[9] as u32 | (p[10] as u32) << 8 | (p[11] as u32) << 16; let d = self.meet(&a6(1), CLASSIC); d.class = c; d.rssi = Some(p[14] as i8 as i16); dev::eir(d, &p[15..]); }
             7 => if p[0] == 0 { let a = a6(1); let n = &p[7..]; let n = &n[..n.iter().position(|c| *c == 0).unwrap_or(n.len())]; let t = String::from_utf8_lossy(n).into_owned(); let d = self.meet(&a, CLASSIC); d.name = t; if d.bonded { self.save = true; } },
             // connections
+            // a headset wants to talk: nothing here listens unless a program asks for it
+            4 if p[9] != 1 => { let mut q = a6(0).to_vec(); q.push(0x0D); self.hci.cmd(0x042A, &q); }
+            0x2C => { let a = a6(3); self.hf_linked(&a, if p[0] == 0 { Ok(h(1)) } else { Err(p[0]) }) }
             4 => { // a device calls
                 let a = a6(0);
                 let class = p[6] as u32 | (p[7] as u32) << 8 | (p[8] as u32) << 16;
                 let known = self.devs.iter().any(|d| d.is(&a, CLASSIC) && d.bonded && !d.blocked);
                 let mut q = a.to_vec();
-                if p[9] == 1 && self.on && (known || self.visible) { let d = self.meet(&a, CLASSIC); if class != 0 { d.class = class; } q.push(1); self.hci.cmd(0x0409, &q) } else { q.push(0x0F); self.hci.cmd(0x040A, &q) }
+                if self.on && (known || self.visible) { let d = self.meet(&a, CLASSIC); if class != 0 { d.class = class; } q.push(1); self.hci.cmd(0x0409, &q) } else { q.push(0x0F); self.hci.cmd(0x040A, &q) }
             }
             3 if p[9] == 1 => { let a = a6(3); if p[0] == 0 { let out = self.devs.iter().any(|d| d.is(&a, CLASSIC) && (d.pairing.is_some() || d.connecting.is_some())); self.linked(h(1), a, CLASSIC, out) } else { self.no_link(&a, CLASSIC, p[0]) } }
             5 if p[0] == 0 => self.unlinked(h(1)),
@@ -493,6 +510,7 @@ impl Bt {
         self.hci.pump();
         self.radio();
         self.audio_tick();
+        self.hf_tick();
         if self.bus.is_none() && t > self.bus_try { self.bus_connect(); }
         if self.visible && self.visible_until != 0 && t > self.visible_until { self.visible = false; self.scan_mode(); self.dirty = true; }
         if self.le_busy.is_some_and(|b| t > b.1) { self.hci.cmd(0x200E, &[]); let (a, _) = self.le_busy.unwrap(); self.le_busy = Some((a, t + 5000)); }
@@ -512,12 +530,13 @@ impl Bt {
             for p in self.hci.usb.reap() { self.packet(p); }
             if self.hci.usb.gone { return; }
             while let Some(b) = self.bus.as_mut() {
-                match b.recv(0) { Ok(Some(m)) => self.dbus(m), Ok(None) => break, Err(()) => { self.bus = None; (self.agent, self.endpoints) = (None, Vec::new()); self.agents.clear(); } }
+                match b.recv(0) { Ok(Some(m)) => self.dbus(m), Ok(None) => break, Err(()) => { self.bus = None; (self.agent, self.endpoints) = (None, Vec::new()); self.agents.clear(); self.hf_agent_left(); } }
             }
             self.serve();
             self.tick();
             let hs: Vec<u16> = self.streams.iter().filter(|s| s.sock.is_some()).map(|s| s.h).collect();
             for h in &hs { self.audio_pump(*h); }
+            self.hf_pump();
             if core::mem::take(&mut self.dirty) { self.publish(); }
             // the switch in /dev/rfkill
             let mut e = [0u8; 8];
@@ -532,11 +551,12 @@ impl Bt {
             if let Some(b) = &self.bus { f.push((b.fd, 1, 0)); }
             f.extend(self.ctl.fds().into_iter().map(|x| (x, 1, 0)));
             if self.txq.len() <= 6 { f.extend(self.streams.iter().filter_map(|s| s.sock).map(|x| (x, 1, 0))); }
+            f.extend(self.hfs.iter().filter_map(|x| x.sock).map(|x| (x, 1, 0)));
             let soon = self.scanning || !self.conns.is_empty() || self.save || self.devs.iter().any(|d| d.pairing.is_some() || d.connecting.is_some());
             hci::poll(&mut f, if soon { 250 } else { 1000 });
         }
     }
-    fn packet(&mut self, p: Pkt) { match p { Pkt::Event(e) => self.event(&e), Pkt::Acl(a) if a.len() >= 4 => self.acl(&a), _ => {} } }
+    fn packet(&mut self, p: Pkt) { match p { Pkt::Event(e) => self.event(&e), Pkt::Acl(a) if a.len() >= 4 => self.acl(&a), Pkt::Sco(s) => self.hf_heard(&s), _ => {} } }
 }
 
 fn main() -> i32 {
@@ -556,7 +576,7 @@ fn main() -> i32 {
         sys::klog(&format!("tnu-btd: controller {} ({:04x}:{:04x}, Bluetooth {}{}): {}", dev::show(&hci.addr), hci.usb.vid, hci.usb.pid,
             match hci.version { 6 => "4.0", 7 => "4.1", 8 => "4.2", 9 => "5.0", 10 => "5.1", 11 => "5.2", 12 => "5.3", 13 => "5.4", v if v < 6 => "3.0 or older", _ => "6" }, if hci.le { ", Low Energy" } else { "" }, what));
         let (on, devs) = dev::load();
-        let mut b = Bt { hci, bus: None, on, name: host, conns: Vec::new(), devs, txq: VecDeque::new(), streams: Vec::new(), endpoints: Vec::new(), serial: 0, dirty: true, save: false,
+        let mut b = Bt { hci, bus: None, on, name: host, conns: Vec::new(), devs, txq: VecDeque::new(), streams: Vec::new(), endpoints: Vec::new(), serial: 0, hfs: Vec::new(), hf_agent: None, dirty: true, save: false,
             scanning: false, inquiry: false, le_scan: 0, phase: 0, scan_owners: Vec::new(), visible: false, visible_until: 0, le_busy: None, agent: None, agents: Vec::new(), pair_by: None, asked: Vec::new(), ctl,
             cache: Default::default(), apps: Vec::new(), bus_try: 0, scan_bus: false, switch: (-1, 0), was_on: true };
         b.switch.0 = sys::open("/dev/rfkill", 2 | 0o4000 | 0o2000000, 0) as i32;

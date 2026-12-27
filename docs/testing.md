@@ -45,6 +45,12 @@ a keyboard that wants a code, headphones, a phone) are `tests/qemu/btsim.py`;
 `python3 tests/qemu/bluetooth.py build/freetnu.iso` pairs with all of them and
 checks the loading of Intel's and Realtek's firmware.
 
+`... bluetooth.py build/freetnu.iso voice voice1` does it with a headset that
+has a microphone: PipeWire (from the network) plays a tone into it while it
+records what the headset says, at 8 and 16 kHz, and the suite checks that both
+arrive clean. `voice1` does it on a controller without the setting for 16 kHz
+(`alts=6`), as many are.
+
 The microphones behind Intel's audio DSP have `dev-testsof.c`: copy it to
 `hw/audio/` and include it at the end of `intel-hda.c`. It takes the real
 firmware image, checks every message as the firmware would, and plays a tone on
