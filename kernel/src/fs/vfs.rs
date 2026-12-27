@@ -592,12 +592,12 @@ pub fn lookup_as(abs: &str, follow: bool, from: usize, search: Search) -> Result
     let (mut text, mut pos, mut links) = (alloc::borrow::Cow::Borrowed(abs), 0, 0);
     let mut proc = false;
     loop {
-        let at = text.len() - text[pos..].trim_start_matches('/').len();
-        if at == text.len() { return Ok(cur); }
-        let c = text[at..].split('/').next().unwrap_or("");
         let ask = links > 0 || pos >= from;
+        while text.as_bytes().get(pos) == Some(&b'/') { pos += 1; }
+        if pos == text.len() { return Ok(cur); }
+        let c = text[pos..].split('/').next().unwrap_or("");
         if ask && search.is_some_and(|f| !f(&cur)) { return Err(if cur.is_dir() { -13 } else { -20 }); }
-        pos = at + c.len();
+        pos += c.len();
         let next = match child(&cur, c) { Some(n) => n, None => return Err(if cur.is_dir() { -2 } else { -20 }) };
         proc |= proc_space(cur.ino).is_some();
         let rest = &text[pos..];
