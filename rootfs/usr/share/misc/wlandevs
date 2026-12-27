@@ -96,10 +96,12 @@ pci	14c3:7992	mt76	freebsd	pci
 pci	14c3:7993	mt76	freebsd	pci
 pci	14c3:799a	mt76	freebsd	pci
 pci	14c3:799b	mt76	freebsd	pci
+pci	14e4:0576	brcmsmac	linux	Broadcom BCM43224
 pci	14e4:4301	bwi	netbsd,openbsd	Broadcom BCM4303
 pci	14e4:4307	bwi	netbsd,openbsd	Broadcom BCM4307
 pci	14e4:4311	bwi	netbsd,openbsd	Broadcom BCM4311
 pci	14e4:4312	bwi	netbsd,openbsd	Broadcom BCM4312
+pci	14e4:4313	brcmsmac	linux	Broadcom BCM4313
 pci	14e4:4318	bwi	netbsd,openbsd	Broadcom BCM4318
 pci	14e4:4319	bwi	netbsd,openbsd	Broadcom BCM4319
 pci	14e4:4320	bwi	netbsd,openbsd	Broadcom BCM4306
@@ -109,12 +111,16 @@ pci	14e4:4324	bwi	netbsd,openbsd	Broadcom BCM4309
 pci	14e4:4325	bwi	netbsd,openbsd	Broadcom BCM43XG
 pci	14e4:4328	bwi	netbsd	Broadcom BCM4328 802.11a/b/g/n
 pci	14e4:4331	bwi	openbsd	Broadcom BCM4331
+pci	14e4:4353	brcmsmac	linux	Broadcom BCM43224
+pci	14e4:4357	brcmsmac	linux	Broadcom BCM43225
 pci	14e4:43a3	bwfm	netbsd,openbsd	Broadcom BCM4350
 pci	14e4:43ba	bwfm	netbsd,openbsd	Broadcom BCM43602
 pci	14e4:43ec	bwfm	openbsd	Broadcom BCM4356
 pci	14e4:440d	bwfm	openbsd	Broadcom BCM4371
 pci	14e4:4425	bwfm	openbsd	Broadcom BCM4378
 pci	14e4:4433	bwfm	openbsd	Broadcom BCM4387
+pci	14e4:4727	brcmsmac	linux	Broadcom BCM4313
+pci	14e4:a8d8	brcmsmac	linux	Broadcom BCM43224
 pci	1562:0001	wi	openbsd	Symbol Spectrum24 LA41X3
 pci	15e8:0130	wi	netbsd,openbsd	National Datacomm NCP130
 pci	15e8:0131	wi	netbsd,openbsd	National Datacomm NCP130A2

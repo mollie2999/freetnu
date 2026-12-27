@@ -173,6 +173,12 @@ The access point is `testap.h`, the same for both.
 lost, with `hang=300` its transmitter stops once after 300 frames, with `nomac=1` it has no address of its own.
 `dev-testusbeth.c` is a USB Ethernet adapter: `chip=0x9200` (WCH CH9200), `0x9601`, `0x9620` (Davicom)
 or `0x9700` (CoreChip); `yt6801.txt` does for them too.
+`dev-testbrcm.c` is the same for Broadcom's BCM4313, or
+BCM43224 with `chip=43224`, and the driver `brcmsmac` (`tests/qemu/brcmsmac.txt`; `brcmsmac-load.txt`
+moves 60 MB each way): the cores of the chip, its SPROM or fuses (`otp=1`), microcode, shared
+memory and rings, the PHY as registers. `loss=9` loses every 9th frame, `air=30` makes the air
+slow enough for aggregates (`brcmsmac-many.txt`), `irq=0` is without interrupts, `runts=1` sends
+what is no frame, `gone=6000` takes the card away while it is in use (`brcmsmac-gone.txt`).
 `devices/ps2-pad.patch` makes QEMU's PS/2 mouse a touchpad of Synaptics or Elantech
 (`tests/qemu/ps2pad.txt`).
 

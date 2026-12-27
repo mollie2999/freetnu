@@ -1,0 +1,14 @@
+# The simulated Broadcom card (brcmsmac.txt): several uploads begin at once, so frames wait while the access point is asked
+# for aggregates, twice. The card must print no "brcm: ERROR": only QoS data with a rate of 802.11n belong in an aggregate.
+# With the web server of brcmsmac-load.txt.   -device testbrcm,netdev=n,log=1,air=20
+WAIT login:
+SEND root\n
+WAIT assword
+SEND freetnu\n
+WAIT #
+SEND for i in $(seq 40); do wifi status 2>/dev/null | grep -q brcmsmac && break; sleep 0.5; done; wifi connect FreeTNU-BCM freetnu-wifi --no-save; sleep 2; U=http://10.0.2.2:9650; echo JOIN E"ND"\n
+WAIT JOIN END
+SEND for i in 1 2 3 4; do head -c 3000000 /dev/zero | curl -s -T - $U/up & done; wait; echo DOWN E"ND"\n
+WAIT DOWN END
+SEND ifconfig wlan0 down; ifconfig wlan0 up; wifi connect FreeTNU-BCM freetnu-wifi --no-save; for i in 1 2 3 4; do head -c 3000000 /dev/zero > /tmp/z; curl -s -T /tmp/z $U/up & done; wait; echo ALL E"ND"\n
+WAIT ALL END
