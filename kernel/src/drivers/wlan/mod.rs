@@ -8,6 +8,7 @@
 pub mod ids;
 
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 use spin::Mutex;
@@ -78,31 +79,64 @@ fn image_for(table: &[u8], bus: &str, v: u16, d: u16) -> Option<String> {
     })
 }
 
-fn load_image(name: &str) {
-    if crate::kmod::loaded(name) || !crate::kmod::exists(name) { return; }
-    match crate::cmdline_arg(name) {
-        Some("off") => crate::klog!("wlan: {} stays off (boot option {}=off)", name, name),
-        _ => { let _ = crate::kmod::load(name); }
-    }
+/// Load an image in a thread of its own: a driver that fails as it starts takes
+/// its thread with it, and not the one that attaches devices or the other
+/// drivers. The flag is set when it is done.
+fn load_image(name: &str) -> Option<Arc<AtomicBool>> {
+    // (one that has failed stays away until the next start of the system)
+    if crate::kmod::loaded(name) || crate::kmod::failed(name) || !crate::kmod::exists(name) { return None; }
+    if crate::cmdline_arg(name) == Some("off") { crate::klog!("wlan: {} stays off (boot option {}=off)", name, name); return None; }
+    let done = Arc::new(AtomicBool::new(false));
+    let (n, d) = (String::from(name), done.clone());
+    crate::kthread::spawn("wlanload", move || {
+        if !crate::kmod::loaded(&n) { let _ = crate::kmod::load(&n); }
+        d.store(true, Ordering::Release);
+    });
+    Some(done)
 }
 
 /// `@wlan` written to /proc/sys/kernel/kmod_load: the images for the wireless
 /// cards that no other driver has taken. Those of cards that are plugged in
 /// later follow by themselves.
 pub fn load_drivers() -> Result<(), i64> {
-    if crate::cmdline_arg("wlansim") == Some("linux") { load_image("wlsimlx"); }
     READY.store(true, Ordering::Relaxed);
-    let Some(table) = crate::kmod::read_table("modules.wlan") else { return Ok(()) };
+    let table = crate::kmod::read_table("modules.wlan").unwrap_or_default();
     let taken: Vec<(u8, u8, u8)> = crate::net::with(|n| n.ifs.iter().filter_map(|i| i.driver.pci()).collect());
     let mut names: Vec<String> = Vec::new();
+    if crate::cmdline_arg("wlansim") == Some("linux") { names.push(String::from("wlsimlx")); }
     for d in crate::drivers::pci::DEVICES.lock().iter().filter(|d| d.class == 2 && !taken.contains(&(d.bus, d.dev, d.func))) {
-        if let Some(n) = image_for(&table, "pci", d.vendor, d.device) { if !names.contains(&n) { names.push(n); } }
+        if let Some(n) = image_for(&table, "pci", d.vendor, d.device) {
+            CARDS.lock().push((n.clone(), *d));
+            if !names.contains(&n) { names.push(n); }
+        }
     }
     for (v, d) in FREE.lock().drain(..) {
         if let Some(n) = image_for(&table, "usb", v, d) { if !names.contains(&n) { names.push(n); } }
     }
-    for n in names { load_image(&n); }
+    // the caller has a note on the disk for as long as this takes
+    for n in names {
+        let Some(done) = load_image(&n) else { continue };
+        for _ in 0..1500 {
+            if done.load(Ordering::Acquire) || crate::kmod::failed(&n) { break; }
+            crate::kthread::ksleep(Arc::as_ptr(&done) as usize, 20, false);
+        }
+    }
     Ok(())
+}
+
+/// The PCI cards that images were loaded for.
+static CARDS: Mutex<Vec<(String, crate::drivers::pci::PciDevice)>> = Mutex::new(Vec::new());
+
+/// The driver of an image has been given up: its PCI cards write to memory no
+/// more and interrupt no more. (Called wherever it fell: nothing here waits.)
+pub fn give_up(name: &str) {
+    use crate::drivers::pci;
+    let Some(cards) = CARDS.try_lock() else { return };
+    for (_, d) in cards.iter().filter(|c| c.0 == name) {
+        super::irq::drop_device(d);
+        let c = pci::read32(d.bus, d.dev, d.func, 4) & 0xffff;
+        pci::write32(d.bus, d.dev, d.func, 4, c & !4 | 0x400);
+    }
 }
 
 /// USB devices without a driver that were there before the files.

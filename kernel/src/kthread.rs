@@ -144,6 +144,13 @@ fn switch_away() {
     crate::arch::smp::bkl_enter();
 }
 
+/// Has this kernel thread had the CPU for more than a few milliseconds? Nothing
+/// takes it away: one that always finds more to do has to ask (OpenBSD's
+/// sched_pause()).
+pub fn should_yield() -> bool {
+    can_sleep() && crate::arch::pit::uptime_us().saturating_sub(crate::arch::smp::this().slice_us) > 4000
+}
+
 /// Does something wait for `p` that ends a sleep with `intr`?
 fn has_signal(p: &proc::Process) -> bool { p.kill.is_some() || !p.kthread && p.sig.deliverable() != 0 }
 

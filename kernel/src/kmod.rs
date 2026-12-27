@@ -668,11 +668,18 @@ pub fn give_up(what: &str, rip: u64) -> bool {
     let place = at.map(|i| format!("{}+{:#x}", images[i].name, rip - images[i].base)).unwrap_or_else(|| format!("{:#x}", rip));
     let wlan = images.last().map_or(false, |i| crate::drivers::wlan::FROM_LINUX.contains(&i.name.as_str()));
     let nvidia = images.last().map_or(false, |i| i.name.starts_with("nvidia"));
+    let whose = images.last().filter(|_| start && wlan).map(|i| (i.name.clone(), i.base, i.base + i.pages * PAGE));
     if start { if let Some(i) = images.last_mut() { i.state = State::Failed(-5); } }
     drop(images);
     STARTING.store(0, Ordering::Relaxed);
+    if start { LOADER.store(0, Ordering::Relaxed); }
     crate::klog!("\x1b[31mkmod: a driver failed: {} at {}\x1b[0m", what, place);
     if start && !wlan { crate::drivers::gpu::give_up(nvidia); }
+    if let Some((name, lo, hi)) = whose {
+        extern "C" { fn freetnu_config_forget(lo: u64, hi: u64); }
+        unsafe { freetnu_config_forget(lo, hi); }
+        crate::drivers::wlan::give_up(&name);
+    }
     true
 }
 
@@ -700,9 +707,31 @@ pub extern "C" fn abandon() -> ! {
     unsafe { crate::kthread::leave(); }
 }
 
+/// The task that loads an image (0: none). One at a time: what a failure takes
+/// down is the image of the task it happened in.
+static LOADER: AtomicU32 = AtomicU32::new(0);
+
+/// Wait for the turn to load. True: it is this task's (and was not before).
+fn my_turn() -> bool {
+    let me = crate::proc::current_pid();
+    if me == 0 || LOADER.load(Ordering::Relaxed) == me { return false; }
+    while LOADER.load(Ordering::Relaxed) != 0 {
+        if !crate::kthread::can_sleep() { return false; }
+        crate::kthread::ksleep(&LOADER as *const _ as usize, 20, false);
+    }
+    LOADER.store(me, Ordering::Relaxed);
+    true
+}
+
+/// Did this image fail as it started, or was it given up?
+pub fn failed(name: &str) -> bool { IMAGES.lock().iter().any(|i| i.name == name && i.state != State::Live) }
+
 /// Load `NAME.kmod` for the kernel itself.
 pub fn load(name: &str) -> Result<(), i64> {
-    load_one(name, 0).map_err(|Refusal(e, why)| {
+    let mine = my_turn();
+    let r = load_one(name, 0);
+    if mine { LOADER.store(0, Ordering::Relaxed); }
+    r.map_err(|Refusal(e, why)| {
         crate::klog!("kmod: {} not loaded: {}", name, why);
         e
     })

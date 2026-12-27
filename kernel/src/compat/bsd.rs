@@ -247,6 +247,8 @@ pub extern "C" fn freetnu_sigpending() -> c_int { kthread::signal_pending() as c
 
 #[no_mangle]
 pub extern "C" fn freetnu_yield() { kthread::yield_now(); }
+#[no_mangle]
+pub extern "C" fn freetnu_should_yield() -> c_int { kthread::should_yield() as c_int }
 
 struct SendPtr(usize);
 unsafe impl Send for SendPtr {}

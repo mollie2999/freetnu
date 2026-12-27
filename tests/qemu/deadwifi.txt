@@ -1,0 +1,10 @@
+# Wireless cards that are dead or mad (devices/dev-testwifi.c): their drivers give up and the system starts.
+WAIT login:
+SEND root\n
+WAIT assword
+SEND freetnu\n
+WAIT #
+SEND cat /proc/uptime; cat /proc/modules; dmesg | grep -iE "rtw8|ath9k|ath10k|mt7|kmod|panic|BUG|stuck|assert|fault|WARN" | tail -120; ifconfig -a | grep flags; echo A"A1"\n
+WAIT AA1
+SEND poweroff\n
+SLEEP 3

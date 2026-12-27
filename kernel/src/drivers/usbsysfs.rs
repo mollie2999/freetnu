@@ -59,6 +59,14 @@ fn uevent_text(i: &Info, minor: u32) -> String {
         minor, i.bus, i.num, w16(d, 8), w16(d, 10), w16(d, 12), d[4], d[5], d[6], i.bus, i.num)
 }
 
+/// The device is in configuration `v` now, which has `n` interfaces.
+pub fn configured(bus: u8, num: u8, v: u8, n: u8) {
+    let at = format!("/sys/dev/char/189:{}", (bus as u32 - 1) * 128 + num as u32 - 1);
+    if vfs::lookup(&at, true).is_err() { return; }
+    text(&at, "bConfigurationValue", &if v == 0 { String::from("\n") } else { format!("{}\n", v) });
+    text(&at, "bNumInterfaces", &if v == 0 { String::from("\n") } else { format!("{:2}\n", n) });
+}
+
 /// Is there something for it already? The controllers get theirs with the
 /// first device on them.
 pub fn add(i: &Info) {

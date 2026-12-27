@@ -1,0 +1,24 @@
+# The personal hotspot of an iPhone (devices/dev-testphone.c: one of the old kind, then
+# one that puts many frames into a transfer), with a web server on the
+# computer at port 18477 that gives a file and its sum.   -device qemu-xhci,id=x -netdev user,id=n9
+WAIT login:
+SEND root\n
+WAIT assword
+SEND freetnu\n
+WAIT #
+MON device_add usb-testphone,id=p1,bus=x.0,port=2,netdev=n9,apple=1,trust=6000
+SLEEP 4
+SEND ifconfig ipheth0; echo A"A1"\n
+WAIT AA1
+SLEEP 7
+SEND ifconfig ipheth0; ping -c 3 10.0.2.2 | tail -2; U=http://10.0.2.2:18477; curl -s $U/sum > /tmp/a; time curl -s $U/f -o /tmp/f; sha256sum /tmp/f; cat /tmp/a; curl -s -T /tmp/f $U/f; for i in 470 471 472 473 984; do ping -c 1 -s $i 10.0.2.2 | grep -c "1 packets received"; done; echo A"A2"\n
+WAIT AA2
+MON device_del p1
+SLEEP 2
+SEND ifconfig ipheth0; echo A"A3"\n
+WAIT AA3
+MON device_add usb-testphone,id=p2,bus=x.0,port=3,netdev=n9,apple=2,trust=0
+SLEEP 6
+SEND ping -c 2 10.0.2.2 | tail -2; curl -s $U/f -o /tmp/f; sha256sum /tmp/f; cat /tmp/a; curl -s -T /tmp/f $U/f; cat /proc/driver/usb; dmesg | grep -iE "usb|ipheth|panic" | tail -20; echo A"A4"\n
+WAIT AA4
+MON quit

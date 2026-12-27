@@ -1,0 +1,16 @@
+# A wireless adapter that is first a CD with its driver for Windows (devices/dev-teststick.c): it is told to
+# eject it, comes back as what it is, and the image of its driver is loaded.   -device qemu-xhci,id=x
+WAIT login:
+SEND root\n
+WAIT assword
+SEND freetnu\n
+WAIT #
+MON device_add usb-teststick,id=s1,bus=x.0,port=2
+SLEEP 12
+SEND dmesg | grep -iE "usb|rtw|kmod|wlan|panic" | tail -30; ls /dev/cd* /dev/sr*; cat /proc/modules; echo A"A1"\n
+WAIT AA1
+MON device_del s1
+SLEEP 3
+SEND dmesg | grep -iE "usb|rtw|kmod|panic" | tail -5; echo A"A2"\n
+WAIT AA2
+MON quit

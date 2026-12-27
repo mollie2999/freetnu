@@ -1562,6 +1562,7 @@ fn disks(mount: bool) {
             let mut hcs = HCS.lock();
             let Some(h) = hcs.get_mut(hc) else { continue };
             let Some(mi) = h.mscs.iter().position(|m| m.id == id && !m.gone) else { continue };
+            if h.turn_over(mi) { continue; }
             // the first LUN that answers with a medium
             for lun in 0..h.mscs[mi].luns {
                 let mut model = String::new();
@@ -1621,6 +1622,67 @@ fn disks(mount: bool) {
 }
 
 fn drop_wait(ms: u64) { let t = pit::uptime_us(); while pit::uptime_us() - t < ms * 1000 { core::hint::spin_loop(); } }
+
+/// Wireless adapters and modems that are first a CD with their driver for Windows, and become what
+/// they are when they are told to. The modems' commands are those of OpenBSD's umsm(4).
+#[derive(Clone, Copy)]
+enum Turn {
+    /// The disc is ejected
+    Eject,
+    /// A command of their own, and how many bytes they answer
+    Cmd(&'static [u8], u16),
+    /// A request on the control pipe
+    Ask([u8; 8]),
+}
+const HUAWEI: Turn = Turn::Ask([0x00, 3, 1, 0, 2, 0, 0, 0]);
+const HUAWEI_CMD: Turn = Turn::Cmd(&[0x11, 6, 0, 0, 0, 0], 0);
+const REZERO: Turn = Turn::Cmd(&[1, 0, 0, 0, 0, 0], 0);
+const LONGCHEER: Turn = Turn::Cmd(&[6, 0xF5, 4, 2, 0x52, 0x70], 0x80);
+const TRUINSTALL: Turn = Turn::Ask([0x40, 0x0B, 1, 0, 0, 0, 0, 0]);
+static TURNS: &[(u16, u16, Turn)] = &[
+    // Wi-Fi: Realtek, MediaTek, Ralink
+    (0x0BDA, 0x1A2B, Turn::Eject), (0x0E8D, 0x2870, Turn::Eject), (0x148F, 0x2878, Turn::Eject), (0x148F, 0x2578, Turn::Eject),
+    // modems
+    (0x12D1, 0x1001, HUAWEI), (0x12D1, 0x1003, HUAWEI), (0x12D1, 0x1008, HUAWEI), (0x12D1, 0x140C, HUAWEI), (0x12D1, 0x1411, HUAWEI), (0x12D1, 0x1414, HUAWEI),
+    (0x12D1, 0x1406, HUAWEI_CMD), (0x12D1, 0x1429, HUAWEI_CMD), (0x12D1, 0x1442, HUAWEI_CMD), (0x12D1, 0x1446, HUAWEI_CMD), (0x12D1, 0x14AC, HUAWEI_CMD),
+    (0x12D1, 0x14B7, HUAWEI_CMD), (0x12D1, 0x14C5, HUAWEI_CMD), (0x12D1, 0x14FE, HUAWEI_CMD), (0x12D1, 0x1505, HUAWEI_CMD), (0x12D1, 0x1520, HUAWEI_CMD),
+    (0x12D1, 0x1526, HUAWEI_CMD), (0x12D1, 0x1C0B, HUAWEI_CMD), (0x12D1, 0x1F01, HUAWEI_CMD), (0x12D1, 0x1573, TRUINSTALL), (0x1199, 0x0FFF, TRUINSTALL),
+    (0x1C9E, 0x9401, LONGCHEER), (0x1C9E, 0x98FF, LONGCHEER), (0x1BBB, 0xF000, LONGCHEER), (0x1BBB, 0xF017, LONGCHEER),
+    (0x0E8D, 0x0002, Turn::Cmd(&[0xF0, 1, 3, 0, 0, 0], 0)), (0x0AF0, 0x6971, Turn::Cmd(&[1, 0, 0, 0, 0, 0], 1)),
+    (0x05C6, 0x1000, REZERO), (0x1410, 0x4100, REZERO), (0x0AF0, 0x6911, REZERO), (0x0AF0, 0xD055, REZERO), (0x16D8, 0x6006, REZERO), (0x16D8, 0x6803, REZERO),
+    (0x05C6, 0xF000, Turn::Eject), (0x0408, 0x1000, Turn::Eject), (0x19D2, 0x2000, Turn::Eject), (0x19D2, 0x0083, Turn::Eject), (0x19D2, 0x0117, Turn::Eject),
+    (0x1410, 0x5010, Turn::Eject), (0x1410, 0x5030, Turn::Eject), (0x1410, 0x5031, Turn::Eject), (0x1410, 0x6000, Turn::Eject), (0x0421, 0x0610, Turn::Eject),
+    (0x19D2, 0x0103, Turn::Cmd(&[0x85, 1, 1, 1, 0x18, 1, 1, 1, 1, 1, 0, 0], 0x20)), (0x19D2, 0xFFF5, Turn::Cmd(&[0x9F, 3, 0, 0, 0, 0], 0xC0)),
+];
+
+impl Hc {
+    /// Whether this is one of those: it has been told, and will leave and come back.
+    fn turn_over(&mut self, mi: usize) -> bool {
+        let (slot, iface) = (self.mscs[mi].slot, self.mscs[mi].iface);
+        let Some(di) = self.devs.iter().position(|d| d.slot == slot) else { return false };
+        let id = self.devs[di].id();
+        let Some(turn) = TURNS.iter().find(|t| (t.0, t.1) == id).map(|t| t.2) else { return false };
+        // only where there is a disc (some of the numbers are those of telephones too); some
+        // modems keep their number and go on having it, as the third function
+        if iface == 2 || self.scsi(mi, 0, &[0x12, 0, 0, 0, 36, 0], true, 36).is_err() { return false; }
+        if unsafe { *phys_to_virt(self.mscs[mi].data) } & 0x1F != 5 { return false; }
+        crate::klog!("usb: {:04x}:{:04x} shows a disc with a driver for Windows: it is told to become what it is", id.0, id.1);
+        let _ = match turn {
+            Turn::Eject => {
+                let _ = self.scsi(mi, 0, &[0x1E, 0, 0, 0, 0, 0], true, 0);
+                self.scsi(mi, 0, &[0x1B, 0, 0, 0, 2, 0], true, 0).is_ok()
+            }
+            Turn::Cmd(c, n) => self.scsi(mi, 0, c, true, n as usize).is_ok(),
+            Turn::Ask(r) => {
+                let mut ep0 = core::mem::replace(&mut self.devs[di].ep0, Ring { phys: 0, virt: core::ptr::null_mut(), idx: 0, cycle: 0 });
+                let ok = self.control(slot, &mut ep0, r, 0, 0);
+                if let Some(d) = self.devs.iter_mut().find(|d| d.slot == slot) { d.ep0 = ep0; }
+                ok
+            }
+        };
+        true
+    }
+}
 
 /// A CD or DVD drive.
 struct UsbCd { hc: usize, id: u32, lun: u8 }
@@ -1834,6 +1896,9 @@ pub fn audio_news() -> Vec<(u32, u8, u8, Option<Vec<u8>>)> { AUDIO.try_lock().ma
 /// controller, as everywhere.
 static USB_NODES: Mutex<Vec<(u8, u8, Option<alloc::boxed::Box<super::usbsysfs::Info>>)>> = Mutex::new(Vec::new());
 
+/// Devices whose configuration was chosen: bus, slot, its number and how many interfaces it has.
+static USB_CONFIGS: Mutex<Vec<(u8, u8, u8, u8)>> = Mutex::new(Vec::new());
+
 /// Create and remove /dev/bus/usb nodes (from syscall context).
 pub fn service_usbfs() {
     use crate::fs::vfs;
@@ -1841,6 +1906,8 @@ pub fn service_usbfs() {
     if TABLET_NEW.swap(false, Ordering::AcqRel) && vfs::lookup("/dev/input/event4", true).is_err() { crate::drivers::input::register(crate::drivers::input::TABLET); }
     let Some(ev) = USB_NODES.try_lock().map(|mut n| core::mem::take(&mut *n)) else { return };
     for (bus, num, info) in ev { match info { Some(i) => super::usbsysfs::add(&i), None => super::usbsysfs::remove(bus, num) } }
+    let Some(c) = USB_CONFIGS.try_lock().map(|mut n| core::mem::take(&mut *n)) else { return };
+    for (bus, slot, v, n) in c { super::usbsysfs::configured(bus, slot + 1, v, n); }
 }
 
 /// Has this configuration an interface that nobody has taken and that one of
@@ -1962,9 +2029,9 @@ pub fn usbfs_ioctl(id: u16, key: usize, req: u64, arg: u64, nonblock: bool) -> U
         5 => { // SETCONFIGURATION
             let v = rd32(&inb, 0) as i32;
             if v == hc.devs[di].cfg_val as i32 { return Done(0); }
-            if hc.devs[di].kind != Kind::Other { return Done(-16); }
+            if hc.devs[di].kind != Kind::Other || hc.devs[di].claims.iter().any(|c| c.1 != key) { return Done(-16); }
             if v < 0 { return Done(0); }
-            match hc.ctrl_xfer(di, [0x00, 9, v as u8, 0, 0, 0, 0, 0], 0, 0, false) { Ok(_) => { hc.devs[di].cfg_val = v as u8; Done(0) } Err(e) => Done(e) }
+            match hc.ctrl_xfer(di, [0x00, 9, v as u8, 0, 0, 0, 0, 0], 0, 0, false) { Ok(_) => { hc.now_in(di, v as u8); Done(0) } Err(e) => Done(e) }
         }
         8 => { // GETDRIVER { interface, driver[256] }
             let iface = rd32(&inb, 0) as u8;
@@ -2180,11 +2247,18 @@ impl Hc {
         0
     }
 
+    /// The device is in this configuration now; /sys says so too (service_usbfs).
+    fn now_in(&mut self, di: usize, v: u8) {
+        self.devs[di].cfg_val = v;
+        let n = self.devs[di].active().get(4).copied().unwrap_or(0);
+        USB_CONFIGS.lock().push((self.index as u8 + 1, self.devs[di].slot, v, n));
+    }
+
     /// A device that has no configuration yet gets its first one.
     fn configured(&mut self, di: usize) {
         let d = &self.devs[di];
         let Some(&v) = first_config(&d.desc).get(5) else { return };
-        if d.cfg_val == 0 && v != 0 && self.ctrl_xfer(di, [0x00, 9, v, 0, 0, 0, 0, 0], 0, 0, false).is_ok() { self.devs[di].cfg_val = v; }
+        if d.cfg_val == 0 && v != 0 && self.ctrl_xfer(di, [0x00, 9, v, 0, 0, 0, 0, 0], 0, 0, false).is_ok() { self.now_in(di, v); }
     }
 
     fn iface_exists(&self, di: usize, iface: u8) -> bool {
@@ -2292,7 +2366,7 @@ impl Hc {
                 let ok = self.control(slot, &mut ep0, setup, buf, wl as u16);
                 let resid = self.ctrl_resid as usize;
                 if let Some(d) = dev_of(self, slot) { self.devs[d].ep0 = ep0; }
-                if ok && setup[0] == 0 && setup[1] == 9 { if let Some(d) = dev_of(self, slot) { self.devs[d].cfg_val = setup[2]; } }
+                if ok && setup[0] == 0 && setup[1] == 9 { if let Some(d) = dev_of(self, slot) { self.now_in(d, setup[2]); } }
                 if ok && setup[0] == 1 && setup[1] == 11 { if let Some(d) = dev_of(self, slot) { self.open_iface(d, setup[4], setup[2]); } }
                 let pages: Vec<u64> = (0..pages_n).map(|k| buf + 4096 * k as u64).collect();
                 let actual = if !ok { 0 } else if input { wl.saturating_sub(resid) } else { wl };
@@ -2503,7 +2577,7 @@ impl Hc {
             if len > 0 { trbs.push((ring.push([pa as u32, (pa >> 32) as u32, len, (TRB_DATA << 10) | if input { (1 << 16) | (1 << 2) } else { 0 }]), len)); }
             trbs.push((ring.push([0, 0, 0, (TRB_STATUS << 10) | (1 << 5) | if input && len > 0 { 0 } else { 1 << 16 }]), 0));
             // the configuration a program sees through usbfs
-            if r[0] == 0 && r[1] == 9 { self.devs[di].cfg_val = r[2]; }
+            if r[0] == 0 && r[1] == 9 { self.now_in(di, r[2]); }
             1
         } else {
             let dci = ep_dci(ep);

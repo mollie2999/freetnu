@@ -299,6 +299,9 @@ extern "C" fn kmain() -> ! {
     let _ = vfs::create("/dev/net/tun", Kind::Dev(Device::Tun), 0o666, 0, 0);
     let _ = vfs::create("/dev/rfkill", Kind::Dev(Device::Rfkill), 0o664, 0, 10);
     let _ = vfs::mkdir_p("/dev/mapper", 0o755, 0, 0);
+    // there before the first device: libusb looks for both as it starts, and
+    // wants something in the first
+    for d in ["/dev/bus/usb/001", "/sys/bus/usb/devices"] { let _ = vfs::mkdir_p(d, 0o755, 0, 0); }
     let _ = vfs::create("/dev/mapper/control", Kind::Dev(Device::DmControl), 0o600, 0, 0);
     let _ = vfs::create("/dev/uhid", Kind::Dev(Device::Uhid), 0o600, 0, 0);
     let _ = vfs::create("/dev/uinput", Kind::Dev(Device::Uinput), 0o660, 0, 13);
