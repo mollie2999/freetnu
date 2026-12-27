@@ -573,7 +573,7 @@ fn hw(lookup: Option<&str>) -> i32 {
         any = true;
         println!("\x1b[1m{}\x1b[0m", f[7]);
         println!("  {} {} at {}", f[0], f[1], f[2]);
-        println!("  BSD driver: {} ({})   firmware: {}", f[3], f[4], f[6]);
+        println!("  driver: {} ({})   firmware: {}", f[3], f[4], f[6]);
         println!("  status: {}", if f[5] == "native" { "\x1b[32msupported natively\x1b[0m" } else { "\x1b[33mrecognized; native driver port pending\x1b[0m (use a supported USB adapter or the wlansim test radio meanwhile)" });
     }
     for i in net::interfaces() {

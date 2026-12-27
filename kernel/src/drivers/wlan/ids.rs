@@ -33,7 +33,7 @@ pub static DRIVERS: &[(&str, &str, &str, &str)] = &[
     ("ral", "Ralink RT2560/RT2561/RT2661/RT2860/RT3090/RT3290/RT3592/RT5390", "ral-firmware", "ralink"),
     ("rsu", "Realtek RTL8188SU/RTL8191SU/RTL8192SU USB", "rsu-firmware", "realtek"),
     ("rtw", "Realtek RTL8180L/RTL8185 (802.11b/g)", "", "realtek"),
-    ("rtw88", "Realtek RTL8822BE/CE, RTL8821CE, RTL8723DE, RTL8814AE and USB/SDIO variants (FreeBSD LinuxKPI)", "rtw88-firmware", "realtek"),
+    ("rtw88", "Realtek RTL8822BE/CE, RTL8821CE, RTL8723BE/DE, RTL8812AE, RTL8821AE, RTL8192EE, RTL8814AE and USB/SDIO variants (Linux)", "rtw88-firmware", "realtek"),
     ("rtw89", "Realtek RTL8852AE/BE/CE, RTL8851BE, RTL8922AE (802.11ax/be, FreeBSD LinuxKPI)", "rtw89-firmware", "realtek"),
     ("rtwn", "Realtek RTL8188CE/RTL8192CE/RTL8188EE (PCI) and RTL8188CU/EU/FU/8192CU/EU/8812AU/8821AU (USB, FreeBSD)", "rtwn-firmware", "realtek"),
     ("rum", "Ralink RT2501USB/RT2601USB", "rum-firmware", "ralink"),
@@ -48,7 +48,7 @@ pub static DRIVERS: &[(&str, &str, &str, &str)] = &[
     ("zyd", "ZyDAS ZD1211/ZD1211B USB", "", "zydas"),
 ];
 
-/// OS bits: 1 = FreeBSD, 2 = OpenBSD, 4 = NetBSD
+/// OS bits: 1 = FreeBSD, 2 = OpenBSD, 4 = NetBSD, 0 = only FreeTNU
 /// (vendor, device, driver index, OS bits)
 pub static PCI: &[(u16, u16, u8, u8)] = &[
     (0x104c, 0x8400, 0, 2),
@@ -62,13 +62,17 @@ pub static PCI: &[(u16, u16, u8, u8)] = &[
     (0x10ec, 0x8179, 32, 2),
     (0x10ec, 0x8180, 29, 6),
     (0x10ec, 0x8185, 29, 6),
+    (0x10ec, 0x818b, 30, 0),
     (0x10ec, 0x8723, 32, 2),
+    (0x10ec, 0x8812, 30, 0),
     (0x10ec, 0x8813, 30, 1),
+    (0x10ec, 0x8821, 30, 0),
     (0x10ec, 0x8852, 31, 1),
     (0x10ec, 0x8922, 31, 1),
     (0x10ec, 0x892b, 31, 1),
     (0x10ec, 0xa85a, 31, 1),
     (0x10ec, 0xb520, 31, 1),
+    (0x10ec, 0xb723, 30, 0),
     (0x10ec, 0xb821, 30, 1),
     (0x10ec, 0xb822, 30, 1),
     (0x10ec, 0xb851, 31, 1),

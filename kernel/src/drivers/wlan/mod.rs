@@ -39,6 +39,7 @@ fn oses(bits: u8) -> String {
     if bits & 1 != 0 { v.push("FreeBSD"); }
     if bits & 2 != 0 { v.push("OpenBSD"); }
     if bits & 4 != 0 { v.push("NetBSD"); }
+    if bits == 0 { v.push("Linux"); }
     v.join("/")
 }
 
@@ -50,8 +51,8 @@ fn report(bus: &'static str, v: u16, d: u16, loc: String) -> bool {
     let (name, desc, fw, _) = ids::DRIVERS[pick.0];
     let others: Vec<&str> = m.iter().filter(|x| x.0 != pick.0).map(|x| ids::DRIVERS[x.0].0).collect();
     let ported = has_driver(name);
-    crate::klog!("wlan: {} {:04x}:{:04x} at {}: {} — BSD driver {}({}){}{}",
-        bus, v, d, loc, desc, name, oses(pick.1),
+    crate::klog!("wlan: {} {:04x}:{:04x} at {}: {} — {}driver {}({}){}{}",
+        bus, v, d, loc, desc, if pick.1 == 0 { "" } else { "BSD " }, name, oses(pick.1),
         if others.is_empty() { String::new() } else { alloc::format!(", also {}", others.join(", ")) },
         if ported { String::new() } else { alloc::format!("; native port pending{}", if fw.is_empty() { String::new() } else { alloc::format!(", needs {}", fw) }) });
     SEEN.lock().push(Seen { bus, vendor: v, device: d, location: loc, driver: pick.0, oses: pick.1 });

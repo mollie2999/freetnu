@@ -8,6 +8,7 @@
  *   netdev=      where both access points lead (-netdev user,id=n -device testrtl,chip=8821ae,netdev=n)
  *   ssid= pass=  a network with WPA2 ("FreeTNU-RTL", "freetnu-wifi") on channel 36, or 6 where there is no 5 GHz;
  *                the open one is on channel 6, or 11: SSID-Open
+ *   wide=1       the one with WPA2 sends on 40 MHz too where there is no 5 GHz
  *   fw=          the file that has to arrive in the card; else anything does
  *   msi=0        no message ever arrives; lose=N: every Nth does not; intx=1: the card has none, but a wire;
  *                intx=2: and now and then the wire is only touched: a request that is gone before the CPU asks whose it was
@@ -70,7 +71,7 @@ struct Rtl {
     NICState *nic;
     NICConf conf;
     char *chip, *ssid, *pass, *fw;
-    uint32_t msi, lose, intx, hang, log;
+    uint32_t wide, msi, lose, intx, hang, log;
     const Chip *c;
     uint8_t *reg, *ram, *pages, *file;              /* the registers, the firmware's memory, the memory for frames, fw= */
     gsize file_n;
@@ -124,7 +125,9 @@ static void raise_irq(Rtl *s, uint32_t a, uint32_t bits) { S(s, a, L(s, a) | bit
 
 /* ---- to the host ---- */
 
-static bool rx_on(Rtl *s) { return s->on && (Wd(s, 0x100) & 0x8a) == 0x8a && !(s->reg[0x286] & 4) && L(s, s->c->own ? 0x340 : 0x338) && !s->reg[0x301] && !s->hang; }
+/* which queues are stopped; bit 15 of the newer cards is no queue: receive descriptors get a running number */
+static int stopped(Rtl *s) { return s->reg[0x301] & (s->c->own ? 0xff : 0x7f); }
+static bool rx_on(Rtl *s) { return s->on && (Wd(s, 0x100) & 0x8a) == 0x8a && !(s->reg[0x286] & 4) && L(s, s->c->own ? 0x340 : 0x338) && !stopped(s) && !s->hang; }
 
 static void rx_flush(Rtl *s)
 {
@@ -238,7 +241,7 @@ static void aes_wrap(const uint8_t kek[16], uint8_t *p /* 8 before it */, int n)
 }
 
 static const uint8_t rsn[] = { 48, 20, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 2, 0, 0 };
-static int ies(Ap *a, uint8_t *p, bool ssid)
+static int ies(Rtl *s, Ap *a, uint8_t *p, bool ssid)
 {
     uint8_t *q = p;
     static const uint8_t ra[] = { 1, 8, 0x8c, 0x12, 0x98, 0x24, 0xb0, 0x48, 0x60, 0x6c }, rg[] = { 1, 8, 0x82, 0x84, 0x8b, 0x96, 0x0c, 0x12, 0x18, 0x24, 50, 4, 0x30, 0x48, 0x60, 0x6c };
@@ -247,8 +250,8 @@ static int ies(Ap *a, uint8_t *p, bool ssid)
     if (a->freq > 5000) { memcpy(q, ra, sizeof(ra)); q += sizeof(ra); } else { memcpy(q, rg, sizeof(rg)); q += sizeof(rg); }
     *q++ = 3; *q++ = 1; *q++ = a->chan;
     if (a->wpa) { memcpy(q, rsn, sizeof(rsn)); q += sizeof(rsn); }
-    *q++ = 45; *q++ = 26; memset(q, 0, 26); q[0] = a->freq > 5000 ? 0x6f : 0x2c; q[1] = 0x01; q[2] = 0x17; q[3] = q[4] = 0xff; q += 26;
-    *q++ = 61; *q++ = 22; memset(q, 0, 22); q[0] = a->chan; q[1] = a->freq > 5000 ? 5 : 0; q += 22;
+    *q++ = 45; *q++ = 26; memset(q, 0, 26); q[0] = a->freq > 5000 ? 0x6f : a->wpa && s->wide ? 0x2e : 0x2c; q[1] = 0x01; q[2] = 0x17; q[3] = q[4] = 0xff; q += 26;
+    *q++ = 61; *q++ = 22; memset(q, 0, 22); q[0] = a->chan; q[1] = a->freq > 5000 || (a->wpa && s->wide) ? 5 : 0; q += 22;
     if (a->freq > 5000) {
         static const uint8_t vht[] = { 191, 12, 0xb2, 0x01, 0x80, 0x33, 0xfa, 0xff, 0, 0, 0xfa, 0xff, 0, 0, 192, 5, 1, 42, 0, 0xfc, 0xff };
         memcpy(q, vht, sizeof(vht)); q += sizeof(vht);
@@ -270,7 +273,7 @@ static void beacon(Rtl *s, Ap *a, uint8_t fc)
 {
     uint8_t b[400] = { 0 };
     stq_le_p(b, qemu_clock_get_us(QEMU_CLOCK_VIRTUAL)); stw_le_p(b + 8, 100); stw_le_p(b + 10, a->wpa ? 0x11 : 0x01);
-    mgmt(s, a, fc, b, 12 + ies(a, b + 12, true));
+    mgmt(s, a, fc, b, 12 + ies(s, a, b + 12, true));
 }
 static void beacon_step(void *o)
 {
@@ -386,7 +389,7 @@ static void sent_mgmt(Rtl *s, Ap *a, const uint8_t *f, int n)
         if (!s->authed || a != s->ap_on) { ERR(s, "association without authentication"); return; }
         if (a->wpa && !memmem(f, n, rsn, 8)) { ERR(s, "association without RSN"); }
         stw_le_p(b, a->wpa ? 0x11 : 1); stw_le_p(b + 4, 0xc001);
-        s->assoc = true; s->since = now(); s->qseq = 0; s->pn = s->pn_in = 0; mgmt(s, a, f[0] + 0x10, b, 6 + ies(a, b + 6, false));
+        s->assoc = true; s->since = now(); s->qseq = 0; s->pn = s->pn_in = 0; mgmt(s, a, f[0] + 0x10, b, 6 + ies(s, a, b + 6, false));
         if (a->wpa) { s->step = 1; timer_mod(s->eapol, now() + 20); }
         break;
     case 0xc0: case 0xa0: gone(s); break;
@@ -577,7 +580,7 @@ static void work(void *o)
 static void kick(Rtl *s, int q)
 {
     if (!s->on) { ERR(s, "ring %s, and the card is off", qname[q]); return; }
-    if (s->reg[0x301]) { ERR(s, "ring %s, and the rings are stopped (%02x)", qname[q], s->reg[0x301]); return; }
+    if (stopped(s)) { ERR(s, "ring %s, and the rings are stopped (%02x)", qname[q], stopped(s)); return; }
     if ((s->reg[0x100] & 5) != 5) { ERR(s, "ring %s, and sending is off (%02x)", qname[q], s->reg[0x100]); return; }
     s->kicks |= 1 << q; qemu_bh_schedule(s->bh);
 }
@@ -807,7 +810,7 @@ static const Property rtl_props[] = {
     DEFINE_NIC_PROPERTIES(Rtl, conf),
     DEFINE_PROP_STRING("chip", Rtl, chip), DEFINE_PROP_STRING("fw", Rtl, fw),
     DEFINE_PROP_STRING("ssid", Rtl, ssid), DEFINE_PROP_STRING("pass", Rtl, pass),
-    DEFINE_PROP_UINT32("msi", Rtl, msi, 1), DEFINE_PROP_UINT32("lose", Rtl, lose, 0),
+    DEFINE_PROP_UINT32("wide", Rtl, wide, 0), DEFINE_PROP_UINT32("msi", Rtl, msi, 1), DEFINE_PROP_UINT32("lose", Rtl, lose, 0),
     DEFINE_PROP_UINT32("intx", Rtl, intx, 0), DEFINE_PROP_UINT32("hang", Rtl, hang, 0), DEFINE_PROP_UINT32("log", Rtl, log, 0),
 };
 static void rtl_class(ObjectClass *c, const void *d)
