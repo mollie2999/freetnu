@@ -21,7 +21,7 @@ pub const PORTED: &[&str] = &["acx", "an", "ath", "athn", "atu", "atw", "bwfm", 
 /// Drivers written for Linux, under licences that allow it, on our own copy of
 /// what they expect of Linux (compat/bsd/linuxwlan). Each is an image that is
 /// loaded where there is a card for it.
-pub const FROM_LINUX: &[&str] = &["rtw88", "rtw89", "ath9k", "ath10k", "mt76", "wlsimlx"];
+pub const FROM_LINUX: &[&str] = &["rtw88", "rtw89", "ath9k", "ath10k", "mt76", "iwlwifi", "wlsimlx"];
 fn has_driver(name: &str) -> bool { PORTED.contains(&name) || FROM_LINUX.contains(&name) }
 
 pub struct Seen { pub bus: &'static str, pub vendor: u16, pub device: u16, pub location: String, pub driver: usize, pub oses: u8 }

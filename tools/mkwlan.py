@@ -33,7 +33,7 @@ IMAGES = {
     "ath10k": (["ath/ath10k", "ath"], LAX + ["-DCONFIG_ATH10K_DEBUG", "-DCONFIG_ATH10K_PCI"]),
     "mt76": (["mt76"] + [f"mt76/mt{x}" for x in ("76x2", "7603", "7615", "7921", "7925")] + ["own/mt76"], LAX + ["-DCONFIG_PM"]),
     "iwlwifi": (["iwlwifi"] + [f"iwlwifi/{d}" for d in ("cfg", "fw", "mld", "pcie", "pcie/gen1_2")] + ["own/iwlwifi"],
-                LAX + [f"-I{TOP}/iwlwifi", '-DKBUILD_MODNAME="iwlwifi"', "-DCONFIG_IWLMLD=1", "-DCONFIG_IWLWIFI_DEBUG=1", "-DCONFIG_PM", "-DCONFIG_PM_SLEEP"]),
+                LAX + [f"-I{TOP}/iwlwifi", f"-I{TOP}/own/iwlwifi", "-include", "net/ipv6.h", "-include", "iwl-modparams.h", "-DLX_FIRMWARE_QUIET=1", '-DKBUILD_MODNAME="iwlwifi"', "-DCONFIG_IWLMLD=1", "-DCONFIG_IWLWIFI_DEBUG=1", "-DCONFIG_PM", "-DCONFIG_PM_SLEEP"]),
     "wlsimlx": (["sim"], OURS),
 }
 
