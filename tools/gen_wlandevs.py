@@ -12,7 +12,8 @@ system's pcidevs/usbdevs, and writes:
   rootfs/usr/share/misc/wlandevs   one line per device, read by `wifi hw`
 
 Only device IDs and names are extracted (facts, not code); the driver code
-itself is not copied.
+itself is not copied. Cards for which none of the three has a driver, and
+FreeTNU has one that was written for Linux, are listed below (LINUX).
 """
 import os, re, sys
 from collections import defaultdict
@@ -36,6 +37,7 @@ DRIVERS = {
     "qwx":     ("Qualcomm QCA6390/WCN6855 802.11ax (OpenBSD)", "qwx-firmware", "qualcomm"),
     "qwz":     ("Qualcomm WCN7850 802.11be (OpenBSD)", "qwz-firmware", "qualcomm"),
     "bwfm":    ("Broadcom/Cypress FullMAC BCM43xx (PCIe, USB, SDIO)", "bwfm-firmware (brcmfmac)", "broadcom"),
+    "brcmsmac": ("Broadcom BCM4313/BCM43224/BCM43225 (802.11n softmac, from Linux)", "brcmsmac-firmware", "broadcom"),
     "bwi":     ("Broadcom AirForce BCM4301/4306/4309/4318 (softmac)", "bwi-firmware", "broadcom"),
     "bwn":     ("Broadcom BCM43xx softmac (FreeBSD)", "bwn-firmware", "broadcom"),
     "malo":    ("Marvell Libertas 88W8335/88W8310", "malo-firmware", "marvell"),
@@ -65,6 +67,15 @@ DRIVERS = {
     "an":      ("Aironet 4500/4800/340/350", "", "aironet"),
     "wi":      ("Lucent Hermes / Intersil Prism2/2.5/3 / Symbol Spectrum24", "", "hermes"),
 }
+
+LINUX = [
+    ("pci", 0x14e4, 0x0576, "brcmsmac", "Broadcom BCM43224"),
+    ("pci", 0x14e4, 0x4313, "brcmsmac", "Broadcom BCM4313"),
+    ("pci", 0x14e4, 0x4353, "brcmsmac", "Broadcom BCM43224"),
+    ("pci", 0x14e4, 0x4357, "brcmsmac", "Broadcom BCM43225"),
+    ("pci", 0x14e4, 0x4727, "brcmsmac", "Broadcom BCM4313"),
+    ("pci", 0x14e4, 0xa8d8, "brcmsmac", "Broadcom BCM43224"),
+]
 
 def numeric(s):
     s = s.strip().strip("()")
@@ -214,6 +225,9 @@ def main():
     for osname in ("openbsd", "netbsd", "freebsd"):
         if os.path.isdir(f"{src}/{osname}"): bsd_native(osname, f"{src}/{osname}", entries)
     linuxkpi(f"{src}/freebsd", entries)
+    for bus, v, p, drv, desc in LINUX:
+        entries[bus, v, p][drv].add("linux")
+        entries[bus, v, p].setdefault("@desc", desc)
     names = sorted(DRIVERS)
     idx = {n: i for i, n in enumerate(names)}
     rows = []
@@ -229,8 +243,8 @@ def main():
         o.write("/// (name, description, firmware package, vendor family)\n")
         o.write("pub static DRIVERS: &[(&str, &str, &str, &str)] = &[\n")
         for n in names: d, fw, fam = DRIVERS[n]; o.write(f"    ({n!r}, {d!r}, {fw!r}, {fam!r}),\n".replace("'", '"'))
-        o.write("];\n\n/// OS bits: 1 = FreeBSD, 2 = OpenBSD, 4 = NetBSD\n")
-        bits = lambda oses: sum({"freebsd": 1, "openbsd": 2, "netbsd": 4}[x] for x in oses)
+        o.write("];\n\n/// OS bits: 1 = FreeBSD, 2 = OpenBSD, 4 = NetBSD, 8 = Linux\n")
+        bits = lambda oses: sum({"freebsd": 1, "openbsd": 2, "netbsd": 4, "linux": 8}[x] for x in oses)
         for bus in ("pci", "usb", "sdio"):
             sel = [r for r in rows if r[0] == bus]
             o.write(f"/// (vendor, device, driver index, OS bits)\npub static {bus.upper()}: &[(u16, u16, u8, u8)] = &[\n")
