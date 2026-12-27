@@ -1,7 +1,7 @@
 //! AF_UNIX (local) sockets: stream, datagram and seqpacket, filesystem and
 //! abstract names, socketpair, SO_PEERCRED, SCM_RIGHTS descriptor passing and
 //! SCM_CREDENTIALS.
-use super::socket::{Cred, Datagram, Domain, RecvResult, SoState, EAGAIN, EINVAL, ENOENT, ENOTCONN, SOCK_DGRAM, SOCK_STREAM};
+use super::socket::{Cred, Datagram, Domain, RecvResult, SoState, EAGAIN, EINVAL, ENOTCONN, SOCK_DGRAM, SOCK_STREAM};
 use super::{NetState, SockAddr};
 use crate::fs::file::{FileRef, POLLHUP, POLLIN, POLLOUT};
 use alloc::string::String;

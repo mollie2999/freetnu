@@ -1,6 +1,5 @@
 //! Process, thread, signal, time, identity and system information calls.
 use super::*;
-use crate::fs::vfs::Kind;
 use crate::mm::paging::{AddressSpace, USER_TOP};
 use crate::fs::mount;
 use crate::proc::cred::{self, CAP_SETGID, CAP_SETUID, CAP_SYSLOG, CAP_SYS_BOOT, CAP_SYS_TIME};

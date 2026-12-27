@@ -5,7 +5,7 @@ use crate::fs::file::{self, EventFd, FileKind, O_ACCMODE, O_APPEND, O_CLOEXEC, O
 use super::path::{at_fd, fd_check_rw, set_cwd};
 use super::process::wait_mask;
 use crate::fs::mount;
-use crate::fs::vfs::{Device, Kind, Node, ProcFile};
+use crate::fs::vfs::{Device, Kind, Node};
 use crate::proc::cred::{self, real_id, CAP_CHOWN, CAP_DAC_OVERRIDE, CAP_FOWNER, CAP_FSETID};
 use crate::proc::Block;
 use alloc::collections::BTreeMap;

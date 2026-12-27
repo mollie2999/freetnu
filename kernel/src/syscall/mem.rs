@@ -326,7 +326,7 @@ fn sys_mprotect(addr: u64, len: u64, prot: u32) -> i64 {
     if !user_range(addr, len) { return ENOMEM; }
     let sp = match space() { Ok(s) => s, Err(e) => return e };
     if too_many(&sp) { return ENOMEM; }
-    if prot & (PROT_WRITE | PROT_EXEC) != 0 && sp.vmas.lock().over(addr, addr + len).any(|m| (prot & PROT_WRITE != 0 && m.name.starts_with("shared-ro") || prot & PROT_EXEC != 0 && m.name.ends_with("-nx"))) { return EACCES; }
+    if prot & (PROT_WRITE | PROT_EXEC) != 0 && sp.vmas.lock().over(addr, addr + len).any(|m| prot & PROT_WRITE != 0 && m.name.starts_with("shared-ro") || prot & PROT_EXEC != 0 && m.name.ends_with("-nx")) { return EACCES; }
     if prot & PROT_EXEC != 0 && crate::fs::mount::any_noexec() {
         let files: Vec<String> = sp.vmas.lock().over(addr, addr + len).filter(|m| m.prot & PROT_EXEC == 0).filter_map(|m| crate::mm::paging::map_name(&m.backing)).collect();
         if files.iter().any(|p| noexec(p)) { return EACCES; }

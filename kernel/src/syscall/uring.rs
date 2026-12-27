@@ -698,7 +698,7 @@ fn exec(ring: &Arc<Ring>, op: &mut Op) -> Out {
                 b.list.drain(..k);
                 return Done(k as i64, 0);
             }
-            if off + n as u64 > 65536 { return Done(-7, 0); }
+            if off.saturating_add(n as u64) > 65536 { return Done(-7, 0); }
             let b = g.groups.entry(op.buf()).or_insert_with(|| Group { list: VecDeque::new(), ring: None });
             if b.ring.is_some() { return Done(EINVAL, 0); }
             // (more than there are numbers for them: they are never taken back)

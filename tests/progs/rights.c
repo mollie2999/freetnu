@@ -734,6 +734,30 @@ static long mem_free(void) {
     read(f, b, sizeof b - 1); close(f);
     return atol(strstr(b, "MemFree:") + 8);
 }
+/// Far places in a file of a disk: refused or a hole, and the disk is as good
+/// as before.
+static void far_on(const char *dir) {
+    char a[200], b[200], v[4]; struct stat st;
+    snprintf(a, sizeof a, "%s/far", dir); snprintf(b, sizeof b, "%s/near", dir);
+    static const long at[] = { 1L << 32, 1L << 41, 1L << 44, 1L << 50, 1L << 62, 0x7ffffffffffff000 };
+    for (int i = 0; i < 6; i++) {
+        int f = open(a, O_CREAT | O_RDWR | O_TRUNC, 0644);
+        if (f < 0) { printf("  (%s cannot be written: not tried)\n", dir); return; }
+        long w = pwrite(f, "end", 3, at[i]);
+        is(w == 3 || (w == -1 && (errno == EFBIG || errno == ENOSPC)), "a far write");
+        if (w == 3) is(pread(f, v, 3, at[i]) == 3 && !memcmp(v, "end", 3), "reads back");
+        int s = fsync(f);
+        is(s == 0 || errno == EFBIG || errno == EIO || errno == ENOSPC, "fsync answers");
+        int t = ftruncate(f, at[i]);
+        is(t == 0 || errno == EFBIG || errno == ENOSPC, "a far end");
+        fsync(f);
+        is(ftruncate(f, 0) == 0 && fstat(f, &st) == 0 && st.st_size == 0, "and back");
+        close(f); unlink(a);
+        put(b, "good", 0644); f = open(b, O_RDONLY); fsync(f); close(f);
+        is(holds(b, "good"), "the disk works");
+        unlink(b);
+    }
+}
 static void sizes(void) {
     char *m, *big; unsigned char v[16]; int p[2], s[2], f; long t, r;
     // a program with room for much more than there is
@@ -831,6 +855,7 @@ static void sizes(void) {
     IS(readv(f, many, 1024) > 0);
     close(f); close(p[0]); close(p[1]);
     free(many);
+    far_on("/mnt/p"); far_on("/tmp");
 }
 
 static const struct { const char *name; void (*f)(void); } SECTIONS[] = {
