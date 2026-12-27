@@ -1,6 +1,7 @@
-//! Realtek RTL8139 Fast Ethernet (if_rl).
-use super::{bar, enable, spin_ms, Dma};
-use crate::arch::cpu::{inb, inl, inw, outb, outl, outw};
+//! Realtek RTL8139 Fast Ethernet (if_rl). The registers are in memory too (the
+//! second BAR): the same on processors without ports.
+use super::{bar, enable, map_mmio, spin_ms, Dma};
+use crate::arch::cpu::{mmio_read, mmio_write};
 use crate::drivers::pci::PciDevice;
 use crate::net::iface::NetDriver;
 use alloc::boxed::Box;
@@ -9,25 +10,31 @@ use alloc::vec::Vec;
 
 const RXLEN: usize = 8192;
 
-pub struct Rtl8139 { io: u16, rx: Dma, tx: Vec<Dma>, tx_cur: usize, rx_off: usize }
+unsafe fn inb(a: u64) -> u8 { mmio_read(a as *const u8) }
+unsafe fn inl(a: u64) -> u32 { mmio_read(a as *const u32) }
+unsafe fn outb(a: u64, v: u8) { mmio_write(a as *mut u8, v) }
+unsafe fn outw(a: u64, v: u16) { mmio_write(a as *mut u16, v) }
+unsafe fn outl(a: u64, v: u32) { mmio_write(a as *mut u32, v) }
+
+pub struct Rtl8139 { io: u64, rx: Dma, tx: Vec<Dma>, tx_cur: usize, rx_off: usize }
 
 pub fn attach(d: &PciDevice) -> Option<([u8; 6], Box<dyn NetDriver>)> {
     enable(d);
-    let (base, isio) = bar(d, 0);
-    if !isio { return None; }
-    let io = base as u16;
+    let (base, isio) = bar(d, 1);
+    if isio || base == 0 { return None; }
+    let io = map_mmio(base, 256);
     unsafe {
         outb(io + 0x52, 0); // power on
         outb(io + 0x37, 0x10); // reset
         for _ in 0..100_000 { if inb(io + 0x37) & 0x10 == 0 { break; } }
     }
     spin_ms(1);
-    let rx = Dma::new(RXLEN + 16 + 1536)?;
+    let rx = Dma::low(RXLEN + 16 + 1536)?;
     let mut tx = Vec::new();
-    for _ in 0..4 { tx.push(Dma::new(2048)?); }
+    for _ in 0..4 { tx.push(Dma::low(2048)?); }
     let mut mac = [0u8; 6];
     unsafe {
-        for i in 0..6 { mac[i] = inb(io + i as u16); }
+        for i in 0..6 { mac[i] = inb(io + i as u64); }
         outl(io + 0x30, rx.phys as u32);
         outw(io + 0x3C, 0); // IMR: polled
         outl(io + 0x44, 0x2 | 0x4 | 0x8 | 0x80 | (7 << 8)); // APM AM AB WRAP, unlimited DMA burst, 8K ring
@@ -42,7 +49,7 @@ impl NetDriver for Rtl8139 {
     fn transmit(&mut self, frame: &[u8]) -> bool {
         if frame.len() > 1792 { return false; }
         let i = self.tx_cur;
-        let tsd = self.io + 0x10 + i as u16 * 4;
+        let tsd = self.io + 0x10 + i as u64 * 4;
         let st = unsafe { inl(tsd) };
         if st & (1 << 13) == 0 && st & 0x1FFF != 0 { return false; } // still owned by the NIC
         let len = frame.len().max(60);
@@ -50,7 +57,7 @@ impl NetDriver for Rtl8139 {
         b[..frame.len()].copy_from_slice(frame);
         for x in &mut b[frame.len()..] { *x = 0; }
         unsafe {
-            outl(self.io + 0x20 + i as u16 * 4, self.tx[i].phys as u32);
+            outl(self.io + 0x20 + i as u64 * 4, self.tx[i].phys as u32);
             outl(tsd, len as u32);
         }
         self.tx_cur = (i + 1) % 4;

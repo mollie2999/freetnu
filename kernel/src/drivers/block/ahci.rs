@@ -162,7 +162,7 @@ impl AhciPort {
             let hdr = self.clb.at::<u32>(0);
             *hdr = 5 | if write { 1 << 6 } else { 0 } | (prdtl << 16);
             *hdr.add(1) = 0;
-            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+            crate::arch::cpu::dma_mb();
             w32(p + 0x10, 0xFFFF_FFFF);
             w32(p + 0x38, 1);
             true

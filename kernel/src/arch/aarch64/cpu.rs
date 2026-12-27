@@ -29,6 +29,9 @@ pub fn set_ports(virt: u64, len: u64) { PORTS_N.store(len, Ordering::Relaxed); P
 #[inline] pub unsafe fn inl(p: u16) -> u32 { port(p).map_or(!0, |a| { let v = core::ptr::read_volatile(a); mb(); v }) }
 #[inline] pub fn io_wait() {}
 
+/// The order of memory that a device reads and writes too: what is before
+/// this is seen before what comes after, both ways.
+#[inline] pub fn dma_mb() { unsafe { asm!("dmb osh", options(nostack, preserves_flags)); } }
 /// Everything written so far is seen by devices before what comes next.
 #[inline] pub fn mb() { unsafe { asm!("dsb sy", options(nostack, preserves_flags)); } }
 

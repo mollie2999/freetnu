@@ -1,7 +1,6 @@
 //! Network interface drivers. Like the BSD drivers they attach an `ifnet`
 //! named after the driver (vtnet0, em0, rl0, re0, wlan0) and are polled by
 //! the stack from the timer tick, so no interrupt wiring is needed.
-#[cfg(target_arch = "x86_64")]
 pub mod bsd;
 pub mod e1000;
 pub mod iwx;
@@ -23,6 +22,13 @@ impl Dma {
     pub fn new(len: usize) -> Option<Dma> {
         let pages = (len + 4095) / 4096;
         let phys = if pages == 1 { pmm::alloc_zeroed()? } else { pmm::alloc_contig(pages)? };
+        Some(Dma { phys, virt: phys_to_virt(phys), len: pages * 4096 })
+    }
+    /// For a device that knows 32 bits of an address only.
+    pub fn low(len: usize) -> Option<Dma> {
+        let pages = (len + 4095) / 4096;
+        let phys = pmm::low_alloc(pages, 1)?;
+        unsafe { core::ptr::write_bytes(phys_to_virt(phys), 0, pages * 4096); }
         Some(Dma { phys, virt: phys_to_virt(phys), len: pages * 4096 })
     }
     #[inline] pub fn at<T>(&self, off: usize) -> *mut T { unsafe { self.virt.add(off) as *mut T } }
@@ -81,7 +87,10 @@ pub fn register_mtu(name_prefix: &str, mac: [u8; 6], drv: Box<dyn NetDriver>, wl
 /// OpenBSD in compat/bsd: OpenBSD's, which knows every variant of the chip,
 /// takes them. The boot option `em=rust`, `rl=rust` or `re=rust` gives them to
 /// the other.
-pub fn bsd_driver(name: &str) -> bool { cfg!(target_arch = "x86_64") && crate::cmdline_arg(name) != Some("rust") }
+pub fn bsd_driver(name: &str) -> bool { crate::cmdline_arg(name) != Some("rust") }
+/// OpenBSD's drivers want an interrupt, and away from the PC only messages
+/// reach the processor: a card without them (the RTL8139) is polled by ours.
+fn heard(d: &PciDevice) -> bool { cfg!(target_arch = "x86_64") || crate::drivers::irq::has_msi(d) || crate::drivers::irq::msix_count(d) != 0 }
 
 /// Scan the PCI bus for supported network controllers.
 pub fn probe() {
@@ -104,9 +113,9 @@ pub fn probe() {
             continue;
         }
         let r: Option<(&str, [u8; 6], Box<dyn NetDriver>)> = match (d.vendor, d.device) {
-            (0x8086, id) if e1000::supported(id) && !bsd_driver("em") => e1000::attach(&d).map(|(m, b)| ("em", m, b)),
-            (0x10ec, 0x8139) if !bsd_driver("rl") => rtl8139::attach(&d).map(|(m, b)| ("rl", m, b)),
-            (0x10ec, 0x8168) | (0x10ec, 0x8169) | (0x10ec, 0x8161) | (0x10ec, 0x8136) | (0x1186, 0x4300) if !bsd_driver("re") => r8169::attach(&d).map(|(m, b)| ("re", m, b)),
+            (0x8086, id) if e1000::supported(id) && (!bsd_driver("em") || !heard(&d)) => e1000::attach(&d).map(|(m, b)| ("em", m, b)),
+            (0x10ec, 0x8139) if !bsd_driver("rl") || !heard(&d) => rtl8139::attach(&d).map(|(m, b)| ("rl", m, b)),
+            (0x10ec, 0x8168) | (0x10ec, 0x8169) | (0x10ec, 0x8161) | (0x10ec, 0x8136) | (0x1186, 0x4300) if !bsd_driver("re") || !heard(&d) => r8169::attach(&d).map(|(m, b)| ("re", m, b)),
             (_, _) if crate::drivers::wlan::pci_device(&d) => None,
             // left for the drivers from OpenBSD (compat/bsd), which attach
             // after this; what they do not take either is reported by
@@ -136,4 +145,4 @@ pub fn probe() {
 #[inline] pub unsafe fn w16(a: u64, v: u16) { crate::arch::cpu::mmio_write(a as *mut u16, v) }
 #[inline] pub unsafe fn r8(a: u64) -> u8 { crate::arch::cpu::mmio_read(a as *const u8) }
 #[inline] pub unsafe fn w8(a: u64, v: u8) { crate::arch::cpu::mmio_write(a as *mut u8, v) }
-#[inline] pub fn barrier() { core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst); }
+#[inline] pub fn barrier() { crate::arch::cpu::dma_mb(); }

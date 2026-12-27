@@ -434,8 +434,10 @@ impl Hc {
 
     fn next_event(&mut self) -> Option<Trb> {
         let p = phys_to_virt(self.ev_phys + (self.ev_idx * 16) as u64) as *const Trb;
+        if unsafe { read_volatile(&(*p)[3]) } & 1 != self.ev_cycle { return None; }
+        // (the rest of it is not read before the bit that says it is there)
+        crate::arch::cpu::dma_mb();
         let t = unsafe { read_volatile(p) };
-        if t[3] & 1 != self.ev_cycle { return None; }
         self.ev_idx += 1;
         if self.ev_idx == EV_TRBS { self.ev_idx = 0; self.ev_cycle ^= 1; }
         w64(self.rt + 0x20 + 0x18, (self.ev_phys + (self.ev_idx * 16) as u64) | 8);
@@ -2258,7 +2260,7 @@ impl Hc {
             dci
         };
         self.bsd.push(BsdXfer { uid, slot, dci, cookie, trbs, len, short: None });
-        core::sync::atomic::fence(Ordering::SeqCst);
+        crate::arch::cpu::dma_mb();
         w32(self.db + 4 * slot as u64, dci as u32);
         0
     }

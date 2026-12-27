@@ -92,6 +92,9 @@ pub fn check_free() -> alloc::string::String {
 
 /// Add a physical range (must be mapped in the HHDM) to the allocator.
 pub fn add_region(base: u64, len: u64) {
+    // (on a PC there is a gap below 4 GiB; elsewhere memory may go through)
+    const LIMIT: u64 = 1 << 32;
+    if base < LIMIT && base + len > LIMIT { add_region(base, LIMIT - base); return add_region(LIMIT, base + len - LIMIT); }
     let start = super::align_up(base, PAGE_SIZE);
     let mut end = super::align_down(base + len, PAGE_SIZE);
     // the first large region below 4 GiB gives the DMA pool its frames

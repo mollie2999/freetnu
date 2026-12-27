@@ -156,7 +156,7 @@ impl Host {
             mode = 1 | (!write as u16) << 4;
             if n > 1 { mode |= 1 << 1 | 1 << 2 | 1 << 5; } // (and stop by itself at the end)
         }
-        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        crate::arch::cpu::dma_mb();
         self.w32(ARG, arg);
         self.w16(MODE, mode);
         self.w16(CMD, cmd);

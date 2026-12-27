@@ -47,14 +47,14 @@ impl Queue {
             for i in 0..16 { write_volatile(e.add(i), cmd[i]); }
         }
         self.tail = (self.tail + 1) % QD;
-        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        crate::arch::cpu::dma_mb();
         w32(self.sq_db, self.tail as u32);
     }
     /// The next command that has ended, and its status (0: well).
     fn next(&mut self) -> Option<(u16, u16)> {
         let dw3 = unsafe { read_volatile(self.cq.at::<u32>(self.head as usize * 16).add(3)) };
         if (dw3 >> 16) & 1 != self.phase { return None; }
-        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        crate::arch::cpu::dma_mb();
         self.head = (self.head + 1) % QD;
         if self.head == 0 { self.phase ^= 1; }
         w32(self.cq_db, self.head as u32);
@@ -70,13 +70,14 @@ impl Queue {
             for i in 0..16 { write_volatile(e.add(i), cmd[i]); }
         }
         self.tail = (self.tail + 1) % QD;
-        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        crate::arch::cpu::dma_mb();
         w32(self.sq_db, self.tail as u32);
         let start = pit::uptime_us();
         loop {
             let c = self.cq.at::<u32>(self.head as usize * 16);
             let dw3 = unsafe { read_volatile(c.add(3)) };
             if (dw3 >> 16) & 1 == self.phase {
+                crate::arch::cpu::dma_mb();
                 let dw0 = unsafe { read_volatile(c) };
                 self.head = (self.head + 1) % QD;
                 if self.head == 0 { self.phase ^= 1; }

@@ -167,6 +167,10 @@ pub unsafe fn call_on(top: usize, go: usize, arg: usize) {
 /// Instructions for AES?
 pub fn has_aes() -> bool { cpuid(1, 0).ecx & 1 << 25 != 0 }
 
+/// The order of memory that a device reads and writes too: what is before
+/// this is seen before what comes after, both ways.
+#[inline] pub fn dma_mb() { core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst); }
+
 /// Registers of devices in memory. (Everything arrives in the order it was
 /// written here; on other processors that has to be asked for.)
 #[inline(always)] pub unsafe fn mmio_read<T: Copy>(at: *const T) -> T { core::ptr::read_volatile(at) }

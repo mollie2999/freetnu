@@ -26,7 +26,7 @@ use crate::mm::{phys_to_virt, pmm};
 use crate::net::iface::NetDriver;
 use crate::net::wlan::WlanDriver;
 use alloc::{boxed::Box, collections::VecDeque, format, string::String, vec, vec::Vec};
-use core::sync::atomic::{fence, Ordering};
+use core::sync::atomic::{Ordering};
 
 const PAGE: usize = 4096;
 const RX_RING: usize = R::RX_MQ_RING_COUNT as usize;
@@ -394,12 +394,12 @@ impl Iwx {
     fn prph_mask(&self) -> u32 { if self.ax210() { 0x00ff_ffff } else { 0x000f_ffff } }
     fn rd_prph(&self, a: u32) -> u32 {
         self.wr(R::HBUS_TARG_PRPH_RADDR, (a & self.prph_mask()) | (3 << 24));
-        fence(Ordering::SeqCst);
+        crate::arch::cpu::dma_mb();
         self.rd(R::HBUS_TARG_PRPH_RDAT)
     }
     fn wr_prph(&self, a: u32, v: u32) {
         self.wr(R::HBUS_TARG_PRPH_WADDR, (a & self.prph_mask()) | (3 << 24));
-        fence(Ordering::SeqCst);
+        crate::arch::cpu::dma_mb();
         self.wr(R::HBUS_TARG_PRPH_WDAT, v);
     }
     fn umac_off(&self) -> u32 { if self.ax210() { 0x300000 } else { 0 } }
@@ -746,7 +746,7 @@ impl Iwx {
                 // the firmware has configured the RFH: hand it the RX buffers
                 let ax = self.ax210();
                 if let Some(rx) = self.rx.as_ref() { for i in 0..RX_RING { Self::rx_desc(ax, rx, i); } }
-                fence(Ordering::SeqCst);
+                crate::arch::cpu::dma_mb();
                 self.wr(R::RFH_Q0_FRBDCB_WIDX_TRG, 8);
             }
             if r1 & R::CSR_INT_BIT_RF_KILL != 0 && self.rd(R::CSR_GP_CNTRL) & R::CSR_GP_CNTRL_REG_FLAG_HW_RF_KILL_SW == 0 && self.st == St::Ready {
@@ -783,7 +783,7 @@ impl Iwx {
         }
         if let Some(rx) = self.rx.as_mut() { rx.cur = cur; }
         let w = if hw == 0 { RX_RING - 1 } else { hw - 1 };
-        fence(Ordering::SeqCst);
+        crate::arch::cpu::dma_mb();
         self.wr(R::RFH_Q0_FRBDCB_WIDX_TRG, (w & !7) as u32);
     }
 
@@ -926,7 +926,7 @@ impl Iwx {
         ring.cur_hw = (ring.cur_hw + 1) % max_hw;
         let cur_hw = ring.cur_hw;
         self.resp = None;
-        fence(Ordering::SeqCst);
+        crate::arch::cpu::dma_mb();
         self.wr(R::HBUS_TARG_WRPTR, (CMD_QUEUE as u32) << 16 | cur_hw as u32);
         if !wait { return Ok(Vec::new()); }
         let end = now_ms() + 1000;
@@ -1019,7 +1019,7 @@ impl Iwx {
                 kicked = true;
                 let ax = self.ax210();
                 if let Some(rx) = self.rx.as_ref() { for i in 0..RX_RING { Self::rx_desc(ax, rx, i); } }
-                fence(Ordering::SeqCst);
+                crate::arch::cpu::dma_mb();
                 self.wr(R::RFH_Q0_FRBDCB_WIDX_TRG, 8);
             }
             udelay(200);
@@ -1093,7 +1093,7 @@ impl Iwx {
             crate::klog!("iwx: {} not found; continuing without platform NVM", n);
         }
         if !self.nic_lock() { return Err("device busy"); }
-        fence(Ordering::SeqCst);
+        crate::arch::cpu::dma_mb();
         self.wr_umac_prph(R::UREG_DOORBELL_TO_ISR6, R::UREG_DOORBELL_TO_ISR6_PNVM);
         let ok = self.wait_init(PNVM_COMPLETE, 2000);
         self.nic_unlock();
@@ -1648,7 +1648,7 @@ impl Iwx {
         ring.cur_hw = (ring.cur_hw + 1) % max_hw;
         ring.queued += 1;
         let cur_hw = ring.cur_hw;
-        fence(Ordering::SeqCst);
+        crate::arch::cpu::dma_mb();
         self.wr(R::HBUS_TARG_WRPTR, (MGMT_QUEUE as u32) << 16 | cur_hw as u32);
         true
     }
