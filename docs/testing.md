@@ -45,6 +45,27 @@ a keyboard that wants a code, headphones, a phone) are `tests/qemu/btsim.py`;
 `python3 tests/qemu/bluetooth.py build/freetnu.iso` pairs with all of them and
 checks the loading of Intel's and Realtek's firmware.
 
+`... bluetooth.py build/freetnu.iso voice voice1` does it with a headset that
+has a microphone: PipeWire (from the network) plays a tone into it while it
+records what the headset says, at 8 and 16 kHz, and the suite checks that both
+arrive clean. `voice1` does it on a controller without the setting for 16 kHz
+(`alts=6`), as many are. Both press the buttons of the headset too.
+
+`... bluetooth.py build/freetnu.iso files` sends files to a simulated phone and
+takes files from it with the command, also when the phone goes away, the disk is
+full or a name means harm. `obex` does it over D-Bus, as a desktop does; its
+packages come from the network.
+
+`tests/volumes/full.sh` fills a small disk of every type and checks that programs
+are told, and that what was taken is there after an unmount.
+
+Printers and scanners are `tests/qemu/printing.py build/freetnu.iso`: one on the
+network that is found by its name, one that speaks IPP over USB, and an old
+laser printer (`tests/qemu/devices/dev-testprn.c`, built into QEMU as above).
+Behind them is `ippeveprinter`, which macOS and CUPS have. Packages come from the
+network, or with `PRINT_REPO=http://10.0.2.2:4758` from
+`tests/qemu/repo_server.py 4758 universev2/out`.
+
 The microphones behind Intel's audio DSP have `dev-testsof.c`: copy it to
 `hw/audio/` and include it at the end of `intel-hda.c`. It takes the real
 firmware image, checks every message as the firmware would, and plays a tone on
@@ -169,6 +190,12 @@ The guest side is `tests/virtio/vtest.c` (static, built with `zig cc`).
 writing, on a disk slowed down to 20 MB/s (SATA, NVMe, virtio-blk and USB unless
 some are named). Then `e2fsck` looks at the file system, and every file for which
 `fsync` had returned must have its contents.
+
+`tests/volumes/rounds.sh DEVICE TYPE NAME SECONDS`, run in the system on several
+disks at the same time, writes files that grow together, unmounts, mounts again
+and compares; the `fsck` of each file system has the last word.
+`tests/foreign-fs/run.sh DIR` compares Btrfs and XFS disks made by Linux with
+what the same code reads from them on the host.
 
 How long a slow disk makes *other* programs wait is seen with a disk that QEMU
 slows down (`-drive ...,throttling.bps-write=10000000`), a program that wants to

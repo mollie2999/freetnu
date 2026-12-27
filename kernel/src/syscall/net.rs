@@ -128,7 +128,7 @@ fn sys_sendto(tf: &mut TrapFrame, fd: u64, buf: u64, len: u64, flags: u32, to: u
     let data = match uslice(buf, len.min(1 << 24) as usize) { Ok(v) => v, Err(e) => return e };
     let dst = if to != 0 { match uslice(to, (tolen as usize).min(128)) { Ok(v) => Some(v.to_vec()), Err(e) => return e } } else { None };
     let nb = nonblock(&f);
-    let r = io_result(tf, socket::send(&s, &f, data, dst.as_deref(), flags, nb, alloc::vec::Vec::new(), None));
+    let r = io_result(tf, socket::send(&s, &f, data, dst.as_deref(), flags, nb, alloc::vec::Vec::new(), None, None));
     if r == EPIPE && flags & socket::MSG_NOSIGNAL == 0 { crate::proc::signal::send(proc::current_pid(), 13); }
     r
 }
@@ -171,6 +171,7 @@ fn sys_sendmsg(tf: &mut TrapFrame, fd: u64, msg: u64, flags: u32) -> i64 {
     // SCM_RIGHTS, SCM_CREDENTIALS
     let mut fds = alloc::vec::Vec::new();
     let mut cred = None;
+    let mut way = None;
     if control != 0 && controllen >= 16 {
         let c = match uslice(control, controllen.min(4096) as usize) { Ok(c) => c.to_vec(), Err(e) => return e };
         let mut off = 0;
@@ -197,11 +198,21 @@ fn sys_sendmsg(tf: &mut TrapFrame, fd: u64, msg: u64, flags: u32) -> i64 {
                 if !proc::PROCS.lock().contains_key(&pid) { return ESRCH; }
                 cred = Some((pid, uid, gid));
             }
+            // IP_PKTINFO, IPV6_PKTINFO: by which interface, from which address
+            let d = &c[off + 16..off + len];
+            if (level, ty) == (0, 8) {
+                if d.len() < 12 { return EINVAL; }
+                way = Some((u32::from_le_bytes(d[..4].try_into().unwrap()), crate::net::IpAddr::V4(d[4..8].try_into().unwrap())));
+            }
+            if (level, ty) == (41, 50) {
+                if d.len() < 20 { return EINVAL; }
+                way = Some((u32::from_le_bytes(d[16..20].try_into().unwrap()), crate::net::IpAddr::V6(d[..16].try_into().unwrap())));
+            }
             off += (len + 7) & !7;
         }
     }
     let nb = nonblock(&f);
-    let r = io_result(tf, socket::send(&s, &f, &data, dst.as_deref(), flags, nb, fds, cred));
+    let r = io_result(tf, socket::send(&s, &f, &data, dst.as_deref(), flags, nb, fds, cred, way));
     if r == EPIPE && flags & socket::MSG_NOSIGNAL == 0 { crate::proc::signal::send(proc::current_pid(), 13); }
     r
 }
@@ -263,12 +274,15 @@ fn sys_recvmsg(tf: &mut TrapFrame, fd: u64, msg: u64, flags: u32) -> i64 {
         let pid = proc::ns::show(pid);
         tell(1, 2, &[pid.to_le_bytes(), uid.to_le_bytes(), gid.to_le_bytes()].concat()); // SCM_CREDENTIALS
     }
-    if let Some((idx, dst)) = r.pktinfo {
-        match dst {
-            crate::net::IpAddr::V4(a) => tell(0, 8, &[idx.to_le_bytes(), a, a].concat()),
-            crate::net::IpAddr::V6(a) => tell(41, 50, &[&a[..], &idx.to_le_bytes()].concat()),
+    if let Some((idx, dst, own)) = r.pktinfo {
+        match (dst, own) {
+            (crate::net::IpAddr::V4(a), crate::net::IpAddr::V4(own)) => tell(0, 8, &[idx.to_le_bytes(), own, a].concat()),
+            (crate::net::IpAddr::V4(_), _) => {}
+            (crate::net::IpAddr::V6(a), _) => tell(41, 50, &[&a[..], &idx.to_le_bytes()].concat()),
         }
     }
+    // IP_TTL, IPV6_HOPLIMIT
+    if let Some((v6, h)) = r.hops { let (l, t) = if v6 { (41, 52) } else { (0, 2) }; tell(l, t, &(h as i32).to_le_bytes()); }
     // SCM_RIGHTS: passed descriptors. Only those the caller can be told about
     // are installed; the others are closed
     if !r.fds.is_empty() {

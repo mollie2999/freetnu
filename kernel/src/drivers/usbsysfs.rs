@@ -96,10 +96,23 @@ pub fn add(i: &Info) {
         let p = node(i.bus, i.num);
         dir(p.rsplit_once('/').unwrap().0);
         let _ = vfs::unlink(&p, false);
-        let _ = vfs::create(&p, Kind::Dev(Device::Usb((i.bus as u16) << 8 | (i.num - 1) as u16)), 0o664, 0, 0);
+        let _ = vfs::create(&p, Kind::Dev(Device::Usb((i.bus as u16) << 8 | (i.num - 1) as u16)), 0o664, 0, group(&i.desc));
     }
     crate::net::uevent("add", &at, "usb", &ue);
     interfaces(i, &at, &n);
+}
+
+/// Whose the device is, beside root: scanners, cameras and printers belong to
+/// whoever sits at the computer (the group `seat`), as with the rules of udev
+/// elsewhere. Those have no drivers here but programs of the user.
+fn group(desc: &[u8]) -> u32 {
+    let (mut k, mut any) = (18, false);
+    while k + 2 <= desc.len() && desc[k] >= 2 && k + desc[k] as usize <= desc.len() {
+        // still image, printer, a protocol of its maker's
+        if desc[k + 1] == 4 && desc[k] >= 9 { if !matches!(desc[k + 5], 6 | 7 | 0xFF) { return 0; } any = true; }
+        k += desc[k] as usize;
+    }
+    if any { 120 } else { 0 }
 }
 
 /// The interfaces of the configuration, each in its first setting.

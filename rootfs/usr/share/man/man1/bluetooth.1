@@ -1,5 +1,5 @@
 .\" FreeTNU manual page. BSD 2-Clause license, see LICENSE in the source tree.
-.Dd December 24, 2026
+.Dd December 27, 2026
 .Dt BLUETOOTH 1
 .Os
 .Sh NAME
@@ -12,6 +12,10 @@
 .Nm
 .Cm pair | connect | disconnect | remove
 .Ar device
+.Nm
+.Cm send Ar device Ar
+.Nm
+.Cm receive Op Ar directory
 .Nm
 .Cm on | off
 .Nm
@@ -37,6 +41,14 @@ A paired keyboard, mouse or headset connects by itself from then on.
 What they say.
 .It Cm remove Ar device
 Forget the device and its key.
+.It Cm send Ar device Ar
+Send files to a paired phone or computer (Object Push), one after the other.
+It is connected for that if it is not.
+.It Cm receive Op Ar directory
+Take files from paired devices and put them into
+.Ar directory ,
+or here, until interrupted.
+A file that is there already is not overwritten: the new one gets a number.
 .It Cm on , off
 The radio; the choice lasts across restarts.
 .It Cm visible Op Cm off
@@ -45,6 +57,8 @@ Let other devices find this computer for 3 minutes, or stop it.
 .Sh EXAMPLES
 .Dl $ bluetooth scan
 .Dl $ bluetooth pair 'MX Keys'
+.Dl $ bluetooth send Pixel holiday.jpg
 .Sh SEE ALSO
 .Xr rfkill 8 ,
-.Xr tnu-btd 8
+.Xr tnu-btd 8 ,
+.Xr tnu-obexd 8

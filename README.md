@@ -108,11 +108,12 @@ run on it, from `bash` and `curl` to KDE Plasma 6 and Firefox.
 | **Graphics** | Native resolution through the firmware framebuffer, drawn by the CPU (Mesa llvmpipe/lavapipe). The kde-desktop edition also has the Intel (i915), Radeon and AMDGPU kernel drivers, from OpenBSD's port of Linux's: they are **new and not tested on real hardware yet**. If one hangs, or nobody logs in after its first start, the next boot leaves it off; *Safe graphics* in the boot menu does too. For NVIDIA GPUs from Turing (GTX 16, RTX 20) on there are NVIDIA's open kernel modules, installed by invidio together with NVIDIA's libraries: they load and look for the card in a simulation, and have **never run on a real one**; drawing on the laptop's panel through them (PRIME) is not there yet. See [invidio](https://github.com/tnuproject/invidio). |
 | **Backlight** | Intel PCH PWM (LCD) and eDP AUX DPCD (OLED). ACPI `_BCM` and brightness hotkeys. |
 | **Storage** | NVMe, AHCI (SATA SSD/HDD), eMMC (up to HS200) and SD card readers on PCI, USB mass storage (bulk-only SCSI), virtio-blk and virtio-scsi disks. GPT and MBR partitions. |
-| **Filesystems** | ext3/ext4 root (JBD2 journal, extents, htree directories, page cache for large files, xattrs and POSIX ACLs). FAT12/16/32 and exFAT volumes read-write with long names; ext2/ext3/ext4 and NTFS volumes (USB disks, other partitions) read-write. Swap on partitions and files. |
+| **Filesystems** | ext3/ext4 root (JBD2 journal, extents, htree directories, page cache for large files, xattrs and POSIX ACLs). FAT12/16/32 and exFAT volumes read-write with long names; ext2/ext3/ext4 and NTFS volumes (USB disks, other partitions) read-write. Btrfs (subvolumes, zlib, LZO and zstd, checksums, all RAID levels, with a disk missing too) and XFS (versions 4 and 5) read-only. Swap on partitions and files. |
 | **USB** | xHCI (USB 2/3, MSI-X), hubs at any depth, HID boot keyboards and mice, mass storage, hot-plug. Every other device is reachable from user space through usbfs (`/dev/bus/usb`, libusb): fingerprint readers (libfprint/fprintd), `lsusb`, pyusb… |
 | **USB audio** | Headsets, microphones, speakers and converters (USB audio class 1 and 2), each as a sound card of its own, with their volume buttons. Tested with a simulated device, not with real ones yet. |
-| **Bluetooth** | Keyboards, mice and headphones (classic and Low Energy, secure pairing, A2DP sound through PipeWire), from KDE or with `bluetooth`. A stack of our own in Rust, `tnu-btd`. Tested with simulated devices, not with real ones yet. |
+| **Bluetooth** | Keyboards, mice, headphones with their buttons, headsets with a microphone, files to and from a phone (classic and Low Energy, secure pairing, A2DP music and HFP speech at 16 kHz through PipeWire), from KDE or with `bluetooth`. A stack of our own in Rust, `tnu-btd`. Tested with simulated devices, not with real ones yet. |
 | **Sound** | Intel HD Audio codecs: speakers, headphones, line and microphone jacks. The microphones in the lid of Intel laptops (Cannon Lake to Raptor Lake), which are behind the audio DSP: the kernel loads the Sound Open Firmware (package `sof-firmware`, in kde-desktop) and takes their sound. The DSP part is tested against a simulated one, not on a real laptop yet. |
+| **Printers and scanners** | With the package `printing`: IPP over USB and on the network (AirPrint, IPP Everywhere) without drivers, older ones with CUPS's, scanners with SANE. They set themselves up. Tested with simulated printers, not with real ones yet. |
 | **Webcams** | USB cameras (UVC 1.0 to 1.5: YUYV, NV12, MJPEG, H.264, infrared) as `/dev/video*` with the V4L2 interface. Tested with a simulated camera and Firefox, not with a real one yet. |
 | **Input** | PS/2 keyboard and mouse, USB HID, I2C HID touchpads (Windows Precision → Linux multitouch). All FreeBSD console keymaps (`keymap=`, chosen in the installer). |
 | **Wi-Fi** | OpenBSD's drivers: Intel (iwx, iwm, iwn, wpi…), Realtek (rtwn, urtwn…), Atheros (athn, ath), Ralink and MediaTek (ral, run, mwx), Broadcom (bwfm) and more, PCI and USB. WPA2 and WPA3 (which cards: below). Only Intel AX201 has been used on a real computer so far. Not covered: recent Realtek chips (rtw88/rtw89), ath10k and later. |
@@ -271,10 +272,11 @@ are still simpler than Linux's:
   and they cannot share pictures with another GPU yet. **Safe graphics** in the
   boot menu does without them.
 - **Disks.** The system can be on an encrypted disk (LUKS), not on LVM, and LVM is
-  without mirrors, snapshots and thin volumes. No Btrfs or XFS. NTFS is new: it was tested with
+  without mirrors, snapshots and thin volumes. Btrfs and XFS can only be read. NTFS is new: it was tested with
   volumes made by `mkntfs`, not yet with a disk that Windows has used.
-- **Devices.** No headset microphones or file transfer over Bluetooth. USB audio
-  is new and has not met a real headset yet.
+- **Devices.** USB audio, the microphones and buttons of Bluetooth headsets and
+  files over Bluetooth are new and have not met a real device yet, nor printing a
+  real printer.
 - **Wi-Fi.** The newest Realtek and Qualcomm chips have no driver. WPA3 works with
   Intel's cards from Wi-Fi 5 on and Qualcomm's Wi-Fi 6 and 7, not with the others;
   it was tested with a simulated radio only.

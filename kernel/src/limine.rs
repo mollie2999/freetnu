@@ -157,6 +157,15 @@ pub struct RsdpResponse {
 }
 
 #[repr(C)]
+pub struct EfiMemmapResponse {
+    pub revision: u64,
+    pub memmap: u64,
+    pub memmap_size: u64,
+    pub desc_size: u64,
+    pub desc_version: u64,
+}
+
+#[repr(C)]
 pub struct ExecutableFileResponse {
     pub revision: u64,
     pub file: *const File,
@@ -210,6 +219,9 @@ pub static MODULES: ModuleRequest = ModuleRequest {
 #[used]
 #[link_section = ".limine_requests"]
 pub static RSDP: Request<RsdpResponse> = Request::new(0xc5e77b6b397e7b43, 0x27637845accdcf3c);
+#[used]
+#[link_section = ".limine_requests"]
+pub static EFI_MEMMAP: Request<EfiMemmapResponse> = Request::new(0x7df62a431d6872d5, 0xa4fcdfb3e57306c8);
 #[used]
 #[link_section = ".limine_requests"]
 pub static SMBIOS: Request<SmbiosResponse> = Request::new(0x9e9046f11e095391, 0xaa4a520fefbde5ee);

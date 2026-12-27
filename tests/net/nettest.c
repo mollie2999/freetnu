@@ -324,12 +324,70 @@ static int dirty(char **v) {
     printf("%s MiB in %lld ms, %d writes stalled, longest %lld ms\n", v[1], now_ms() - t0, stalls, w / 1000); return 0;
 }
 
+/* ---- groups ---- */
+/* one datagram, with what the kernel says about it; -1: none within 300 ms */
+static int from_group(int f, int *idx, int *ttl) {
+    struct pollfd p = { f, POLLIN, 0 }; *idx = *ttl = -1; errno = 0;
+    if (poll(&p, 1, 300) < 1) return -1;
+    char b[64], c[256]; struct iovec v = { b, sizeof b }; struct msghdr m = { .msg_iov = &v, .msg_iovlen = 1, .msg_control = c, .msg_controllen = sizeof c };
+    int n = recvmsg(f, &m, 0);
+    for (struct cmsghdr *h = CMSG_FIRSTHDR(&m); h; h = CMSG_NXTHDR(&m, h)) {
+        if (h->cmsg_level == IPPROTO_IP && h->cmsg_type == IP_PKTINFO) *idx = ((struct in_pktinfo *)CMSG_DATA(h))->ipi_ifindex;
+        if (h->cmsg_level == IPPROTO_IPV6 && h->cmsg_type == IPV6_PKTINFO) *idx = ((struct in6_pktinfo *)CMSG_DATA(h))->ipi6_ifindex;
+        if (h->cmsg_level == IPPROTO_IP && h->cmsg_type == IP_TTL || h->cmsg_level == IPPROTO_IPV6 && h->cmsg_type == IPV6_HOPLIMIT) memcpy(ttl, CMSG_DATA(h), 4);
+    }
+    return n;
+}
+/* groups DEV1 DEV2: what is sent to a group reaches those who joined it on that interface */
+static int groups(char **v) {
+    int d1 = if_nametoindex(v[0]), d2 = if_nametoindex(v[1]), i, l;
+    struct sockaddr_storage s, a; struct ip_mreqn m = { 0 }; struct ipv6_mreq g = { 0 };
+    int r = socket(AF_INET, SOCK_DGRAM, 0), q = socket(AF_INET, SOCK_DGRAM, 0), w = socket(AF_INET, SOCK_DGRAM, 0);
+    socklen_t n = addr(&s, "0.0.0.0", 7300); addr(&a, "239.1.2.3", 7300);
+    setsockopt(r, SOL_SOCKET, SO_REUSEADDR, &one, 4); setsockopt(q, SOL_SOCKET, SO_REUSEADDR, &one, 4);
+    CHECK(!bind(r, (void *)&s, n) && !bind(q, (void *)&s, n), "two sockets on one port ");
+    setsockopt(r, IPPROTO_IP, IP_PKTINFO, &one, 4); setsockopt(r, IPPROTO_IP, IP_RECVTTL, &one, 4);
+    errno = 0; CHECK(sendto(w, "a", 1, 0, (void *)&a, n) == 1 && from_group(r, &i, &l) < 0, "nobody is in the group: nothing comes ");
+    inet_pton(AF_INET, "239.1.2.3", &m.imr_multiaddr); m.imr_ifindex = d2;
+    CHECK(!setsockopt(r, IPPROTO_IP, IP_ADD_MEMBERSHIP, &m, sizeof m), "joined on the second interface ");
+    CHECK(setsockopt(r, IPPROTO_IP, IP_ADD_MEMBERSHIP, &m, sizeof m) && errno == EADDRINUSE, "twice is refused "); errno = 0;
+    CHECK(!setsockopt(w, IPPROTO_IP, IP_MULTICAST_IF, &m, sizeof m), "IP_MULTICAST_IF ");
+    unsigned char ttl = 7; setsockopt(w, IPPROTO_IP, IP_MULTICAST_TTL, &ttl, 1);
+    int k = sendto(w, "abc", 3, 0, (void *)&a, n) == 3 ? from_group(r, &i, &l) : -2;
+    CHECK(k == 3 && i == d2 && l == 7, "it arrives, by interface %d with ttl %d ", i, l);
+    { int x, y; CHECK(from_group(q, &x, &y) == 3, "at the other socket of the port as well "); }
+    char c[CMSG_SPACE(sizeof(struct in_pktinfo))] = { 0 }; struct iovec io = { "hello", 5 };
+    struct msghdr h = { .msg_name = &a, .msg_namelen = n, .msg_iov = &io, .msg_iovlen = 1, .msg_control = c, .msg_controllen = sizeof c };
+    struct cmsghdr *e = CMSG_FIRSTHDR(&h); e->cmsg_level = IPPROTO_IP; e->cmsg_type = IP_PKTINFO; e->cmsg_len = CMSG_LEN(sizeof(struct in_pktinfo));
+    struct in_pktinfo *pi = (void *)CMSG_DATA(e); int x = socket(AF_INET, SOCK_DGRAM, 0); errno = 0;
+    pi->ipi_ifindex = d1; CHECK(sendmsg(x, &h, 0) == 5 && from_group(r, &i, &l) < 0, "sent by the first interface with IP_PKTINFO: not for us ");
+    pi->ipi_ifindex = d2; k = sendmsg(x, &h, 0) == 5 ? from_group(r, &i, &l) : -2; CHECK(k == 5 && i == d2 && l == 1, "by the second: for us, ttl %d ", l);
+    from_group(q, &i, &l);
+    pi->ipi_ifindex = 99; CHECK(sendmsg(x, &h, 0) < 0 && errno == ENODEV, "an interface that is not there ");
+    pi->ipi_ifindex = 0; inet_pton(AF_INET, "203.0.113.9", &pi->ipi_spec_dst); CHECK(sendmsg(x, &h, 0) < 0 && errno == EINVAL, "somebody else's address as the source "); errno = 0;
+    int off = 0; setsockopt(w, IPPROTO_IP, IP_MULTICAST_LOOP, &off, 4);
+    CHECK(sendto(w, "abc", 3, 0, (void *)&a, n) == 3 && from_group(r, &i, &l) < 0, "without IP_MULTICAST_LOOP ");
+    setsockopt(w, IPPROTO_IP, IP_MULTICAST_LOOP, &one, 4);
+    CHECK(!setsockopt(r, IPPROTO_IP, IP_DROP_MEMBERSHIP, &m, sizeof m) && sendto(w, "abc", 3, 0, (void *)&a, n) == 3 && from_group(r, &i, &l) < 0, "after leaving the group ");
+    CHECK(setsockopt(r, IPPROTO_IP, IP_DROP_MEMBERSHIP, &m, sizeof m) && errno == EADDRNOTAVAIL, "leaving twice is refused "); errno = 0;
+    /* the same with IPv6, the interface in the address */
+    int r6 = socket(AF_INET6, SOCK_DGRAM, 0), w6 = socket(AF_INET6, SOCK_DGRAM, 0); n = addr(&s, "::", 7301);
+    bind(r6, (void *)&s, n); setsockopt(r6, IPPROTO_IPV6, IPV6_RECVPKTINFO, &one, 4); setsockopt(r6, IPPROTO_IPV6, IPV6_RECVHOPLIMIT, &one, 4);
+    inet_pton(AF_INET6, "ff02::1234", &g.ipv6mr_multiaddr); g.ipv6mr_interface = d2;
+    CHECK(!setsockopt(r6, IPPROTO_IPV6, IPV6_JOIN_GROUP, &g, sizeof g), "joined with IPv6 ");
+    char z[64]; snprintf(z, sizeof z, "ff02::1234%%%s", v[1]); addr(&a, z, 7301);
+    k = sendto(w6, "abcd", 4, 0, (void *)&a, n) == 4 ? from_group(r6, &i, &l) : -2; CHECK(k == 4 && i == d2 && l == 1, "it arrives, by interface %d with a hop limit of %d ", i, l);
+    snprintf(z, sizeof z, "ff02::1234%%%s", v[0]); addr(&a, z, 7301);
+    CHECK(sendto(w6, "abcd", 4, 0, (void *)&a, n) == 4 && from_group(r6, &i, &l) < 0, "not by the other interface ");
+    return bad;
+}
+
 int main(int c, char **v) {
     if (c < 2) return 2;
     const char *k = v[1]; c -= 2; v += 2;
 #define DO(name, n, call) if (!strcmp(k, name)) { if (c < n) return 2; return call; }
     DO("serve", 2, serve(c, v)) DO("udpserve", 2, udpserve(v)) DO("get", 2, get(c, v)) DO("ask", 3, ask(v)) DO("churn", 3, churn(v)) DO("hold", 4, hold(v))
-    DO("states", 0, states()) DO("ports", 0, ports()) DO("keep", 2, keep(v)) DO("flood", 3, flood(c, v)) DO("evil4", 3, evil4(v)) DO("evil6", 1, evil6(v))
+    DO("groups", 2, groups(v)) DO("states", 0, states()) DO("ports", 0, ports()) DO("keep", 2, keep(v)) DO("flood", 3, flood(c, v)) DO("evil4", 3, evil4(v)) DO("evil6", 1, evil6(v))
     DO("martian", 1, martian(v)) DO("count", 2, count(v)) DO("udpfill", 0, udpfill()) DO("latency", 0, latency(c, v)) DO("storm", 0, storm()) DO("dirty", 2, dirty(v))
     if (!strcmp(k, "rows")) { printf("%d\n", rows(atoi(v[0]), c > 1 ? strtol(v[1], 0, 16) : 0)); return 0; }
     return 2;

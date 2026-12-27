@@ -150,7 +150,7 @@ pub fn rdev_of(d: Device) -> u64 {
         Device::Tty => (5, 0), Device::Num(n, _) => ((n >> 20) as u64, (n & 0xF_FFFF) as u64),
         Device::Console => (5, 1), Device::Vt(n) => (4, n as u64 + 1), Device::Fb => (29, 0), Device::Kbd => (10, 150), Device::Tun => (10, 200), Device::Uhid => (10, 239), Device::Rfkill => (10, 242), Device::DmControl => (10, 236),
         Device::Blk(b) => return crate::drivers::block::rdev(b as usize),
-        Device::BootFile(_) | Device::Attr(_) => return 0,
+        Device::BootFile(_) | Device::Attr(_) | Device::Efi(_) => return 0,
         Device::Snd(d) => (116, crate::drivers::sound::minor(d) as u64),
         Device::Usb(u) => (189, ((u >> 8) as u64).saturating_sub(1) * 128 + (u & 0xFF) as u64),
         Device::Video(n) => (81, n as u64),
@@ -264,7 +264,7 @@ fn sys_statfs(path: Option<u64>, fd: Option<u64>, out: u64) -> i64 {
     // the kernel's own trees have no size
     let magic = |p: &str| -> i64 {
         let of = |d: &str| p == d || p.strip_prefix(d).is_some_and(|r| r.starts_with('/'));
-        if of("/proc") { 0x9fa0 } else if of("/sys") { 0x62656572 } else if of("/dev") && !of("/dev/shm") { 0x1373 } else { 0 }
+        if of("/proc") { 0x9fa0 } else if of("/sys/firmware/efi/efivars") { crate::drivers::efi::MAGIC } else if of("/sys") { 0x62656572 } else if of("/dev") && !of("/dev/shm") { 0x1373 } else { 0 }
     };
     let (node, mflags, pseudo) = if let Some(p) = path {
         let at = match upath_at(AT_FDCWD, p, true) { Ok(x) => x, Err(e) => return e };
@@ -384,7 +384,7 @@ pub fn open_how(tf: &mut TrapFrame, dirfd: i64, p: u64, flags: u32, mode: u32, h
     let path = at.path.clone();
     if flags & O_PATH == 0 {
         if is_dir && acc != O_RDONLY { return EISDIR; }
-        let device = matches!(node.inner.lock().kind, Kind::Dev(d) if !matches!(d, Device::Attr(_) | Device::BootFile(_)));
+        let device = matches!(node.inner.lock().kind, Kind::Dev(d) if !matches!(d, Device::Attr(_) | Device::BootFile(_) | Device::Efi(_)));
         if device && at.flags() & mount::NODEV != 0 { return EACCES; }
         if let (true, Kind::Dev(d)) = (device, &node.inner.lock().kind) { if !crate::cgroup::may_use(*d, match acc { O_RDONLY => 2, O_WRONLY => 4, _ => 6 }) { return EPERM; } }
         // a device is written to, not the filesystem it is on
@@ -447,6 +447,8 @@ pub fn open_how(tf: &mut TrapFrame, dirfd: i64, p: u64, flags: u32, mode: u32, h
     if let Some(Device::Nvidia(n)) = dev {
         if flags & O_PATH == 0 { return crate::compat::nvidia::open(&node, n, flags & !(O_CREAT | O_EXCL | O_TRUNC)); }
     }
+    // a disk for oneself: mkfs and fsck learn like this that it is mounted
+    if let Some(Device::Blk(b)) = dev { if flags & O_EXCL != 0 && flags & O_PATH == 0 && crate::drivers::block::claimed(b as usize) { return -16; } }
     let f = file::open_node(node, path, flags & !(O_CREAT | O_EXCL | O_TRUNC | O_CLOEXEC));
     if let Some(pos) = at.pos() { f.lock().place(pos); }
     alloc_fd(f, flags & O_CLOEXEC != 0)
@@ -833,7 +835,7 @@ fn sys_fsync(tf: &mut TrapFrame, f: &file::FileRef) -> i64 {
     if let Some(b) = blk { return if crate::drivers::block::settle(b) { 0 } else { -5 }; }
     if on_disk { return save(tf, Some(&n)).unwrap_or(0); }
     if vol == crate::fs::overlay::OVERLAY { return crate::fs::persist::sync(false); }
-    if vol != 0 { if crate::kthread::can_sleep() { crate::fs::volume::flush_gently(vol); } else { crate::fs::volume::flush(vol); } }
+    if vol != 0 { return if crate::kthread::can_sleep() { crate::fs::volume::flush_gently(vol) } else { crate::fs::volume::flush(vol) }; }
     0
 }
 
@@ -854,6 +856,10 @@ fn truncate_node(n: &Node, len: i64) -> i64 {
     if len == 0 { n.inner.lock().loaded = true; } else { vfs::ensure(n); }
     let size = match &n.inner.lock().kind { Kind::File(d) => d.len() as i64, Kind::Shm(o) => o.size() as i64, _ => i64::MAX };
     if len > size && file::too_large(len as u64) { return -27; }
+    // (where there are holes they take nothing yet)
+    let (vol, holes) = { let g = n.inner.lock(); (g.vol, g.on_disk) };
+    if len > size && vol != 0 && !holes && len as u64 > crate::fs::volume::largest(vol) { return -27; }
+    if len > size && vol != 0 && !holes { match crate::fs::room::grow(n, None, (len - size) as u64) { Ok(l) if l == (len - size) as u64 => {} Ok(_) => return -28, Err(e) => return e } }
     let mut g = n.inner.lock();
     if !crate::fs::volume::unpage(&mut g) { return -12; }
     match &mut g.kind {
@@ -890,7 +896,8 @@ fn sys_fallocate(fd: u64, mode: u32, off: i64, len: i64) -> i64 {
     if mode & 1 != 0 { return 0; }
     let end = off.saturating_add(len);
     let cur = match &n.inner.lock().kind { Kind::File(d) => d.len() as i64, Kind::Shm(o) => o.size() as i64, Kind::Dir(_) => return EISDIR, _ => return -19 };
-    if end > cur { truncate_node(&n, end) } else { 0 }
+    if end <= cur { return 0; }
+    match crate::fs::room::grow(&n, None, (end - cur) as u64) { Ok(l) if l == (end - cur) as u64 => truncate_node(&n, end), Ok(_) => -28, Err(e) => e }
 }
 
 fn sys_ftruncate(fd: u64, len: i64) -> i64 {

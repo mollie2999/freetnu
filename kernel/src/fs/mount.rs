@@ -190,6 +190,7 @@ pub fn statics() -> Vec<(&'static str, &'static str, &'static str, u32)> {
     v.push(("/dev", "devtmpfs", "devfs", NOSUID));
     v.push(("/sys", "sysfs", "sysfs", NOSUID | NODEV | NOEXEC));
     v.push((crate::cgroup::TOP, "cgroup2", "cgroup2", NOSUID | NODEV | NOEXEC));
+    if crate::drivers::efi::dir().is_some() { v.push(("/sys/firmware/efi/efivars", "efivarfs", "efivarfs", NOSUID | NODEV | NOEXEC)); }
     v
 }
 

@@ -507,6 +507,7 @@ fn main() -> i32 {
         if k != "us" { load_keymap(k); }
     }
     status(OK, "Mounted /proc, /dev, /run, /tmp.");
+    if tnu::time::clock_is_local() && tnu::time::tell_clock(true) == 0 { status(OK, "The hardware clock is in local time."); }
     // encrypted disks and LVM's volumes, for the file systems that follow
     if fs::exists("/sbin/vgchange") || fs::read_to_string("/etc/crypttab").is_ok_and(|t| t.lines().any(|l| !l.trim().is_empty() && !l.starts_with('#'))) {
         if tnu::process::run(&["/bin/cryptdisks", "-b", "start"]) == 0 { status(OK, "Opened the volumes of LVM and /etc/crypttab."); } else { status(FAIL, "Opening the volumes of LVM and /etc/crypttab (see above; cryptdisks start tries again)."); }

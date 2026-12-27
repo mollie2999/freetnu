@@ -1,4 +1,5 @@
-use core::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use crate::drivers::rtc::AHEAD;
+use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 /// Wall-clock time at uptime 0, in microseconds since the epoch.
 static BOOT_US: AtomicU64 = AtomicU64::new(0);
 pub fn init() { BOOT_US.store(crate::drivers::rtc::unix_time() * 1_000_000, Ordering::Relaxed); crate::vdso::update(); }
@@ -9,14 +10,17 @@ pub fn init() { BOOT_US.store(crate::drivers::rtc::unix_time() * 1_000_000, Orde
 pub fn refine() {
     crate::kthread::spawn("rtc", || {
         static ME: u8 = 0;
-        let was = BOOT_US.load(Ordering::Relaxed);
-        let first = crate::drivers::rtc::unix_time();
+        // (as the clock says it: what it is ahead of UTC may be told meanwhile)
+        let there = |t: u64| t.wrapping_add_signed(AHEAD.load(Ordering::Relaxed));
+        let start = || BOOT_US.load(Ordering::Relaxed).wrapping_add_signed(AHEAD.load(Ordering::Relaxed) * 1_000_000);
+        let was = start();
+        let first = there(crate::drivers::rtc::unix_time());
         for _ in 0..600 {
             crate::kthread::ksleep(&ME as *const u8 as usize, 2, false);
             let t = crate::drivers::rtc::unix_time();
-            if t == first { continue; }
+            if there(t) == first { continue; }
             let late = (t * 1_000_000).saturating_sub(now_us());
-            if t == first + 1 && late < 1_000_000 && BOOT_US.load(Ordering::Relaxed) == was { shift_us(late as i64); }
+            if there(t) == first + 1 && late < 1_000_000 && start() == was { shift_us(late as i64); }
             return;
         }
     });
@@ -54,11 +58,24 @@ pub fn shift_us(d: i64) { BOOT_US.store(BOOT_US.load(Ordering::Relaxed).saturati
 /// settimeofday / clock_settime: move the wall clock and keep the CMOS clock
 /// in step, so the next boot starts from the right time.
 pub fn set_us(t: u64) {
+    KNOWN.store(true, Ordering::Relaxed);
     BOOT_US.store(t.saturating_sub(crate::arch::pit::uptime_us()), Ordering::Relaxed);
     FREQ_AT.store(crate::arch::pit::uptime_us(), Ordering::Relaxed);
     crate::vdso::update();
     crate::drivers::rtc::set_unix_time(t / 1_000_000);
     crate::klog!("time: clock set to epoch {} (CMOS clock now reads {})", t / 1_000_000, crate::drivers::rtc::unix_time());
+}
+
+/// The time is known from elsewhere than the CMOS clock as it was read at the start.
+static KNOWN: AtomicBool = AtomicBool::new(false);
+/// settimeofday with a zone and no time: the CMOS clock is so many seconds
+/// ahead of UTC. The first time this corrects what was read from it at the
+/// start; later on the clock itself is set anew.
+pub fn zone(ahead: i64) {
+    let was = AHEAD.swap(ahead, Ordering::Relaxed);
+    if !KNOWN.swap(true, Ordering::Relaxed) { shift_us((was - ahead) * 1_000_000); }
+    else if was != ahead { crate::drivers::rtc::set_unix_time(now()); }
+    crate::klog!("time: the CMOS clock is {} minutes ahead of UTC", ahead / 60);
 }
 
 /// Time spent suspended (CLOCK_BOOTTIME counts it, CLOCK_MONOTONIC does not).

@@ -261,7 +261,7 @@ fn input1(n: &mut NetState, idx: u32, p: &[u8], whole: bool, seen: Option<Seen>)
     let data = &p[off..end];
     let (s, d) = (IpAddr::V6(src), IpAddr::V6(dst));
     if !super::filter::accept(n, idx, &s, &d, nh, hops, data) { return; }
-    super::socket::raw_input(n, &s, nh, &p[..end], data);
+    super::socket::raw_input(n, idx, &s, &d, nh, &p[..end], data);
     match nh {
         58 => icmp6_input(n, idx, &src, &dst, hops, data),
         6 => super::tcp::input(n, idx, &s, &d, data),
@@ -304,7 +304,8 @@ fn icmp6_input(n: &mut NetState, idx: u32, src: &[u8; 16], dst: &[u8; 16], hops:
             let from = if dst[0] == 0xff { None } else { Some(*dst) };
             icmp6_send(n, idx, from, *src, r, 0);
         }
-        129 => { if m.len() >= 8 { super::socket::ping_input(n, &IpAddr::V6(*src), u16::from_be_bytes([m[4], m[5]]), m); } }
+        130 => super::mcast::mld_input(n, idx, src, m),
+        129 => { if m.len() >= 8 { super::socket::ping_input(n, idx, &IpAddr::V6(*src), &IpAddr::V6(*dst), hops, u16::from_be_bytes([m[4], m[5]]), m); } }
         135 if hops == 255 && m.len() >= 24 => {
             let target: [u8; 16] = m[8..24].try_into().unwrap();
             if let Some(mac) = opt_lladdr(&m[24..], 1) { if *src != addr::UNSPEC6 { learn(n, idx, *src, mac, false, true); } }

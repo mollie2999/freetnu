@@ -1,10 +1,21 @@
 //! UEFI runtime services: ResetSystem for reboot and poweroff (used after
-//! ACPI, as Linux does on EFI machines). The firmware keeps physical
-//! addressing (SetVirtualAddressMap is never called), so the call runs on a
-//! temporary page table that identity-maps the low 4 GiB plus the pages
+//! ACPI, as Linux does on EFI machines), and the variables of the firmware,
+//! among them the list of what the computer can start (/sys/firmware/efi/efivars,
+//! as Linux has it: four bytes with the attributes, then the value).
+//!
+//! The firmware keeps physical addressing (SetVirtualAddressMap is never
+//! called), so a call runs on a page table of its own that identity-maps the
+//! low 4 GiB, what the firmware's memory map says it needs, and the pages
 //! around the runtime tables, and shares the kernel half.
+use crate::fs::vfs::{self, Device, Kind, Node};
 use crate::mm::{phys_to_virt, pmm};
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::sync::Arc;
+use alloc::vec;
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use spin::Mutex;
 
 pub const RESET_COLD: u32 = 0;
 pub const RESET_SHUTDOWN: u32 = 2;
@@ -21,6 +32,17 @@ pub fn init() -> bool {
     let sig = unsafe { core::ptr::read_unaligned(phys_to_virt(st) as *const u64) };
     if sig != 0x5453_5953_2049_4249 { return false; }
     SYSTAB.store(st, Relaxed);
+    // (the memory the map is in is given back later)
+    if let Some(m) = crate::limine::EFI_MEMMAP.response() {
+        let (mut p, n, each) = (m.memmap, m.memmap_size, m.desc_size);
+        if p != 0 && p < crate::mm::hhdm() { p += crate::mm::hhdm(); }
+        let mut v = Vec::new();
+        for i in 0..if each >= 40 && p != 0 { n / each } else { 0 } {
+            let d = |o: u64| unsafe { core::ptr::read_unaligned((p + i * each + o) as *const u64) };
+            if d(32) >> 63 != 0 { v.push((d(8), d(24) << 12)); }
+        }
+        *NEEDS.lock() = v;
+    }
     true
 }
 
@@ -42,30 +64,204 @@ fn map_2m(pml4: u64, addr: u64) -> Option<()> {
     Some(())
 }
 
+/// What the firmware needs at run time, as its memory map says: (address, bytes).
+static NEEDS: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+/// The page table for its calls, and the runtime table.
+static CALLS: Mutex<(u64, u64)> = Mutex::new((0, 0));
+
+/// Runs `f` on the firmware's page table; it gets the address of the function
+/// at `at` in the table of runtime services. Nobody else asks for anything
+/// that every processor has to answer meanwhile: the kernel's lock is held.
+fn call<T>(at: u64, f: impl FnOnce(u64) -> T) -> Option<T> {
+    let st = SYSTAB.load(Relaxed);
+    if st == 0 { return None; }
+    let mut c = CALLS.lock();
+    if c.0 == 0 {
+        let rt: u64 = unsafe { core::ptr::read_unaligned(phys_to_virt(st + 88) as *const u64) };
+        if rt == 0 { return None; }
+        crate::mm::paging::map_phys(rt, 136, false);
+        let pml4 = pmm::alloc_zeroed()?;
+        table(pml4)[256..].copy_from_slice(&table(crate::mm::paging::kernel_pml4())[256..]);
+        let mut a = 0u64;
+        while a < (4u64 << 30) { map_2m(pml4, a)?; a += 2 << 20; }
+        for p in [st, rt] { let base = p & !((32 << 20) - 1); for j in 0..16 { let _ = map_2m(pml4, base + j * (2 << 20)); } }
+        for (p, n) in NEEDS.lock().iter().filter(|n| n.0 + n.1 > 4 << 30 && n.1 <= 1 << 34) { let mut a = p & !0x1f_ffff; while a < p + n { let _ = map_2m(pml4, a); a += 2 << 20; } }
+        *c = (pml4, rt);
+    }
+    let g: u64 = unsafe { core::ptr::read_unaligned(phys_to_virt(c.1 + at) as *const u64) };
+    if g == 0 { return None; }
+    // (a function above what is mapped)
+    if g >= 4 << 30 { let base = g & !((32 << 20) - 1); for j in 0..16 { let _ = map_2m(c.0, base + j * (2 << 20)); } }
+    let mut fpu = crate::proc::Fpu::zeroed();
+    let on = crate::arch::cpu::irq_save();
+    crate::proc::fxsave_current(&mut fpu);
+    let old = crate::arch::cpu::read_cr3();
+    let r = unsafe {
+        core::arch::asm!("mov cr3, {}", in(reg) c.0, options(nostack));
+        let r = f(g);
+        core::arch::asm!("mov cr3, {}", in(reg) old, options(nostack));
+        r
+    };
+    crate::proc::fxrstor_current(&fpu);
+    crate::arch::cpu::irq_restore(on);
+    Some(r)
+}
+
 /// Call RT->ResetSystem. Returns only if the firmware call failed.
 pub fn reset_system(kind: u32) {
-    let st = SYSTAB.load(Relaxed);
-    if st == 0 { return; }
-    unsafe {
-        let rt: u64 = core::ptr::read_unaligned(phys_to_virt(st + 88) as *const u64);
-        if rt == 0 { return; }
-        crate::mm::paging::map_phys(rt, 112, false);
-        let f: u64 = core::ptr::read_unaligned(phys_to_virt(rt + 104) as *const u64);
-        if f == 0 { return; }
-        let Some(pml4) = pmm::alloc_zeroed() else { return };
-        let k = table(crate::mm::paging::kernel_pml4());
-        let n = table(pml4);
-        n[256..].copy_from_slice(&k[256..]);
-        let mut a = 0u64;
-        while a < (4u64 << 30) { if map_2m(pml4, a).is_none() { return; } a += 2 << 20; }
-        for p in [st, rt, f] {
-            let base = p & !((32 << 20) - 1);
-            for j in 0..16 { let _ = map_2m(pml4, base + j * (2 << 20)); }
+    call(104, |f| { let reset: extern "efiapi" fn(u32, u64, u64, *const u8) = unsafe { core::mem::transmute(f) }; reset(kind, 0, 0, core::ptr::null()) });
+}
+
+// ------------------------------------------------------------ variables
+
+const DIR: &str = "/sys/firmware/efi/efivars";
+pub const MAGIC: i64 = 0xde5e_81e4;
+const NOT_FOUND: u64 = 1 << 63 | 14;
+const TOO_SMALL: u64 = 1 << 63 | 5;
+
+type Guid = [u8; 16];
+struct Var { name: Vec<u16>, guid: Guid, node: Arc<Node> }
+/// The files, by number (Device::Efi); None: deleted.
+static VARS: Mutex<Vec<Option<Var>>> = Mutex::new(Vec::new());
+static TOP: Mutex<Option<Arc<Node>>> = Mutex::new(None);
+
+fn errno(e: u64) -> i64 {
+    match e & !(1 << 63) { 2 => -22, 3 => -38, 5 => -28, 8 => -30, 9 => -28, 14 => -2, 15 | 26 => -13, _ => -5 }
+}
+
+fn spelled(name: &[u16], g: &Guid) -> String {
+    let h = |r: &[usize]| r.iter().map(|i| format!("{:02x}", g[*i])).collect::<String>();
+    format!("{}-{}-{}-{}-{}-{}", String::from_utf16_lossy(name), h(&[3, 2, 1, 0]), h(&[5, 4]), h(&[7, 6]), h(&[8, 9]), h(&[10, 11, 12, 13, 14, 15]))
+}
+fn parsed(file: &str) -> Option<(Vec<u16>, Guid)> {
+    let at = file.len().checked_sub(37)?;
+    if !file.is_ascii() || at == 0 || file.as_bytes()[at] != b'-' { return None; }
+    let u = &file[at + 1..];
+    if [8, 13, 18, 23].iter().any(|i| u.as_bytes()[*i] != b'-') { return None; }
+    let hex: String = u.chars().filter(|c| *c != '-').collect();
+    if hex.len() != 32 { return None; }
+    let mut b = [0u8; 16];
+    for i in 0..16 { b[i] = u8::from_str_radix(hex.get(i * 2..i * 2 + 2)?, 16).ok()?; }
+    let g = [b[3], b[2], b[1], b[0], b[5], b[4], b[7], b[6], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]];
+    Some((file[..at].encode_utf16().collect(), g))
+}
+
+fn next(name: &mut Vec<u16>, guid: &mut Guid) -> Result<(), u64> {
+    // name: with its zero, and room
+    let mut size = 0u64;
+    let mut e = NOT_FOUND;
+    for _ in 0..3 {
+        size = (name.len() * 2) as u64;
+        e = call(80, |f| { let f: extern "efiapi" fn(*mut u64, *mut u16, *mut Guid) -> u64 = unsafe { core::mem::transmute(f) }; f(&mut size, name.as_mut_ptr(), guid) }).unwrap_or(NOT_FOUND);
+        if e != TOO_SMALL || size > 65536 { break; }
+        name.resize((size as usize).div_ceil(2) + 1, 0);
+    }
+    if e == 0 { Ok(()) } else { Err(e) }
+}
+
+/// Attributes and value.
+fn get(name: &[u16], guid: &Guid) -> Result<(u32, Vec<u8>), u64> {
+    let mut n = name.to_vec();
+    n.push(0);
+    let (mut v, mut attr) = (vec![0u8; 1024], 0u32);
+    for _ in 0..3 {
+        let mut size = v.len() as u64;
+        let e = call(72, |f| { let f: extern "efiapi" fn(*const u16, *const Guid, *mut u32, *mut u64, *mut u8) -> u64 = unsafe { core::mem::transmute(f) }; f(n.as_ptr(), guid, &mut attr, &mut size, v.as_mut_ptr()) }).unwrap_or(NOT_FOUND);
+        if e == TOO_SMALL && size <= 1 << 20 { v.resize(size as usize, 0); continue; }
+        if e != 0 { return Err(e); }
+        v.truncate(size as usize);
+        return Ok((attr, v));
+    }
+    Err(TOO_SMALL)
+}
+
+/// An empty value deletes it.
+fn set(name: &[u16], guid: &Guid, attr: u32, v: &[u8]) -> Result<(), u64> {
+    let mut n = name.to_vec();
+    n.push(0);
+    // (what a program wrote is in its memory, which the firmware does not see)
+    let v = v.to_vec();
+    let e = call(88, |f| { let f: extern "efiapi" fn(*const u16, *const Guid, u32, u64, *const u8) -> u64 = unsafe { core::mem::transmute(f) }; f(n.as_ptr(), guid, attr, v.len() as u64, v.as_ptr()) }).unwrap_or(1 << 63 | 3);
+    if e == 0 { Ok(()) } else { Err(e) }
+}
+
+fn file(name: Vec<u16>, guid: Guid, mode: u32) -> Arc<Node> {
+    let mut l = VARS.lock();
+    let at = l.iter().position(|v| v.is_none()).unwrap_or(l.len());
+    let node = Node::new(Kind::Dev(Device::Efi(at as u16)), mode, 0, 0);
+    let v = Some(Var { name, guid, node: node.clone() });
+    if at == l.len() { l.push(v); } else { l[at] = v; }
+    node
+}
+
+/// The directory of the variables, if the firmware has any.
+pub fn init_files() {
+    if !available() { return; }
+    let (mut name, mut guid) = (vec![0u16; 512], [0u8; 16]);
+    let mut all = Vec::new();
+    // (some firmware never ends)
+    while all.len() < 2000 {
+        match next(&mut name, &mut guid) {
+            Ok(()) => { let n: Vec<u16> = name.iter().copied().take_while(|c| *c != 0).collect(); if all.contains(&(n.clone(), guid)) { break; } all.push((n, guid)); }
+            Err(_) => break,
         }
-        let old = crate::arch::cpu::read_cr3();
-        core::arch::asm!("mov cr3, {}", in(reg) pml4, options(nostack));
-        let reset: extern "efiapi" fn(u32, u64, u64, *const u8) = core::mem::transmute(f);
-        reset(kind, 0, 0, core::ptr::null());
-        core::arch::asm!("mov cr3, {}", in(reg) old, options(nostack));
+    }
+    if all.is_empty() { crate::klog!("efi: the firmware does not tell its variables"); return; }
+    if vfs::mkdir_p(DIR, 0o755, 0, 0).is_err() { return; }
+    let Ok(top) = vfs::lookup(DIR, true) else { return };
+    crate::klog!("efi: {} variables in {}", all.len(), DIR);
+    for (n, g) in all { let s = spelled(&n, &g); if !s.contains('/') { let f = file(n, g, 0o644); if let Kind::Dir(m) = &mut top.inner.lock().kind { m.insert(s, f); } } }
+    *TOP.lock() = Some(top);
+}
+pub fn dir() -> Option<Arc<Node>> { TOP.lock().clone() }
+fn ours(dir: &Arc<Node>) -> bool { TOP.lock().as_ref().is_some_and(|t| Arc::ptr_eq(t, dir)) }
+
+fn var(id: u16) -> Option<(Vec<u16>, Guid)> { VARS.lock().get(id as usize)?.as_ref().map(|v| (v.name.clone(), v.guid)) }
+
+pub fn read(id: u16) -> Result<Vec<u8>, i64> {
+    let (n, g) = var(id).ok_or(-2i64)?;
+    match get(&n, &g) {
+        Ok((a, v)) => { let mut b = a.to_le_bytes().to_vec(); b.extend(v); Ok(b) }
+        // (made, not written yet)
+        Err(NOT_FOUND) => Ok(Vec::new()),
+        Err(e) => Err(errno(e)),
     }
 }
+
+pub fn write(id: u16, data: &[u8]) -> i64 {
+    let Some((n, g)) = var(id) else { return -2 };
+    if data.len() < 4 || data.len() > 1 << 20 { return -22; }
+    let attr = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+    match set(&n, &g, attr, &data[4..]) { Ok(()) => data.len() as i64, Err(e) => errno(e) }
+}
+
+/// Is `name` to be made in the directory of the variables? None: another one.
+pub fn make(dir: &Arc<Node>, name: &str, kind: &Kind) -> Option<Result<Arc<Node>, i64>> {
+    if !ours(dir) { return None; }
+    if !matches!(kind, Kind::File(_)) { return Some(Err(-1)); }
+    let Some((n, g)) = parsed(name) else { return Some(Err(-22)) };
+    let mut d = dir.inner.lock();
+    let Kind::Dir(m) = &mut d.kind else { return Some(Err(-20)) };
+    if m.contains_key(name) { return Some(Err(-17)); }
+    let f = file(n, g, 0o644);
+    m.insert(name.to_string(), f.clone());
+    Some(Ok(f))
+}
+
+pub fn remove(dir: &Arc<Node>, name: &str, want_dir: bool) -> Option<Result<(), i64>> {
+    if !ours(dir) { return None; }
+    if want_dir { return Some(Err(-20)); }
+    let node = match &dir.inner.lock().kind { Kind::Dir(m) => m.get(name).cloned(), _ => None };
+    let Some(node) = node else { return Some(Err(-2)) };
+    let Some(id) = VARS.lock().iter().position(|v| v.as_ref().is_some_and(|v| Arc::ptr_eq(&v.node, &node))) else { return Some(Err(-1)) };
+    if let Some((n, g)) = var(id as u16) {
+        // (with the attributes it has, or some firmware refuses)
+        match get(&n, &g).and_then(|(a, _)| set(&n, &g, a, &[])) { Ok(()) | Err(NOT_FOUND) => {} Err(e) => return Some(Err(errno(e))) }
+    }
+    VARS.lock()[id] = None;
+    node.inner.lock().nlink = 0;
+    if let Kind::Dir(m) = &mut dir.inner.lock().kind { m.remove(name); }
+    Some(Ok(()))
+}
+/// (Nothing is renamed there.)
+pub fn holds(dir: &Arc<Node>) -> bool { ours(dir) }

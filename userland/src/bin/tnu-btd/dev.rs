@@ -35,6 +35,10 @@ pub struct Dev {
     /// the private address it uses now
     pub now: Option<Addr>,
     pub desc: Vec<u8>, pub ids: (u16, u16, u16), pub hog: Option<Hog>, pub battery: Option<u8>,
+    /// where a headset takes the commands of the Hands-Free Profile (RFCOMM channel)
+    pub hfp: u8,
+    /// its services on RFCOMM, as it told them last
+    pub chans: Vec<(String, u8)>,
     pub conn: Option<u16>, pub uhid: Option<i32>, pub resolved: bool,
     /// who waits for a pairing, a connection
     pub pairing: Option<Reply>, pub connecting: Option<Reply>, pub deadline: u64,
@@ -84,6 +88,7 @@ pub fn load() -> (bool, Vec<Dev>) {
             "irk" => d.irk = key(0),
             "ids" => d.ids = (n(0) as u16, n(1) as u16, n(2) as u16),
             "descriptor" => d.desc = unhex(x),
+            "hands-free" => d.hfp = n(0) as u8 & 31,
             "report" => d.hog.get_or_insert_with(Default::default).reports.push((n(0) as u16, n(1) as u8)),
             "notify" => d.hog.get_or_insert_with(Default::default).cccs.push(n(0) as u16),
             "battery" => d.hog.get_or_insert_with(Default::default).battery = n(0) as u16,
@@ -106,6 +111,7 @@ pub fn save(on: bool, devs: &[Dev]) {
         if let Some((k, e, r)) = &d.ltk { s.push_str(&format!("ltk {} {:x} {}\n", hex(k), e, hex(r))); }
         if let Some(k) = &d.irk { s.push_str(&format!("irk {}\n", hex(k))); }
         if !d.desc.is_empty() { s.push_str(&format!("descriptor {}\n", hex(&d.desc))); }
+        if d.hfp != 0 { s.push_str(&format!("hands-free {:x}\n", d.hfp)); }
         if let Some(h) = &d.hog {
             for (a, b) in &h.reports { s.push_str(&format!("report {:x} {:x}\n", a, b)); }
             for a in &h.cccs { s.push_str(&format!("notify {:x}\n", a)); }

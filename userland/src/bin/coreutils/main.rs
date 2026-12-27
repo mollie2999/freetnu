@@ -513,7 +513,7 @@ fn who(_: &[String]) -> i32 { println!("{:<10} tty0         {}", users::name_of(
 fn tzsetup(a: &[String]) -> i32 {
     let set = |z: &str| -> i32 {
         match time::set_zone("", z) {
-            Ok(()) => { println!("Time zone set to {} ({})", z, time::format_date(time::now())); 0 }
+            Ok(()) => { if time::clock_is_local() { time::tell_clock(false); } println!("Time zone set to {} ({})", z, time::format_date(time::now())); 0 }
             Err(-2) => { eprintln!("tzsetup: {}: no such zone in {}", z, time::ZONEINFO); 1 }
             Err(e) => { eprintln!("tzsetup: {}", sys::strerror(e)); 1 }
         }
@@ -762,6 +762,9 @@ fn fstype(dev: &str) -> String {
     let mut iso = vec![0u8; 8];
     sys::lseek(fd as i32, 0x8001, 0);
     let ni = sys::read(fd as i32, &mut iso);
+    let mut bt = [0u8; 8];
+    sys::lseek(fd as i32, 0x10040, 0);
+    let nb = sys::read(fd as i32, &mut bt);
     sys::close(fd as i32);
     if n < 2048 { return String::new(); }
     let le16 = |o: usize| u16::from_le_bytes([b[o], b[o + 1]]);
@@ -770,6 +773,7 @@ fn fstype(dev: &str) -> String {
         let (compat, incompat) = (le32(1024 + 92), le32(1024 + 96));
         return String::from(if incompat & 0x2c0 != 0 { "ext4" } else if compat & 4 != 0 { "ext3" } else { "ext2" });
     }
+    if &b[..4] == b"XFSB" { return String::from("xfs"); }
     if &b[3..11] == b"NTFS    " { return String::from("ntfs"); }
     if &b[3..11] == b"EXFAT   " { return String::from("exfat"); }
     if &b[82..87] == b"FAT32" || &b[54..59] == b"FAT16" || &b[54..59] == b"FAT12" { return String::from("vfat"); }
@@ -777,6 +781,7 @@ fn fstype(dev: &str) -> String {
     if &b[..6] == b"LUKS\xba\xbe" { return String::from("crypto_LUKS"); }
     if &b[512..520] == b"LABELONE" { return String::from("LVM2_member"); }
     if &b[0..4] == b"FTRI" || &b[0..8] == b"FREETNU\0" { return String::from("tnuroot"); }
+    if nb == 8 && &bt == b"_BHRfS_M" { return String::from("btrfs"); }
     if ni == 8 && &iso[..5] == b"CD001" { return String::from("iso9660"); }
     if le16(510) == 0xAA55 && &b[512..520] == b"EFI PART" { return String::new(); }
     String::new()

@@ -10,7 +10,7 @@ pub mod aes;
 pub mod ahci;
 mod ask;
 pub mod dm;
-mod kdf;
+pub mod kdf;
 pub mod luks;
 pub mod mmc;
 pub mod nvme;
@@ -465,6 +465,15 @@ pub fn info(b: usize) -> Option<Info> {
     if x.count == 0 { return None; }
     let ss = disk(x.disk).ss();
     Some(Info { disk: x.disk, start: x.start, count: x.count, ss })
+}
+
+/// Is it in use (mounted, swap, below another one), or a part of it, or the
+/// disk it is a part of? Then nobody else gets it for himself (O_EXCL).
+pub fn claimed(b: usize) -> bool {
+    let Some(i) = info(b) else { return false };
+    let n = BLKS.lock().len();
+    (0..n).filter(|&x| x == b || info(x).is_some_and(|k| k.disk == i.disk && k.start < i.start + i.count && i.start < k.start + k.count))
+        .any(|x| crate::fs::volume::in_use(x) || crate::mm::swap::uses_all(x) || dm::holds(x))
 }
 
 pub fn size(b: usize) -> u64 { info(b).map(|i| i.count * i.ss as u64).unwrap_or(0) }

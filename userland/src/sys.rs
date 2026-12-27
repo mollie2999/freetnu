@@ -75,6 +75,8 @@ pub fn klog_new() -> alloc::vec::Vec<u8> {
 }
 pub fn dup2(a: i32, b: i32) -> i64 { unsafe { syscall3(SYS_DUP2, a as u64, b as u64, 0) } }
 pub fn sched_yield() { unsafe { syscall3(SYS_YIELD, 0, 0, 0); } }
+/// How far the hardware clock is ahead of UTC (minutes)
+pub fn clock_ahead(min: i32) -> i64 { let tz = [-min, 0i32]; unsafe { syscall3(164, 0, tz.as_ptr() as u64, 0) } }
 pub fn settimeofday(sec: i64, usec: i64) -> i64 { let tv = [sec, usec]; unsafe { syscall3(164, tv.as_ptr() as u64, 0, 0) } }
 pub fn sleep_ms(ms: u64) { let ts = [ms / 1000, (ms % 1000) * 1_000_000]; unsafe { syscall3(SYS_NANOSLEEP, ts.as_ptr() as u64, 0, 0); } }
 pub fn getpid() -> i32 { unsafe { syscall3(SYS_GETPID, 0, 0, 0) as i32 } }

@@ -67,6 +67,17 @@ locking itself out. More in `tnufw(8)`.
 To let others in: `sudo tnu-setup role add ssh`. For shared folders in a local
 network see the role `files` in [Servers](09-servers.md).
 
+## Names in .local
+
+Small computers, printers and network disks tell their names on the network
+themselves (multicast DNS, "Bonjour"). To use such names in every program:
+
+    sudo tpkg install localdns
+    ssh pi@raspberrypi.local
+
+For this computer to tell its own name, `sudo tpkg install avahi` and
+`sudo bootctl enable --now avahi`.
+
 ## Bluetooth
 
 On the desktop, use the Bluetooth symbol in the panel. In a terminal:
@@ -74,5 +85,14 @@ On the desktop, use the Bluetooth symbol in the panel. In a terminal:
     bluetooth scan
     bluetooth pair "NAME OF THE DEVICE"
 
-Keyboards, mice and headphones work. Sending files and the microphone of a
-headset do not yet.
+Keyboards, mice, headphones and headsets with their microphone work. The buttons
+of headphones (play, next, volume) are keys like those of a keyboard.
+
+Files go to a phone, and come from one:
+
+    bluetooth send "NAME OF THE PHONE" photo.jpg song.mp3
+    bluetooth receive ~/Downloads
+
+Pair the phone first. `receive` takes what paired devices send until Ctrl-C ends
+it. On the desktop, sending is in the menu of a file and of the Bluetooth symbol,
+and a file that arrives is asked about.

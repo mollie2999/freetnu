@@ -133,6 +133,8 @@ fn keycode(ext: bool, code: u8) -> u16 {
         // laptop keyboards: media and hotkeys behind E0
         0x10 => 165, 0x19 => 163, 0x22 => 164, 0x24 => 166, 0x5F => 142, 0x63 => 143, 0x65 => 217, 0x66 => 156,
         0x6B => 157, 0x6C => 155, 0x6D => 226, 0x21 => 140, 0x32 => 172, 0x6A => 158, 0x69 => 159, 0x67 => 128,
+        // play, pause, rewind, fast forward as keys of their own (no keyboard sends these codes)
+        0x23 => 200, 0x25 => 201, 0x26 => 168, 0x27 => 208,
         0x68 => 182, 0x40 => 224, 0x41 => 225, // some firmware sends brightness as E0 40/41... (rare)
         _ => 0,
     }

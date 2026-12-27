@@ -83,7 +83,7 @@ pub fn dispatch(tf: &mut TrapFrame, n: u64, a: u64, b: u64, c: u64, d: u64, e: u
         202 => crate::futex::sys_futex(tf, a, b as u32, c as u32, d, e, _f as u32),
         218 => { proc::with_current(|p| p.clear_tid = a); proc::current_pid() as i64 }
         228 => sys_clock_gettime(a, b),
-        164 => sys_settime(a, 1000),         // settimeofday (timeval)
+        164 => if a == 0 && b != 0 { sys_zone(b) } else { sys_settime(a, 1000) }, // settimeofday (timeval, timezone)
         227 => if a == 0 { sys_settime(b, 1) } else { EINVAL }, // clock_settime(CLOCK_REALTIME)
         229 => { if b != 0 { let _ = put(b, [0i64, 1]); } 0 }
         230 => sys_nanosleep(tf, c, d, b & 1 != 0, a),
@@ -429,6 +429,16 @@ fn sys_settime(ptr: u64, sub_per_us: u64) -> i64 {
     if t[0] < 0 || t[1] < 0 { return EINVAL; }
     let frac_us = if sub_per_us == 1000 { t[1] as u64 } else { t[1] as u64 / 1000 };
     crate::time::set_us(t[0] as u64 * 1_000_000 + frac_us);
+    0
+}
+
+/// settimeofday with a zone alone (minutes west of Greenwich): that of the
+/// CMOS clock, as Linux takes it.
+fn sys_zone(ptr: u64) -> i64 {
+    if !capable(CAP_SYS_TIME) { return EPERM; }
+    let z: [i32; 2] = match get(ptr) { Ok(z) => z, Err(e) => return e };
+    if !(-15 * 60..=15 * 60).contains(&z[0]) { return EINVAL; }
+    crate::time::zone(z[0] as i64 * -60);
     0
 }
 

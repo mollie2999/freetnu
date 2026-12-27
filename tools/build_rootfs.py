@@ -562,6 +562,7 @@ def main():
     install("bluetooth", f"{STAGE}/usr/bin/bluetooth")
     install("rfkill", f"{STAGE}/usr/sbin/rfkill")
     install("tnu-btd", f"{STAGE}/usr/libexec/tnu-btd")
+    install("tnu-obexd", f"{STAGE}/usr/libexec/tnu-obexd")
     install("mail", f"{STAGE}/usr/bin/mail")
     hardlink(f"{STAGE}/usr/bin/mail", f"{STAGE}/usr/bin/mailx")
     install("mail-local", f"{STAGE}/usr/libexec/mail.local")

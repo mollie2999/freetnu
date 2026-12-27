@@ -1,16 +1,23 @@
 //! The controller's USB transport (Bluetooth Core, Vol 4 Part B) through
 //! usbfs: commands are control transfers, events come on the interrupt
-//! endpoint, data on the two bulk ones.
+//! endpoint, data on the two bulk ones, the voice of headsets on the two
+//! isochronous ones of the next interface.
 use tnu::prelude::*;
 use tnu::{fs, sys};
 
 #[repr(C)]
-struct Urb { ty: u8, ep: u8, _p: u16, status: i32, flags: u32, _p2: u32, buf: u64, len: i32, actual: i32, start: i32, packets: i32, errors: i32, signr: u32, ctx: u64 }
-const SUBMIT: u64 = 0x8038550A; const REAP: u64 = 0x4008550D; const CLAIM: u64 = 0x8004550F; const CONTROL: u64 = 0xC0185500; const DETACH: u64 = 0xC0105512;
+struct Urb { ty: u8, ep: u8, _p: u16, status: i32, flags: u32, _p2: u32, buf: u64, len: i32, actual: i32, start: i32, packets: i32, errors: i32, signr: u32, ctx: u64, iso: [[u32; 3]; ISO] }
+/// Packets of an isochronous transfer at most
+const ISO: usize = 16;
+const SUBMIT: u64 = 0x8038550A; const REAP: u64 = 0x4008550D; const CLAIM: u64 = 0x8004550F; const CONTROL: u64 = 0xC0185500; const DETACH: u64 = 0xC0105512; const ALT: u64 = 0x80085504;
 
 struct Xfer { urb: Box<Urb>, data: Vec<u8> }
 #[derive(Clone, PartialEq, Debug)]
-pub enum Pkt { Event(Vec<u8>), Acl(Vec<u8>) }
+pub enum Pkt { Event(Vec<u8>), Acl(Vec<u8>), Sco(Vec<u8>) }
+
+/// A setting of the voice interface: how much it carries each millisecond
+#[derive(Clone, Copy)]
+struct Alt { iface: u8, n: u8, rx: u8, tx: u8, size: usize }
 
 pub struct Usb {
     pub fd: i32, pub path: String, pub vid: u16, pub pid: u16,
@@ -19,6 +26,26 @@ pub struct Usb {
     /// Intel's boot loader sends events on the bulk endpoint and takes the firmware there
     pub boot: bool,
     pub gone: bool,
+    alts: Vec<Alt>, claimed: bool,
+    /// the voice link: its number, the setting in use; what came of a packet; which half of a rhythm
+    voice: Option<(u16, Alt)>, scobuf: Vec<u8>, odd: bool,
+}
+
+/// The settings of the interface with isochronous endpoints
+fn alts(d: &[u8]) -> Vec<Alt> {
+    let (mut v, mut i, mut at): (Vec<Alt>, usize, Option<Alt>) = (Vec::new(), 18, None);
+    while i + 2 <= d.len() && d[i] >= 2 && i + d[i] as usize <= d.len() {
+        let x = &d[i..i + d[i] as usize];
+        if x[1] == 4 && x.len() >= 9 { at = (x[5..8] == [0xE0, 1, 1]).then_some(Alt { iface: x[2], n: x[3], rx: 0, tx: 0, size: 0 }); }
+        if x[1] == 5 && x.len() >= 7 && x[3] & 3 == 1 {
+            if let Some(a) = at.as_mut() {
+                if x[2] & 0x80 != 0 { a.rx = x[2]; a.size = (x[4] as usize | (x[5] as usize) << 8) & 0x7FF; } else { a.tx = x[2]; }
+                if a.rx != 0 && a.tx != 0 && a.size != 0 { v.push(*a); at = None; }
+            }
+        }
+        i += x.len();
+    }
+    v
 }
 
 /// The endpoints of the HCI interface (class E0/01/01): events, data in, data out.
@@ -64,16 +91,19 @@ impl Usb {
         let r = sys::ioctl(fd, CLAIM, &n as *const u32 as u64);
         if r < 0 { sys::close(fd); return Err(format!("{}: {}", path, sys::strerror(r))); }
         let mut u = Usb { fd, path: path.to_string(), vid: u16::from_le_bytes([d[8], d[9]]), pid: u16::from_le_bytes([d[10], d[11]]), ev, tx,
-            xfers: Vec::new(), evbuf: Vec::new(), aclbuf: Vec::new(), boot: false, gone: false };
+            xfers: Vec::new(), evbuf: Vec::new(), aclbuf: Vec::new(), boot: false, gone: false, alts: alts(&d), claimed: false, voice: None, scobuf: Vec::new(), odd: false };
         for _ in 0..4 { u.submit(3, ev.0, vec![0; ev.1.max(16)])?; }
         for _ in 0..6 { u.submit(3, rx, vec![0; 1032])?; }
         Ok(u)
     }
 
-    fn submit(&mut self, ty: u8, ep: u8, data: Vec<u8>) -> Result<(), String> {
+    fn submit(&mut self, ty: u8, ep: u8, data: Vec<u8>) -> Result<(), String> { self.submit_iso(ty, ep, data, &[]) }
+    fn submit_iso(&mut self, ty: u8, ep: u8, data: Vec<u8>, packets: &[usize]) -> Result<(), String> {
         // (interrupt endpoints: type 1; the kernel takes the endpoint's own)
         let ty = if ep == self.ev.0 { 1 } else { ty };
-        let mut x = Xfer { urb: Box::new(Urb { ty, ep, _p: 0, status: 0, flags: 0, _p2: 0, buf: 0, len: data.len() as i32, actual: 0, start: 0, packets: 0, errors: 0, signr: 0, ctx: 0 }), data };
+        let mut iso = [[0u32; 3]; ISO];
+        for (d, n) in iso.iter_mut().zip(packets) { d[0] = *n as u32; }
+        let mut x = Xfer { urb: Box::new(Urb { ty, ep, _p: 0, status: 0, flags: if packets.is_empty() { 0 } else { 2 }, _p2: 0, buf: 0, len: data.len() as i32, actual: 0, start: 0, packets: packets.len() as i32, errors: 0, signr: 0, ctx: 0, iso }), data };
         x.urb.buf = x.data.as_ptr() as u64;
         let r = sys::ioctl(self.fd, SUBMIT, &*x.urb as *const Urb as u64);
         if r < 0 { if r == -19 { self.gone = true; } return Err(format!("USB transfer: {}", sys::strerror(r))); }
@@ -96,6 +126,73 @@ impl Usb {
     }
     pub fn acl(&mut self, p: Vec<u8>) -> Result<(), String> { self.submit(3, self.tx, p) }
 
+    // -------------------------------------------------------------- voice
+
+    /// Can this controller carry voice at all?
+    pub fn voice(&self) -> bool { !self.alts.is_empty() }
+    /// The link `h` carries voice from now on, `wide` as mSBC. `mtu`: the
+    /// largest packet the controller takes.
+    pub fn voice_on(&mut self, h: u16, wide: bool, mtu: usize) -> Result<(), String> {
+        self.voice_off();
+        let has = |n: u8| self.alts.iter().find(|a| a.n == n).copied();
+        // 16-bit samples need 17 bytes each millisecond; mSBC 9, or a packet of 60 at once
+        let alt = if wide { has(6).or(has(3).filter(|_| mtu >= 72 && self.vid == 0x0BDA)).or(has(1)) } else { has(2).or(self.alts.iter().find(|a| a.size >= 17).copied()) }.ok_or("no fitting endpoints")?;
+        let n = alt.iface as u32;
+        if !self.claimed {
+            let det = [n, 0x5516, 0, 0];
+            sys::ioctl(self.fd, DETACH, det.as_ptr() as u64);
+            let r = sys::ioctl(self.fd, CLAIM, &n as *const u32 as u64);
+            if r < 0 { return Err(format!("interface {}: {}", n, sys::strerror(r))); }
+            self.claimed = true;
+        }
+        self.alt(n, alt.n as u32)?;
+        self.voice = Some((h, alt));
+        for _ in 0..4 { self.listen(alt)?; }
+        Ok(())
+    }
+    fn alt(&mut self, iface: u32, n: u32) -> Result<(), String> {
+        let a = [iface, n];
+        let r = sys::ioctl(self.fd, ALT, a.as_ptr() as u64);
+        if r < 0 { return Err(format!("setting {} of interface {}: {}", n, iface, sys::strerror(r))); }
+        Ok(())
+    }
+    /// 8 ms of listening
+    fn listen(&mut self, a: Alt) -> Result<(), String> { self.submit_iso(0, a.rx, vec![0; a.size * 8], &[a.size; 8]) }
+    pub fn voice_off(&mut self) {
+        // (the transfers under way end with the endpoints)
+        if let Some((_, a)) = self.voice.take() { self.scobuf.clear(); let _ = self.alt(a.iface as u32, 0); }
+    }
+    /// One packet for the headset. When the controller does not keep up it is left out.
+    pub fn say(&mut self, h: u16, p: &[u8]) {
+        let Some((_, a)) = self.voice.filter(|v| v.0 == h) else { return };
+        if p.is_empty() || p.len() > 255 || self.xfers.iter().filter(|x| x.urb.ep == a.tx).count() >= 12 { return; }
+        let mut d = vec![h as u8, (h >> 8) as u8, p.len() as u8];
+        d.extend_from_slice(p);
+        let mut n: Vec<usize> = d.chunks(a.size).map(|c| c.len()).collect();
+        // a packet at once, then silence until the next is due: every 7.5 ms
+        if a.n == 6 { self.odd = !self.odd; n.resize(7 + self.odd as usize, 0); }
+        if n.len() > ISO { return; }
+        let _ = self.submit_iso(0, a.tx, d, &n);
+    }
+    /// Voice packets begin with their link's number and length; USB cuts them too.
+    fn heard(&mut self, x: &Xfer, h: u16, out: &mut Vec<Pkt>) {
+        let mut at = 0;
+        for i in 0..x.urb.packets as usize {
+            // (written by the kernel behind the compiler's back)
+            let [len, n, st] = unsafe { core::ptr::read_volatile(&x.urb.iso[i]) };
+            let d = x.data.get(at..at + n.min(len) as usize).unwrap_or(&[]);
+            at += len as usize;
+            if st != 0 { self.scobuf.clear(); continue; }
+            self.scobuf.extend_from_slice(d);
+            while self.scobuf.len() >= 3 {
+                if u16::from_le_bytes([self.scobuf[0], self.scobuf[1]]) & 0xFFF != h { self.scobuf.clear(); break; }
+                let n = 3 + self.scobuf[2] as usize;
+                if self.scobuf.len() < n { break; }
+                out.push(Pkt::Sco(self.scobuf.drain(..n).collect()));
+            }
+        }
+    }
+
     /// What has come in since the last time. (USB cuts packets at will: they
     /// are put together again by the lengths in their headers.)
     pub fn reap(&mut self) -> Vec<Pkt> {
@@ -106,6 +203,16 @@ impl Usb {
             if r < 0 { if r == -19 { self.gone = true; } break; }
             let Some(i) = self.xfers.iter().position(|x| &*x.urb as *const Urb as u64 == at) else { continue };
             let x = self.xfers.swap_remove(i);
+            if x.urb.ty == 0 {
+                if let Some((h, a)) = self.voice.filter(|v| v.1.rx == x.urb.ep) {
+                    let st = unsafe { core::ptr::read_volatile(&x.urb.status) };
+                    // (one from before the endpoints were set up anew)
+                    if st == -108 || st == -2 { continue; }
+                    self.heard(&x, h, &mut out);
+                    let _ = self.listen(a);
+                }
+                continue;
+            }
             if x.urb.ep & 0x80 == 0 { continue; }
             // (written by the kernel behind the compiler's back)
             let (st, n) = unsafe { (core::ptr::read_volatile(&x.urb.status), core::ptr::read_volatile(&x.urb.actual)) };

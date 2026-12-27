@@ -14,6 +14,8 @@ use super::diskroot::{self, Disk};
 use super::ext2;
 use super::mount::Volume;
 use super::ntfs;
+use super::reader::{ReadOnly, Reader, Source};
+use super::{btrfs, xfs};
 use super::vfs::{Kind, Node, CLEAN};
 use crate::drivers::block;
 use crate::drivers::rtc::{civil_from_days, days_from_civil};
@@ -29,12 +31,12 @@ use spin::Mutex;
 
 type R<T> = Result<T, &'static str>;
 
-pub struct Opts { pub ro: bool, pub uid: u32, pub gid: u32, pub fmask: u32, pub dmask: u32 }
+pub struct Opts { pub ro: bool, pub uid: u32, pub gid: u32, pub fmask: u32, pub dmask: u32, /** Btrfs: the subvolume (a path or a number) */ pub sub: String }
 
 impl Opts {
     /// mount(2) data: "ro,uid=1000,gid=100,umask=022,fmask=..,dmask=.."
     pub fn parse(flags: u64, data: &str) -> Opts {
-        let mut o = Opts { ro: flags & 1 != 0, uid: 0, gid: 0, fmask: 0, dmask: 0 };
+        let mut o = Opts { ro: flags & 1 != 0, uid: 0, gid: 0, fmask: 0, dmask: 0, sub: String::new() };
         for kv in data.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
             let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
             let num = |s: &str| u32::from_str_radix(s, 8).unwrap_or(0) & 0o777;
@@ -46,6 +48,8 @@ impl Opts {
                 "umask" => { o.fmask = num(v); o.dmask = num(v); }
                 "fmask" => o.fmask = num(v),
                 "dmask" => o.dmask = num(v),
+                "subvol" => o.sub = format!("/{}", v.trim_matches('/')),
+                "subvolid" => o.sub = v.to_string(),
                 _ => {}
             }
         }
@@ -68,12 +72,24 @@ struct Vol {
     /// an I/O error stopped writing (device removed): reported once
     broken: bool,
     fstype: &'static str,
+    /// Btrfs: the other disks it is on
+    more: Vec<usize>,
     /// what its mounts hold: gone with the last of them
     held: Weak<Volume>,
 }
 
 static VOLS: Mutex<Vec<Vol>> = Mutex::new(Vec::new());
 static NEXT_ID: AtomicU16 = AtomicU16::new(1);
+
+impl Vol { fn on(&self, dev: usize) -> bool { self.dev == dev || self.more.contains(&dev) } }
+
+/// The disks, for the file systems that are only read.
+struct Disks;
+impl Source for Disks {
+    fn read(&self, dev: usize, off: u64, buf: &mut [u8]) -> bool { block::read(dev, off, buf) == buf.len() as i64 }
+    fn all(&self) -> Vec<usize> { let b = block::BLKS.lock(); (0..b.len()).filter(|i| b[*i].count != 0).collect() }
+    fn say(&self, text: &str) { crate::klog!("mount: {}", text); }
+}
 
 fn le16(b: &[u8], o: usize) -> u16 { u16::from_le_bytes([b[o], b[o + 1]]) }
 fn le32(b: &[u8], o: usize) -> u32 { u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]) }
@@ -88,13 +104,15 @@ pub fn mount(dev: usize, target: &str, fstype: &str, opts: Opts) -> Result<(Arc<
     let want_fat = matches!(fstype, "vfat" | "msdos" | "fat" | "fat32" | "fat16" | "fat12" | "exfat");
     let want_ext = matches!(fstype, "ext2" | "ext3" | "ext4");
     let want_ntfs = matches!(fstype, "ntfs" | "ntfs3" | "ntfs-3g");
-    if !(want_fat || want_ext || want_ntfs || fstype.is_empty() || fstype == "auto" || fstype == "none") { return Err(-19); }
+    let want_xfs = fstype == "xfs";
+    let want_btrfs = fstype == "btrfs";
+    if !(want_fat || want_ext || want_ntfs || want_xfs || want_btrfs || fstype.is_empty() || fstype == "auto" || fstype == "none") { return Err(-19); }
     if crate::mm::swap::uses_all(dev) || block::dm::holds(dev) { return Err(-16); }
-    if let Some(v) = VOLS.lock().iter().find(|v| v.dev == dev) {
-        let (fat, ntfs) = (matches!(v.be, Backend::Fat(_)), v.fstype == "ntfs");
+    if let Some(v) = VOLS.lock().iter().find(|v| v.on(dev) && v.opts.sub == opts.sub) {
+        let (fat, ntfs, xfs, btrfs) = (matches!(v.be, Backend::Fat(_)), v.fstype == "ntfs", v.fstype == "xfs", v.fstype == "btrfs");
         let ro = opts.ro || matches!(&v.be, Backend::Disk(d) if d.read_only());
         // as another type, or read-only and writable at once: EBUSY
-        let held = v.held.upgrade().filter(|_| !(want_fat && !fat || want_ext && (fat || ntfs) || want_ntfs && !ntfs) && v.opts.ro == ro).ok_or(-16i64)?;
+        let held = v.held.upgrade().filter(|_| !(want_fat && !fat || want_ext && (fat || ntfs || xfs || btrfs) || want_ntfs && !ntfs || want_xfs && !xfs || want_btrfs && !btrfs) && v.opts.ro == ro).ok_or(-16i64)?;
         return Ok((v.root.clone(), v.fstype, held));
     }
     // a write-protected disk mounts read-only or not at all (EACCES, as mount(2) on Linux)
@@ -105,7 +123,17 @@ pub fn mount(dev: usize, target: &str, fstype: &str, opts: Opts) -> Result<(Arc<
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let fail = |e| { crate::klog!("mount: {}: {}", block::name(dev), e); -22i64 };
     let is_ntfs = ntfs::probe(&head);
-    let (be, name, ro, root, label) = if want_ext || want_ntfs || (!want_fat && (is_ext || is_ntfs)) {
+    let any = !(want_fat || want_ext || want_ntfs || want_xfs || want_btrfs);
+    let mut more = Vec::new();
+    // (only read here)
+    let reader: Option<Box<dyn Reader>> = if want_xfs || any && xfs::probe(&head) { Some(Box::new(xfs::Xfs::mount(Box::new(Disks), dev).map_err(fail)?)) }
+        else if want_btrfs || any && !is_ext && !is_ntfs && btrfs::probe(&Disks, dev) { let f = btrfs::Btrfs::mount(Box::new(Disks), dev, &opts.sub).map_err(fail)?; more = f.disks(); Some(Box::new(f)) }
+        else { None };
+    let (be, name, ro, root, label) = if let Some(r) = reader {
+        let name = r.name();
+        let (d, root) = diskroot::open(id, Box::new(ReadOnly::new(dev, r))).map_err(fail)?;
+        (Backend::Disk(d), name, true, root, String::from(if opts.ro { "" } else { "it can only be read" }))
+    } else if want_ext || want_ntfs || (!want_fat && (is_ext || is_ntfs)) {
         let fs: Box<dyn DiskFs> = if want_ntfs || !want_ext && is_ntfs {
             Box::new(ntfs::Ntfs::mount(dev, ntfs::Owner { uid: opts.uid, gid: opts.gid, fmask: opts.fmask, dmask: opts.dmask }).map_err(fail)?)
         } else { Box::new(ext2::Fs::mount(dev).map_err(fail)?) };
@@ -129,12 +157,12 @@ pub fn mount(dev: usize, target: &str, fstype: &str, opts: Opts) -> Result<(Arc<
     let opts = Opts { ro, ..opts };
     crate::klog!("mount: {} on {} type {} ({}{})", block::name(dev), target, name, if ro { "ro" } else { "rw" }, if label.is_empty() { String::new() } else { format!(", {}", label) });
     let held = Volume::new(id);
-    VOLS.lock().push(Vol { id, dev, target: target.to_string(), opts, root: root.clone(), be, seen: BTreeSet::new(), broken: false, fstype: name, held: Arc::downgrade(&held) });
+    VOLS.lock().push(Vol { id, dev, target: target.to_string(), opts, root: root.clone(), be, seen: BTreeSet::new(), broken: false, fstype: name, more, held: Arc::downgrade(&held) });
     Ok((root, name, held))
 }
 
 /// Is a file system of the device in use?
-pub fn in_use(dev: usize) -> bool { VOLS.lock().iter().any(|v| v.dev == dev) || diskroot::on_device(dev) }
+pub fn in_use(dev: usize) -> bool { VOLS.lock().iter().any(|v| v.on(dev)) || diskroot::on_device(dev) }
 
 /// The last mount of a volume is gone: write back and forget it.
 pub fn umount(vol: u16) {
@@ -144,6 +172,7 @@ pub fn umount(vol: u16) {
     drop(vols);
     if let Err(e) = sync_vol(&mut v) { crate::klog!("\x1b[31mumount: {}: {}\x1b[0m", v.target, e); }
     if let Backend::Disk(d) = &v.be { d.close(); }
+    super::room::forget(vol);
     block::flush(v.dev);
 }
 
@@ -151,7 +180,11 @@ pub fn umount(vol: u16) {
 pub fn automount(dev: usize) {
     let mut head = vec![0u8; 2048];
     if block::read(dev, 0, &mut head) < 2048 { return; }
-    let label = if ntfs::probe(&head) { String::new() } else if le16(&head, 1024 + 56) == 0xEF53 {
+    let text = |b: &[u8]| String::from_utf8_lossy(&b[..b.iter().position(|&c| c == 0).unwrap_or(b.len())]).trim().to_string();
+    let label = if ntfs::probe(&head) { String::new() } else if xfs::probe(&head) { text(&head[108..120]) } else if btrfs::probe(&Disks, dev) {
+        // (one of several disks: whoever wants it mounts it when all are there)
+        match btrfs::alone(&Disks, dev) { Some(l) => l, None => return }
+    } else if le16(&head, 1024 + 56) == 0xEF53 {
         let l = &head[1024 + 120..1024 + 136];
         String::from_utf8_lossy(&l[..l.iter().position(|&c| c == 0).unwrap_or(16)]).trim().to_string()
     } else if &head[3..11] == b"EXFAT   " {
@@ -167,7 +200,7 @@ pub fn automount(dev: usize) {
     while super::vfs::is_mountpoint(&target) { k += 1; target = format!("/media/{}_{}", base, k); }
     if super::vfs::mkdir_p(&target, 0o755, 0, 0).is_err() { return; }
     let source = format!("/dev/{}", block::name(dev));
-    let opts = Opts { ro: false, uid: 0, gid: 0, fmask: 0, dmask: 0 };
+    let opts = Opts { ro: false, uid: 0, gid: 0, fmask: 0, dmask: 0, sub: String::new() };
     match mount(dev, &target, "", opts) {
         Ok((root, name, held)) => {
             // (not mounted: dropping it ends the volume)
@@ -184,10 +217,12 @@ pub fn automount(dev: usize) {
 /// (unsaved changes are lost, as on any system) and remove automount points.
 pub fn device_gone(devs: &[usize]) {
     let gone: Vec<u16> = {
+        // (of several disks: the others may have all there is)
+        let gone = |v: &Vol| devs.contains(&v.dev);
         let mut vols = VOLS.lock();
-        let ids = vols.iter().filter(|v| devs.contains(&v.dev)).map(|v| v.id).collect();
-        for v in vols.iter().filter(|v| devs.contains(&v.dev)) { if let Backend::Disk(d) = &v.be { d.close(); } }
-        vols.retain(|v| !devs.contains(&v.dev));
+        let ids = vols.iter().filter(|v| gone(v)).map(|v| v.id).collect();
+        for v in vols.iter().filter(|v| gone(v)) { if let Backend::Disk(d) = &v.be { d.close(); } }
+        vols.retain(|v| !gone(v));
         ids
     };
     // every mount of them, the last one first (namespaces keep theirs, empty)
@@ -201,9 +236,12 @@ pub fn device_gone(devs: &[usize]) {
 
 /// Write back one volume: a mount of it is gone, and its user may pull the
 /// disk out now, whoever else still has it mounted.
-pub fn flush(vol: u16) {
+pub fn flush(vol: u16) -> i64 {
     let mut vols = VOLS.lock();
-    if let Some(v) = vols.iter_mut().find(|v| v.id == vol) { write_back(v); settle(v); }
+    let Some(v) = vols.iter_mut().find(|v| v.id == vol) else { return 0 };
+    let r = write_back(v);
+    settle(v);
+    r
 }
 
 /// Nothing is left in the journal: any system reads the disk as it is.
@@ -212,14 +250,15 @@ fn settle(v: &Vol) {
     if let Backend::Disk(d) = &v.be { if !d.read_only() { d.settle(); } }
 }
 
-fn write_back(v: &mut Vol) {
-    if v.broken || v.opts.ro { return; }
+fn write_back(v: &mut Vol) -> i64 {
+    if v.broken { return -5; }
+    if v.opts.ro { return 0; }
     match sync_vol(v) {
-        Ok(true) => { block::flush(v.dev); }
-        Ok(false) => {}
+        Ok(true) => { block::flush(v.dev); 0 }
+        Ok(false) => 0,
         // (room can be made: it is tried again)
-        Err("no space left") => {}
-        Err(e) => { v.broken = true; crate::klog!("\x1b[31m{}: cannot write the volume ({}); further changes stay in memory\x1b[0m", v.target, e); }
+        Err("no space left") => -28,
+        Err(e) => { v.broken = true; crate::klog!("\x1b[31m{}: cannot write the volume ({}); further changes stay in memory\x1b[0m", v.target, e); -5 }
     }
 }
 
@@ -243,11 +282,11 @@ pub fn sync_gently() {
 }
 
 /// fsync of a file on such a disk.
-pub fn flush_gently(vol: u16) {
+pub fn flush_gently(vol: u16) -> i64 {
     // (a name of its own: in the head of the `if let` the lock would be held to its end)
     let dev = VOLS.lock().iter().find(|v| v.id == vol && !v.broken && !v.opts.ro && matches!(v.be, Backend::Fat(_))).map(|v| v.dev);
     if let Some(dev) = dev { contents(vol, dev); block::rest(); }
-    flush(vol);
+    flush(vol)
 }
 
 /// Write what is new in the files of a FAT volume, in pieces, with others at
@@ -313,6 +352,7 @@ pub fn remount(vol: u16, ro: bool) -> Result<(), i64> {
 pub fn mount_opts(vol: u16) -> (bool, String) {
     match VOLS.lock().iter().find(|v| v.id == vol) {
         Some(v) if matches!(v.be, Backend::Fat(_)) || v.fstype == "ntfs" => (v.opts.ro, format!(",uid={},gid={},fmask={:04o},dmask={:04o}", v.opts.uid, v.opts.gid, v.opts.fmask, v.opts.dmask)),
+        Some(v) if v.fstype == "btrfs" && !v.opts.sub.is_empty() => (v.opts.ro, format!(",{}={}", if v.opts.sub.starts_with('/') { "subvol" } else { "subvolid" }, v.opts.sub)),
         Some(v) => (v.opts.ro, String::new()),
         None => (true, String::new()), // its disk was removed
     }
@@ -340,6 +380,11 @@ pub fn statfs(vol: u16) -> Option<(i64, u64, u64, u64, u64, u64)> {
         Backend::Fat(f) => Some((if f.is_ex() { 0x2011_BAB0 } else { 0x4d44 }, f.cs as u64, f.clusters as u64, f.free as u64, 0, 0)),
         Backend::Disk(d) => { let x = d.space(); Some((d.magic(), x.bs, x.blocks, x.free, x.inodes, x.free_inodes)) }
     }
+}
+
+/// The largest file it can hold.
+pub fn largest(vol: u16) -> u64 {
+    if VOLS.lock().iter().any(|v| v.id == vol && matches!(&v.be, Backend::Fat(f) if !f.is_ex())) { u32::MAX as u64 } else { i64::MAX as u64 }
 }
 
 // ------------------------------------------------------------ loading

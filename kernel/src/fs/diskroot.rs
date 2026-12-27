@@ -546,8 +546,8 @@ fn ahead(fs: &mut dyn DiskFs, only: Option<&Arc<Node>>, until: u64, cx: &mut Ctx
     let mut some = false;
     let mut leaf = |fs: &mut dyn DiskFs, n: &Arc<Node>, up: u32, cx: &mut Ctx| {
         { let g = n.inner.lock(); if g.ver == g.saved_ver && g.disk != 0 || !g.on_disk || g.nlink == 0 { return false; }
-          // (as `What::Node`)
-          if only.is_some_and(|m| !Arc::ptr_eq(m, n)) && matches!(&g.kind, Kind::Shm(o) if o.key() != 0) { return false; } }
+          // (as `What::Node`; one without a number needs it before its directory)
+          if only.is_some_and(|m| !Arc::ptr_eq(m, n)) && g.disk != 0 && matches!(&g.kind, Kind::Shm(o) if o.key() != 0) { return false; } }
         if some && crate::arch::pit::uptime_us() >= until { return true; }
         some = true;
         sync_leaf(fs, n, up, PIECE, cx);

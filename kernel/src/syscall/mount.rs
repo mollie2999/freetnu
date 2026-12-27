@@ -166,6 +166,10 @@ fn new_mnt(ns: Option<&MountNs>, fst: &str, source: &str, flags: u64, data: &str
             if ns.is_some() && proc::with_current(|p| p.ns.cgroup.is_none() && p.uid != 0) { return Err(EPERM); }
             Ok(Mnt::new(crate::cgroup::root_dir().ok_or(ENODEV)?, "/", fst, &name("cgroup2"), mflags))
         }
+        "efivarfs" => {
+            if ns.is_some() { return Err(EPERM); }
+            Ok(Mnt::new(crate::drivers::efi::dir().ok_or(ENODEV)?, "/", fst, &name("efivarfs"), mflags))
+        }
         "mqueue" | "cgroup" | "securityfs" | "debugfs" => {
             if ns.is_some() { return Err(ENODEV); }
             Ok(Mnt::new(Node::new_dir(0o755, 0, 0), "/", fst, &name("none"), mflags))
@@ -254,7 +258,7 @@ pub fn sys_umount(tgt: u64, flags: u64) -> i64 {
     // mount, below if a namespace still has it
     mount::service();
     match r {
-        Ok(vols) => { for v in vols { volume::flush(v); } 0 }
+        Ok(vols) => { for v in vols { let _ = volume::flush(v); } 0 }
         Err(e) => e,
     }
 }
@@ -457,7 +461,7 @@ pub fn sys_fsopen(name: u64, flags: u64) -> i64 {
     if let Err(e) = may_mount() { return e; }
     if flags & !1 != 0 { return EINVAL; }
     let fst = match ustr(name) { Ok(s) => s, Err(e) => return e };
-    if !matches!(fst.as_str(), "proc" | "sysfs" | "devtmpfs" | "devpts" | "tmpfs" | "ramfs" | "mqueue" | "overlay" | "cgroup2" | "binfmt_misc" | "ext2" | "ext3" | "ext4" | "vfat" | "msdos" | "exfat" | "ntfs" | "ntfs3" | "iso9660") { return ENODEV; }
+    if !matches!(fst.as_str(), "proc" | "sysfs" | "devtmpfs" | "devpts" | "tmpfs" | "ramfs" | "mqueue" | "overlay" | "cgroup2" | "efivarfs" | "binfmt_misc" | "ext2" | "ext3" | "ext4" | "vfat" | "msdos" | "exfat" | "ntfs" | "ntfs3" | "xfs" | "btrfs" | "iso9660") { return ENODEV; }
     let c = Ctx { fst, source: String::new(), opts: Vec::new(), ro: false, made: None, done: false, of: None };
     crate::fs::devfile::install(Arc::new(FsCtx(spin::Mutex::new(c))), 2 | if flags & 1 != 0 { crate::fs::file::O_CLOEXEC } else { 0 })
 }

@@ -188,7 +188,7 @@ pub fn attached(id: u16) -> (Vec<u32>, bool) { GROUPS.lock().get(id as usize).an
 /// May the caller use a device? `access`: 1 make a node, 2 read, 4 write.
 /// Every program of its group and of those above has to agree.
 pub fn may_use(d: Device, access: u32) -> bool {
-    if !DEVS.load(Relaxed) || matches!(d, Device::Attr(_) | Device::BootFile(_)) { return true; }
+    if !DEVS.load(Relaxed) || matches!(d, Device::Attr(_) | Device::BootFile(_) | Device::Efi(_)) { return true; }
     let mut id = proc::with_current(|p| p.cgroup);
     let mut all = Vec::new();
     {

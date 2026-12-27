@@ -27,7 +27,8 @@ there, or:
 | FAT12/16/32, exFAT | read and write |
 | ext2, ext3, ext4 | read and write |
 | NTFS | read and write; only read while Windows is asleep on it (turn off its "fast startup") |
-| Btrfs, XFS, ZFS | not supported |
+| Btrfs, XFS | only read, with everything that is on them: snapshots and subvolumes (`-o subvol=NAME`), compressed files, several disks |
+| ZFS, APFS | not supported |
 
 ## Disks
 

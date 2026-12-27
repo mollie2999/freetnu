@@ -297,7 +297,7 @@ extern "C" fn kmain() -> ! {
         if let Err(e) = drivers::aml::load() { klog!("\x1b[31macpi: {}\x1b[0m", e); }
     }
     // how installers tell a computer that was started by UEFI
-    if drivers::efi::available() { let _ = vfs::mkdir_p("/sys/firmware/efi", 0o755, 0, 0); let _ = vfs::write_file("/sys/firmware/efi/fw_platform_size", b"64\n", 0o444); }
+    if drivers::efi::available() { let _ = vfs::mkdir_p("/sys/firmware/efi", 0o755, 0, 0); let _ = vfs::write_file("/sys/firmware/efi/fw_platform_size", b"64\n", 0o444); drivers::efi::init_files(); }
     // minimal sysfs: what user-space graphics stacks look for (Xorg fbdevhw)
     if crate::drivers::fbdev::info().is_some() {
         let dev = "/sys/devices/platform/simple-framebuffer.0/graphics/fb0";

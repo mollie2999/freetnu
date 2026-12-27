@@ -207,6 +207,9 @@ for the permissions of its top directory in octal, default 1777;
 and
 .Cm gid= Ns Ar n
 for its owner, default the caller.
+A limit
+.Pq Cm size , nr_inodes
+is accepted and not kept: it can take all the memory that is free.
 .It Cm proc , sysfs , devtmpfs , devfs , devpts
 Another view of
 .Pa /proc ,

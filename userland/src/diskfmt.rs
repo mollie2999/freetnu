@@ -408,8 +408,8 @@ pub fn pread(fd: i32, off: u64, len: usize) -> Result<Vec<u8>, String> {
     Ok(buf)
 }
 
-/// A GPT partition entry: (name, first LBA, sector count).
-pub fn gpt_partitions(fd: i32, ss: u64) -> Result<Vec<(String, u64, u64)>, String> {
+/// The entries of a GPT: (name, first LBA, sector count, GUID).
+pub fn gpt_partitions(fd: i32, ss: u64) -> Result<Vec<(String, u64, u64, String)>, String> {
     let h = pread(fd, ss, ss as usize)?;
     if &h[0..8] != b"EFI PART" { return Err(String::from("no GPT on this disk")); }
     let rd = |o: usize| u64::from_le_bytes(h[o..o + 8].try_into().unwrap());
@@ -425,7 +425,7 @@ pub fn gpt_partitions(fd: i32, ss: u64) -> Result<Vec<(String, u64, u64)>, Strin
         let first = u64::from_le_bytes(e[32..40].try_into().unwrap());
         let last = u64::from_le_bytes(e[40..48].try_into().unwrap());
         let name: Vec<u16> = e[56..128].chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&u| u != 0).collect();
-        v.push((String::from_utf16_lossy(&name), first, last + 1 - first));
+        v.push((String::from_utf16_lossy(&name), first, last + 1 - first, guid_fmt(e[16..32].try_into().unwrap())));
     }
     Ok(v)
 }
