@@ -132,6 +132,15 @@ lists of its own): `tests/qemu/i915.txt`, with `tests/progs/i915test.c` and
 `tests/progs/drmabi.c`, both also built for 32 bits, where the structures of the
 requests are laid out differently.
 
+What programs may do to each other through `/dev/dri/card0` needs no simulated card:
+`tests/qemu/drmown.txt` (buffers, framebuffers, the display, sizes and memory) and
+`tests/qemu/handover.txt` (tnu-logind gives the display to the next compositor
+while the last one still runs) go with bochs and, with the kernel option
+`gfx=safe`, with the simple display driver. `tests/qemu/drmtime.txt` measures the
+clock the drivers wait by, with a module made by `tests/kmod/drmtime.py`;
+`tests/qemu/gfxlag.txt` prints how long graphics keep the other programs waiting,
+to compare two kernels in turns on the same machine.
+
 NVIDIA's cards of the Kepler generation (the `nouveau` driver) have
 `dev-testnv.c`: `-device nvidia-test`, with a video BIOS made on the spot, timers,
 interrupts, page tables, channels with semaphores and a copy engine, a monitor
