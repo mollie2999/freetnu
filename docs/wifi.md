@@ -158,7 +158,9 @@ The whole path (scan, WPA2, WPA3, a wrong passphrase, DHCP, traffic with aggrega
 frames) runs in every test build on a simulated radio below OpenBSD's
 net80211, and on one below the layer for Linux's drivers
 (`wlansim=linux`, `linuxwlan/sim`). `tests/qemu/deadwifi.txt` starts every driver
-on cards that answer nonsense: they have to give up without harm. **No real wireless card has run these drivers on FreeTNU yet.** If
+on cards that answer nonsense: they have to give up without harm. `ath10k` also runs
+whole, on a simulated QCA6174 (`tests/qemu/ath10k.txt`): firmware, scan, WPA2, traffic, lost
+interrupts, a firmware that fails. **What is still missing is reports from real cards.** If
 yours does not work, please open an issue with `dmesg` and `lspci -nn`; the
 kernel options for finding out more:
 

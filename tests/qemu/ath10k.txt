@@ -1,0 +1,20 @@
+# Qualcomm's QCA6174 (devices/dev-testath.c) with the driver ath10k: it finds the card, loads the firmware, sees both
+# networks, joins the one with WPA2 and the open one, gets an address and fetches a page.
+#   QEMU=.../qemu-system-x86_64 QS_PORT=4850 tests/qemu/run.sh build/freetnu.iso tests/qemu/ath10k.txt -nic none -netdev user,id=n -device testath,netdev=n,log=1
+WAIT login:
+SEND root\n
+WAIT assword
+SEND freetnu\n
+WAIT #
+SEND for i in $(seq 40); do wifi status 2>/dev/null | grep -q ath10k && break; sleep 0.5; done; dmesg | grep -i "ath10k\|lxwork\|irq:" | tail -25; echo CARD E"ND"\n
+WAIT CARD END
+SEND wifi scan 2>&1 | tee /tmp/l; grep -q "FreeTNU-QCA " /tmp/l && grep -q FreeTNU-QCA-Open /tmp/l && echo "both networks: o""k"; echo SCAN E"ND"\n
+WAIT SCAN END
+SEND wifi connect FreeTNU-QCA freetnu-wifi --no-save; sleep 2; wifi status; echo JOIN E"ND"\n
+WAIT JOIN END
+SEND wifi status | grep -q "WPA2-PSK" && ping -c 3 10.0.2.2 | grep -q " 0% packet loss" && echo "WPA2: o""k"; echo PING E"ND"\n
+WAIT PING END
+SEND wifi connect FreeTNU-QCA-Open --no-save; sleep 2; ping -c 3 10.0.2.2 | grep -q " 0% packet loss" && echo "open: o""k"; echo OPEN E"ND"\n
+WAIT OPEN END
+SEND dmesg | tail -30; echo ALL E"ND"\n
+WAIT ALL END

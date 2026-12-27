@@ -158,6 +158,11 @@ With `apple=1` the phone is an iPhone, with `apple=2` one of the newer kind, whi
 puts many frames in a transfer (`tests/qemu/iphone.txt`). `dev-teststick.c` is a
 Wi-Fi adapter that begins as a CD (`tests/qemu/stick.txt`), `dev-testwifi.c` a PCI
 card with any number whose registers answer nonsense (`tests/qemu/deadwifi.txt`).
+`dev-testath.c` is a Qualcomm QCA6174 as the driver `ath10k` sees it, down to the
+rings of its copy engines, with an access point with WPA2 and an open one behind it that lead to
+a `-netdev` of QEMU (`tests/qemu/ath10k.txt`): it says what the driver does wrong on
+stderr (`ath: ERROR`); with `msi=0` no interrupt ever arrives, with `crash=4000` its firmware
+fails 4 s after each association.
 `devices/ps2-pad.patch` makes QEMU's PS/2 mouse a touchpad of Synaptics or Elantech
 (`tests/qemu/ps2pad.txt`).
 

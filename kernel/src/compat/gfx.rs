@@ -433,7 +433,7 @@ pub fn export_symbols() {
     for (n, a) in [
         ("freetnu_gfx_register", register as *const () as usize), ("freetnu_gfx_card_up", card_up as *const () as usize), ("freetnu_gfx_connectors", connectors as *const () as usize),
         ("freetnu_gfx_framebuffer", framebuffer as *const () as usize), ("freetnu_gfx_user_enter", user_enter as *const () as usize), ("freetnu_gfx_user_revoke", user_revoke as *const () as usize),
-        ("efifb_stolen", efifb_stolen as *const () as usize), ("freetnu_option_or", super::bsd::freetnu_option_or as *const () as usize), ("freetnu_option_num", super::bsd::freetnu_option_num as *const () as usize),
+        ("efifb_stolen", efifb_stolen as *const () as usize), ("freetnu_option_or", super::bsd::freetnu_option_or as *const () as usize), ("freetnu_option_num", super::bsd::freetnu_option_num as *const () as usize), ("freetnu_irq_asked", crate::drivers::irq::freetnu_irq_asked as *const () as usize),
         ("freetnu_gfx_space_get", space_get as *const () as usize), ("freetnu_gfx_space_put", space_put as *const () as usize), ("freetnu_gfx_space_write", space_write as *const () as usize), ("freetnu_gfx_in_program", in_program as *const () as usize),
         ("freetnu_gfx_user_map", user_map as *const () as usize), ("freetnu_gfx_page_free", page_free as *const () as usize), ("freetnu_gfx_memory", memory as *const () as usize),
         ("freetnu_gfx_page_fill", set_page_fill as *const () as usize), ("freetnu_gfx_fpu_enter", fpu_enter as *const () as usize), ("freetnu_gfx_fpu_exit", fpu_exit as *const () as usize),

@@ -401,9 +401,16 @@ fn quiet() {
         }
     }
     for (i, name, f, a) in due.into_iter().flatten() {
-        if call(i, name, f, a) { let n = FOUND[i].load(Ordering::Relaxed); if n < 3 { FOUND[i].store(n + 1, Ordering::Relaxed); } }
+        ASKED.store(true, Ordering::Relaxed);
+        let found = call(i, name, f, a);
+        ASKED.store(false, Ordering::Relaxed);
+        if found { let n = FOUND[i].load(Ordering::Relaxed); if n < 3 { FOUND[i].store(n + 1, Ordering::Relaxed); } }
     }
 }
+/// A handler is being called although no message came (with the kernel lock held).
+static ASKED: AtomicBool = AtomicBool::new(false);
+#[unsafe(no_mangle)]
+pub extern "C" fn freetnu_irq_asked() -> i32 { ASKED.load(Ordering::Relaxed) as i32 }
 /// How often in a row a handler had work although no message had come.
 static FOUND: [AtomicU32; LINES] = [const { AtomicU32::new(0) }; LINES];
 /// Said already that a line's messages do not arrive.
