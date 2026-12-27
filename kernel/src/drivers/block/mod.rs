@@ -8,6 +8,7 @@
 //! devices (dm.rs) are put together from these.
 pub mod aes;
 pub mod ahci;
+pub mod ide;
 mod ask;
 pub mod dm;
 pub mod kdf;
@@ -194,6 +195,7 @@ pub static BLKS: Mutex<Vec<BlockDev>> = Mutex::new(Vec::new());
 pub fn init() -> usize {
     if crate::cmdline_arg("nodisk").is_some() { crate::klog!("block: disk drivers disabled by 'nodisk'"); return 0; }
     ahci::probe();
+    ide::probe();
     nvme::probe();
     mmc::probe();
     crate::drivers::virtio::probe_disks();

@@ -162,7 +162,8 @@ impl AhciPort {
             let f = t;
             *f = 0x27; *f.add(1) = 0x80; *f.add(2) = op;
             *f.add(4) = lba as u8; *f.add(5) = (lba >> 8) as u8; *f.add(6) = (lba >> 16) as u8;
-            *f.add(7) = 1 << 6;
+            // (28-bit addresses have their last four bits here)
+            *f.add(7) = 1 << 6 | if self.lba48 { 0 } else { (lba >> 24) as u8 & 0xF };
             *f.add(8) = (lba >> 24) as u8; *f.add(9) = (lba >> 32) as u8; *f.add(10) = (lba >> 40) as u8;
             *f.add(12) = count as u8; *f.add(13) = (count >> 8) as u8;
             let prd = t.add(0x80) as *mut u32;
