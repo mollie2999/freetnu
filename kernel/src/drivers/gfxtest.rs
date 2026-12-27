@@ -111,7 +111,7 @@ impl DevFile for BufFile {
                 let Ok(s) = uslice(arg, 8) else { return -14 };
                 let va = u64::from_le_bytes(s.try_into().unwrap());
                 let Some(sp) = crate::proc::current_space() else { return -14 };
-                let pte = crate::mm::paging::pte_of(sp.pml4, va).map_or(0, |p| *p);
+                let pte = crate::mm::paging::pte_of(sp.pml4, va).map_or(0, |p| p.get());
                 match put_bytes(arg, &pte.to_le_bytes()) { Ok(()) => 0, Err(e) => e }
             }
             GB_KFILL => {

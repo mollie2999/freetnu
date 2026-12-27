@@ -13,7 +13,8 @@
 //! with other users (page cache, shared memory, memory a device works with) stay. A system call may hold the address of a page of
 //! its own program, so only a page fault or the beginning of a system call
 //! takes pages of the current one (`own`).
-use super::paging::{table, AddressSpace, ADDR, COW, DEV, NOFREE, P, PS, SHM, SWP};
+use super::pte::Pte;
+use super::paging::{table, AddressSpace, A, ADDR, COW, DEV, NOFREE, P, PS, SHM, SWP};
 use super::{phys_to_virt, pmm, PAGE_SIZE};
 use crate::drivers::block;
 use crate::fs::vfs::{Device, Kind, Node};
@@ -96,8 +97,8 @@ pub fn read(e: u64, f: u64) -> bool {
 
 /// A page to write: its entry, and those of the others who have it, with whose
 /// they are.
-struct Out { pte: *mut u64, more: Vec<(*mut u64, usize)> }
-impl Out { fn each(&self, mut f: impl FnMut(&mut u64)) { unsafe { f(&mut *self.pte); for m in &self.more { f(&mut *m.0); } } } }
+struct Out { pte: *mut Pte, more: Vec<(*mut Pte, usize)> }
+impl Out { fn each(&self, mut f: impl FnMut(&mut Pte)) { unsafe { f(&mut *self.pte); for m in &self.more { f(&mut *m.0); } } } }
 
 /// The pages of `list` go out. How many did.
 fn write(sp: &AddressSpace, all: &[Arc<AddressSpace>], list: &[Out]) -> usize {
@@ -117,7 +118,7 @@ fn write(sp: &AddressSpace, all: &[Arc<AddressSpace>], list: &[Out]) -> usize {
         };
         let (slot, n) = first;
         // nobody can change the pages any more; then they are written
-        let old: Vec<u64> = list[done..done + n].iter().enumerate().map(|(k, p)| { let o = unsafe { *p.pte }; p.each(|e| *e = (slot + k as u64) << 12 | SWP); o }).collect();
+        let old: Vec<u64> = list[done..done + n].iter().enumerate().map(|(k, p)| { let o = unsafe { (*p.pte).get() }; p.each(|e| e.set((slot + k as u64) << 12 | SWP)); o }).collect();
         sp.flush();
         let mut others: Vec<usize> = list[done..done + n].iter().flat_map(|p| p.more.iter().map(|m| m.1)).collect();
         others.sort_unstable();
@@ -130,7 +131,7 @@ fn write(sp: &AddressSpace, all: &[Arc<AddressSpace>], list: &[Out]) -> usize {
         drop(b);
         if !ok {
             crate::klog!("\x1b[31mswap: cannot write to {}\x1b[0m", block::name(dev));
-            for (k, o) in old.iter().enumerate() { list[done + k].each(|e| { free(*e); *e = *o; }); }
+            for (k, o) in old.iter().enumerate() { list[done + k].each(|e| { free(e.get()); e.set(*o); }); }
             return done;
         }
         for (k, o) in old.into_iter().enumerate() { for _ in 0..=list[done + k].more.len() { pmm::free(o & ADDR); } }
@@ -139,11 +140,9 @@ fn write(sp: &AddressSpace, all: &[Arc<AddressSpace>], list: &[Out]) -> usize {
     done
 }
 
-const A: u64 = 1 << 5;
-
 /// Everybody who has the frame of `e` besides `sp`, if all are found at `at`
 /// and nobody used it lately. `last`: where the one before was found.
-fn holders(e: u64, at: u64, me: usize, all: &[Arc<AddressSpace>], skip: Option<usize>, last: &mut usize) -> Option<Vec<(*mut u64, usize)>> {
+fn holders(e: u64, at: u64, me: usize, all: &[Arc<AddressSpace>], skip: Option<usize>, last: &mut usize) -> Option<Vec<(*mut Pte, usize)>> {
     let n = pmm::sharers(e & ADDR) as usize;
     if n >= all.len() || n > 1000 { return None; }
     let mut v = Vec::with_capacity(n);
@@ -155,9 +154,9 @@ fn holders(e: u64, at: u64, me: usize, all: &[Arc<AddressSpace>], skip: Option<u
         let Some(o) = super::paging::entry(all[i].pml4, at) else { continue };
         if *o & P == 0 || *o & ADDR != e & ADDR { continue; }
         if *o & (NOFREE | SHM | DEV) != 0 || all[i].is_locked(at) { return None; }
-        if *o & A != 0 { *o &= !A; used = true; }
+        if *o & A != 0 { o.unused(); used = true; }
         if v.is_empty() { *last = i; }
-        v.push((o as *mut u64, i));
+        v.push((o as *mut Pte, i));
     }
     (v.len() == n && !used).then_some(v)
 }
@@ -187,10 +186,10 @@ fn scan(all: &[Arc<AddressSpace>], me: usize, skip: Option<usize>, va: &mut u64,
             let at = *va;
             *va += PAGE_SIZE;
             if *e & P != 0 && *e & (NOFREE | SHM | DEV) == 0 && !locked.iter().any(|r| at >= r.0 && at < r.1) {
-                if *e & A != 0 { *e &= !A; cleared = true; }
+                if *e & A != 0 { e.unused(); cleared = true; }
                 else if !pmm::is_shared(*e & ADDR) { list.push(Out { pte: e, more: Vec::new() }); }
                 else if *e & COW != 0 && misses < 32 {
-                    match holders(*e, at, me, all, skip, &mut last) { Some(more) => list.push(Out { pte: e, more }), None => misses += 1 }
+                    match holders(e.get(), at, me, all, skip, &mut last) { Some(more) => list.push(Out { pte: e, more }), None => misses += 1 }
                 }
             }
             if list.len() == BATCH || out + list.len() >= want {

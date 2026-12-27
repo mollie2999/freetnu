@@ -105,7 +105,7 @@ pub fn revoke(pa: u64) -> usize {
     for &(pml4, va) in &list {
         if let Some(pte) = paging::pte_of(pml4, va) {
             if *pte & DEV != 0 && *pte & ADDR == pa & ADDR {
-                *pte = 0;
+                pte.set(0);
                 if pml4 == cur { unsafe { crate::arch::cpu::invlpg(va); } }
                 if !roots.contains(&pml4) { roots.push(pml4); }
             }
@@ -131,7 +131,7 @@ pub fn zap(sp: &AddressSpace, start: u64, end: u64) {
         if let Some(pte) = paging::pte_of(sp.pml4, v) {
             if *pte & DEV != 0 {
                 forget(sp.pml4, v, *pte & ADDR);
-                *pte = 0;
+                pte.set(0);
                 unsafe { crate::arch::cpu::invlpg(v); }
                 any = true;
             }

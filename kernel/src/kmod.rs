@@ -718,7 +718,7 @@ pub fn report() -> String {
     for i in IMAGES.lock().iter() {
         let (mut x, mut r, mut w, mut wx) = (0, 0, 0, 0);
         for n in 0..i.pages {
-            let Some(e) = paging::pte_of(pml4, i.base + n * PAGE).map(|e| *e) else { continue };
+            let Some(e) = paging::pte_of(pml4, i.base + n * PAGE).map(|e| e.get()) else { continue };
             if e & paging::P == 0 { continue; }
             match (e & paging::W != 0, paging::nx() != 0 && e & paging::NX == 0) { (true, true) => wx += 1, (true, false) => w += 1, (false, true) => x += 1, (false, false) => r += 1 }
         }
