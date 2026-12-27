@@ -1,4 +1,4 @@
-//! For file systems that are only read here (Btrfs, XFS): what one has to know
+//! For file systems that are only read here (Btrfs, XFS, ISO 9660, UDF): what one has to know
 //! (`Reader`), and the face the rest of the kernel sees (`ReadOnly`, a
 //! `DiskFs`). Files are called by whatever the format uses, a tree and a
 //! 64-bit number; the numbers of 32 bits the kernel works with are given out
@@ -19,6 +19,7 @@ pub trait Source: Send {
     /// Every disk and partition there is, for file systems on more than one.
     fn all(&self) -> Vec<usize>;
     fn say(&self, text: &str);
+    fn size(&self, dev: usize) -> u64;
 }
 
 pub trait Reader: Send {

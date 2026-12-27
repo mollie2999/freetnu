@@ -69,7 +69,7 @@ pub fn all(desktop: bool) -> Vec<Disk> {
     let of = |disk: &str, dev: &str| dev.strip_prefix("/dev/").and_then(|d| d.strip_prefix(disk)).is_some_and(|r| r.is_empty() || r.trim_start_matches('p').bytes().all(|c| c.is_ascii_digit()));
     let live = fs::exists(setup::LIVE);
     let mut v = Vec::new();
-    for f in rows.iter().filter(|f| f[3] != "part" && f[3] != "dm") {
+    for f in rows.iter().filter(|f| !matches!(f[3], "part" | "dm" | "CD")) {
         let dev = format!("/dev/{}", f[0]);
         let bytes: u64 = f[1].parse().unwrap_or(0);
         let mut parts = Vec::new();

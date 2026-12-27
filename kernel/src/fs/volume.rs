@@ -15,7 +15,7 @@ use super::ext2;
 use super::mount::Volume;
 use super::ntfs;
 use super::reader::{ReadOnly, Reader, Source};
-use super::{btrfs, xfs};
+use super::{btrfs, iso9660, udf, xfs};
 use super::vfs::{Kind, Node, CLEAN};
 use crate::drivers::block;
 use crate::drivers::rtc::{civil_from_days, days_from_civil};
@@ -89,7 +89,28 @@ impl Source for Disks {
     fn read(&self, dev: usize, off: u64, buf: &mut [u8]) -> bool { block::read(dev, off, buf) == buf.len() as i64 }
     fn all(&self) -> Vec<usize> { let b = block::BLKS.lock(); (0..b.len()).filter(|i| b[*i].count != 0).collect() }
     fn say(&self, text: &str) { crate::klog!("mount: {}", text); }
+    fn size(&self, dev: usize) -> u64 { block::size(dev) }
 }
+
+/// Is there the file system of a disc? What Unix wrote on one that has both is
+/// in ISO 9660, what Windows wrote in UDF.
+fn disc(dev: usize) -> Option<&'static str> {
+    let mut b = [0u8; 2048];
+    let first = block::cd::session(dev);
+    let iso = block::read(dev, (first + 16) * 2048, &mut b) == 2048 && iso9660::probe(&b);
+    if !udf::probe(&Disks, dev) { return iso.then_some("iso9660"); }
+    if iso && iso9660::Iso::mount(Box::new(Disks), dev, first).is_ok_and(|f| f.rock_ridge()) { return Some("iso9660"); }
+    if udf::Udf::mount(Box::new(Disks), dev).is_ok() { Some("udf") } else { iso.then_some("iso9660") }
+}
+/// Does this system start from it? Then its kernel is there.
+fn own_image(dev: usize) -> bool {
+    let Ok(mut f) = iso9660::Iso::mount(Box::new(Disks), dev, 0) else { return false };
+    let mut at = f.root();
+    for name in ["boot", "freetnu"] { match f.read_dir(at).ok().and_then(|l| l.into_iter().find(|e| e.0 == name)) { Some(e) => at = e.1, None => return false } }
+    true
+}
+/// Does it begin like a FAT volume? (Behind it may be what a disk held before.)
+fn fat_like(head: &[u8]) -> bool { head[510] == 0x55 && head[511] == 0xAA && (&head[3..11] == b"EXFAT   " || &head[82..87] == b"FAT32" || &head[54..57] == b"FAT") }
 
 fn le16(b: &[u8], o: usize) -> u16 { u16::from_le_bytes([b[o], b[o + 1]]) }
 fn le32(b: &[u8], o: usize) -> u32 { u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]) }
@@ -106,13 +127,14 @@ pub fn mount(dev: usize, target: &str, fstype: &str, opts: Opts) -> Result<(Arc<
     let want_ntfs = matches!(fstype, "ntfs" | "ntfs3" | "ntfs-3g");
     let want_xfs = fstype == "xfs";
     let want_btrfs = fstype == "btrfs";
-    if !(want_fat || want_ext || want_ntfs || want_xfs || want_btrfs || fstype.is_empty() || fstype == "auto" || fstype == "none") { return Err(-19); }
+    let want_disc = matches!(fstype, "iso9660" | "udf");
+    if !(want_disc || want_fat || want_ext || want_ntfs || want_xfs || want_btrfs || fstype.is_empty() || fstype == "auto" || fstype == "none") { return Err(-19); }
     if crate::mm::swap::uses_all(dev) || block::dm::holds(dev) { return Err(-16); }
     if let Some(v) = VOLS.lock().iter().find(|v| v.on(dev) && v.opts.sub == opts.sub) {
         let (fat, ntfs, xfs, btrfs) = (matches!(v.be, Backend::Fat(_)), v.fstype == "ntfs", v.fstype == "xfs", v.fstype == "btrfs");
         let ro = opts.ro || matches!(&v.be, Backend::Disk(d) if d.read_only());
         // as another type, or read-only and writable at once: EBUSY
-        let held = v.held.upgrade().filter(|_| !(want_fat && !fat || want_ext && (fat || ntfs || xfs || btrfs) || want_ntfs && !ntfs || want_xfs && !xfs || want_btrfs && !btrfs) && v.opts.ro == ro).ok_or(-16i64)?;
+        let held = v.held.upgrade().filter(|_| !(want_disc && fstype != v.fstype || want_fat && !fat || want_ext && !v.fstype.starts_with("ext") || want_ntfs && !ntfs || want_xfs && !xfs || want_btrfs && !btrfs) && v.opts.ro == ro).ok_or(-16i64)?;
         return Ok((v.root.clone(), v.fstype, held));
     }
     // a write-protected disk mounts read-only or not at all (EACCES, as mount(2) on Linux)
@@ -123,12 +145,14 @@ pub fn mount(dev: usize, target: &str, fstype: &str, opts: Opts) -> Result<(Arc<
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let fail = |e| { crate::klog!("mount: {}: {}", block::name(dev), e); -22i64 };
     let is_ntfs = ntfs::probe(&head);
-    let any = !(want_fat || want_ext || want_ntfs || want_xfs || want_btrfs);
+    let any = !(want_disc || want_fat || want_ext || want_ntfs || want_xfs || want_btrfs);
     let mut more = Vec::new();
     // (only read here)
     let reader: Option<Box<dyn Reader>> = if want_xfs || any && xfs::probe(&head) { Some(Box::new(xfs::Xfs::mount(Box::new(Disks), dev).map_err(fail)?)) }
         else if want_btrfs || any && !is_ext && !is_ntfs && btrfs::probe(&Disks, dev) { let f = btrfs::Btrfs::mount(Box::new(Disks), dev, &opts.sub).map_err(fail)?; more = f.disks(); Some(Box::new(f)) }
-        else { None };
+        else if let Some(t) = if want_disc { Some(fstype) } else if any && !is_ext && !is_ntfs && !fat_like(&head) { disc(dev) } else { None } {
+            if t == "udf" { Some(Box::new(udf::Udf::mount(Box::new(Disks), dev).map_err(fail)?)) } else { Some(Box::new(iso9660::Iso::mount(Box::new(Disks), dev, block::cd::session(dev)).map_err(fail)?)) }
+        } else { None };
     let (be, name, ro, root, label) = if let Some(r) = reader {
         let name = r.name();
         let (d, root) = diskroot::open(id, Box::new(ReadOnly::new(dev, r))).map_err(fail)?;
@@ -189,6 +213,10 @@ pub fn automount(dev: usize) {
         String::from_utf8_lossy(&l[..l.iter().position(|&c| c == 0).unwrap_or(16)]).trim().to_string()
     } else if &head[3..11] == b"EXFAT   " {
         String::new() // named after the volume label once mounted (below)
+    } else if let Some(t) = if fat_like(&head) { None } else { disc(dev) } {
+        // (the system's own image is not a disc somebody put in)
+        if t == "iso9660" && (!block::name(dev).starts_with("sr") || own_image(dev)) { return; }
+        if t == "udf" { udf::Udf::mount(Box::new(Disks), dev).map_or(String::new(), |f| f.label().to_string()) } else { iso9660::Iso::mount(Box::new(Disks), dev, block::cd::session(dev)).map_or(String::new(), |f| f.label().to_string()) }
     } else if le16(&head, 11).is_power_of_two() && le16(&head, 11) >= 512 && head[13] != 0 {
         let off = if le16(&head, 22) == 0 { 71 } else { 43 };
         let l = core::str::from_utf8(&head[off..off + 11]).unwrap_or("").trim().to_string();
@@ -200,7 +228,7 @@ pub fn automount(dev: usize) {
     while super::vfs::is_mountpoint(&target) { k += 1; target = format!("/media/{}_{}", base, k); }
     if super::vfs::mkdir_p(&target, 0o755, 0, 0).is_err() { return; }
     let source = format!("/dev/{}", block::name(dev));
-    let opts = Opts { ro: false, uid: 0, gid: 0, fmask: 0, dmask: 0, sub: String::new() };
+    let opts = Opts { ro: block::read_only(dev), uid: 0, gid: 0, fmask: 0, dmask: 0, sub: String::new() };
     match mount(dev, &target, "", opts) {
         Ok((root, name, held)) => {
             // (not mounted: dropping it ends the volume)

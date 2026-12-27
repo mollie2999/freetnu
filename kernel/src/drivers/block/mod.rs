@@ -1,5 +1,5 @@
 //! Block device layer: whole disks from the AHCI (SATA SSD/HDD), NVMe, SDHCI
-//! (eMMC and SD cards), USB and VirtIO (virtio-blk, virtio-scsi) drivers plus
+//! (eMMC and SD cards), IDE, USB, SCSI and VirtIO (virtio-blk, virtio-scsi) drivers plus
 //! their GPT/MBR partitions, exposed as /dev/sdX[N], /dev/nvmeXnY[pN],
 //! /dev/mmcblkX[pN] and /dev/vdX[N].
 //! Reads are polled, those of file contents without the kernel lock
@@ -8,6 +8,7 @@
 //! devices (dm.rs) are put together from these.
 pub mod aes;
 pub mod ahci;
+pub mod cd;
 pub mod ide;
 mod ask;
 pub mod dm;
@@ -203,13 +204,14 @@ pub fn init() -> usize {
     crate::drivers::virtio::probe_disks();
     let n = DISKS.lock().len();
     for i in 0..n { crate::guard::run("partitions", || scan_partitions(i)); }
+    crate::guard::run("CD drive", cd::probe);
     n
 }
 
 /// What waits is handed over: the first part of `suspend`, while every controller answers.
 pub fn drain() { for d in disks() { d.e.lock().drain(); } }
 pub fn suspend() { for d in disks() { let mut d = d.e.lock(); d.drain(); d.dev.suspend(); } }
-pub fn resume(lost: bool) { for d in disks() { d.e.lock().dev.resume(lost); } }
+pub fn resume(lost: bool) { for d in disks() { d.e.lock().dev.resume(lost); } cd::resume(lost); }
 
 /// How a disk is named and numbered, as Linux does it: sdX (major 8, 16
 /// minors a disk), nvmeXn1 (major 259, 64 minors here), mmcblkX (major 179, 64
@@ -218,7 +220,8 @@ pub fn resume(lost: bool) { for d in disks() { d.e.lock().dev.resume(lost); } }
 /// free, most often 254 or 252; FreeTNU always uses 254.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Naming { Sd, Nvme, Vd, /// eMMC and SD cards
-    Mmc, /// a mapped device, by its number
+    Mmc, /// CDs and DVDs
+    Sr, /// a mapped device, by its number
     Dm(u32) }
 
 pub fn register(dev: Box<dyn Disk>, nvme: bool) { register_as(dev, if nvme { Naming::Nvme } else { Naming::Sd }); }
@@ -242,10 +245,10 @@ pub fn register_as(mut dev: Box<dyn Disk>, naming: Naming) -> usize {
     let live: Vec<String> = { let blks = BLKS.lock(); blks.iter().filter(|b| b.part == 0 && b.count != 0).map(|b| b.name.clone()).collect() };
     // sda..sdz, sdaa..sdzz (the same letters after "vd")
     let letters = |p: &str, k: usize| { let mut s = String::from(p); if k >= 26 { s.push((b'a' + ((k / 26 - 1) % 26) as u8) as char); } s.push((b'a' + (k % 26) as u8) as char); s };
-    let unit = |k: usize| match naming { Naming::Nvme => format!("nvme{}n1", k), Naming::Mmc => format!("mmcblk{}", k), Naming::Sd => letters("sd", k), Naming::Vd => letters("vd", k), Naming::Dm(_) => format!("dm-{}", k) };
+    let unit = |k: usize| match naming { Naming::Nvme => format!("nvme{}n1", k), Naming::Mmc => format!("mmcblk{}", k), Naming::Sr => format!("sr{}", k), Naming::Sd => letters("sd", k), Naming::Vd => letters("vd", k), Naming::Dm(_) => format!("dm-{}", k) };
     let k = if let Naming::Dm(k) = naming { k as usize } else { (0..).find(|&k| !live.contains(&unit(k))).unwrap_or(0) };
     let name = unit(k);
-    let (major, minor_base) = match naming { Naming::Nvme => (259, k as u32 * 64), Naming::Mmc => (179, k as u32 * 64), Naming::Sd => (8, k as u32 * 16), Naming::Vd => (254, k as u32 * 16), Naming::Dm(k) => (dm::MAJOR, k) };
+    let (major, minor_base) = match naming { Naming::Nvme => (259, k as u32 * 64), Naming::Mmc => (179, k as u32 * 64), Naming::Sr => (11, k as u32), Naming::Sd => (8, k as u32 * 16), Naming::Vd => (254, k as u32 * 16), Naming::Dm(k) => (dm::MAJOR, k) };
     let sz = dev.sectors() * dev.sector_size() as u64;
     if !matches!(naming, Naming::Dm(_)) { crate::klog!("{}: {} {} [{} sectors of {} bytes, {}]", name, dev.kind(), dev.model(), dev.sectors(), dev.sector_size(), human(sz)); }
     let idx = disks.len();
@@ -455,6 +458,7 @@ static WAITING: AtomicBool = AtomicBool::new(false);
 /// waits for them.
 pub fn start() {
     mmc::watch();
+    cd::watch();
     crate::kthread::spawn("disk", || loop {
         let me = &WAITING as *const _ as usize;
         if !WAITING.swap(false, Ordering::Relaxed) { crate::kthread::ksleep(me, 0, false); }
@@ -672,7 +676,7 @@ pub fn rdev(b: usize) -> u64 {
 
 pub fn rescan(b: usize) -> i64 {
     if dm::is(b) { return -22; } // (as Linux: kpartx is for these)
-    let Some(d) = BLKS.lock().get(b).filter(|x| x.part == 0).map(|x| x.disk) else { return -22 };
+    let Some(d) = BLKS.lock().get(b).filter(|x| x.part == 0 && x.major != 11).map(|x| x.disk) else { return -22 };
     scan_partitions(d);
     0
 }

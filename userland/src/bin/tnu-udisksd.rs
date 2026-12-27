@@ -70,6 +70,15 @@ fn probe(name: &str) -> (String, String, String) {
     let mut bt = vec![0u8; 4096];
     sys::lseek(fd as i32, 65536, 0);
     let nb = sys::read(fd as i32, &mut bt);
+    // a disc: its descriptors come after 32 KiB
+    let (mut iso, mut udf) = (None, false);
+    for i in 16..24i64 {
+        let mut d = vec![0u8; 2048];
+        sys::lseek(fd as i32, i * 2048, 0);
+        if sys::read(fd as i32, &mut d) != 2048 { break; }
+        if &d[1..4] == b"NSR" { udf = true; break; }
+        if &d[1..6] == b"CD001" { if d[0] == 1 { iso = Some(d); } } else if &d[1..6] != b"BEA01" { break; }
+    }
     sys::close(fd as i32);
     if n < 2048 { return Default::default(); }
     let txt = |x: &[u8]| String::from_utf8_lossy(&x[..x.iter().position(|&c| c == 0).unwrap_or(x.len())]).trim().to_string();
@@ -97,10 +106,13 @@ fn probe(name: &str) -> (String, String, String) {
         let sn = le32(&b, so);
         return (String::from("vfat"), l, format!("{:04X}-{:04X}", sn >> 16, sn & 0xffff));
     }
+    // (its label is where the volume is mounted: only the kernel reads UDF)
+    if let Some(d) = &iso { return (String::from(if udf { "udf" } else { "iso9660" }), txt(&d[40..72]), String::new()); }
+    if udf { return (String::from("udf"), String::new(), String::new()); }
     Default::default()
 }
 
-/// The USB disks and their partitions.
+/// The USB disks and their partitions, and discs.
 fn scan(old: &[Dev]) -> Vec<Dev> {
     let mounts = fs::read_to_string("/proc/mounts").unwrap_or_default();
     let mut out: Vec<Dev> = Vec::new();
@@ -111,7 +123,7 @@ fn scan(old: &[Dev]) -> Vec<Dev> {
         let f: Vec<&str> = l.split('\t').collect();
         if f.len() < 5 { continue; }
         let part = f[3] == "part";
-        if !part { disk = f[0].to_string(); usb = f[3] == "USB"; model = f[4].trim().to_string(); serial = f.get(7).map(|x| x.to_string()).unwrap_or_default(); }
+        if !part { disk = f[0].to_string(); usb = matches!(f[3], "USB" | "CD"); model = f[4].trim().to_string(); serial = f.get(7).map(|x| x.to_string()).unwrap_or_default(); }
         if !usb { continue; }
         let name = f[0].to_string();
         let dev = format!("/dev/{}", name);
@@ -126,7 +138,7 @@ fn scan(old: &[Dev]) -> Vec<Dev> {
             None => probe(&name),
         };
         // exFAT keeps its label in the root directory: the automount point is named after it
-        if fstype == "exfat" && label.is_empty() {
+        if matches!(fstype.as_str(), "exfat" | "udf") && label.is_empty() {
             if let Some(m) = ms.iter().find(|m| m.starts_with("/media/")) { label = m.trim_start_matches("/media/").to_string(); }
         }
         let num = if part { name.trim_start_matches(disk.as_str()).trim_start_matches('p').parse().unwrap_or(0) } else { 0 };
@@ -149,15 +161,16 @@ fn has_parts(devs: &[Dev], d: &Dev) -> bool { d.part == 0 && devs.iter().any(|x|
 fn drive_props(devs: &[Dev], d: &Dev) -> Vec<(&'static str, Val)> {
     let (vendor, model) = match d.model.split_once(' ') { Some((v, m)) => (v.to_string(), m.to_string()), None => (String::new(), d.model.clone()) };
     let _ = devs;
+    let cd = d.disk.starts_with("sr");
     vec![
         ("Vendor", s(&vendor)), ("Model", s(&model)), ("Revision", s("")), ("Serial", s(&d.serial)), ("WWN", s("")),
-        ("Id", s(&format!("usb-{}", d.name))), ("Configuration", asv(Vec::new())), ("Media", s("thumb")),
-        ("MediaCompatibility", as_(&["thumb"])), ("MediaRemovable", Val::B(false)), ("MediaAvailable", Val::B(true)),
+        ("Id", s(&format!("usb-{}", d.name))), ("Configuration", asv(Vec::new())), ("Media", s(if cd { "optical" } else { "thumb" })),
+        ("MediaCompatibility", as_(if cd { &["optical_cd", "optical_dvd"] } else { &["thumb"] })), ("MediaRemovable", Val::B(cd)), ("MediaAvailable", Val::B(true)),
         ("MediaChangeDetected", Val::B(true)), ("Size", Val::T(d.size)), ("TimeDetected", Val::T(0)), ("TimeMediaDetected", Val::T(0)),
-        ("Optical", Val::B(false)), ("OpticalBlank", Val::B(false)), ("OpticalNumTracks", Val::U(0)), ("OpticalNumAudioTracks", Val::U(0)),
+        ("Optical", Val::B(cd)), ("OpticalBlank", Val::B(false)), ("OpticalNumTracks", Val::U(0)), ("OpticalNumAudioTracks", Val::U(0)),
         ("OpticalNumDataTracks", Val::U(0)), ("OpticalNumSessions", Val::U(0)), ("RotationRate", Val::I(0)),
-        ("ConnectionBus", s("usb")), ("Seat", s("seat0")), ("Removable", Val::B(true)), ("Ejectable", Val::B(true)),
-        ("SortKey", s(&format!("01hotplug/{}", d.name))), ("CanPowerOff", Val::B(true)), ("SiblingId", s("")),
+        ("ConnectionBus", s(if cd { "" } else { "usb" })), ("Seat", s("seat0")), ("Removable", Val::B(true)), ("Ejectable", Val::B(true)),
+        ("SortKey", s(&format!("01hotplug/{}", d.name))), ("CanPowerOff", Val::B(!cd)), ("SiblingId", s("")),
     ]
 }
 
@@ -168,7 +181,7 @@ fn block_ifaces(devs: &[Dev], d: &Dev) -> Vec<(&'static str, Vec<(&'static str, 
     let mut v = vec![(I_BLOCK, vec![
         ("Device", cstr_ay(&dev)), ("PreferredDevice", cstr_ay(&dev)), ("Symlinks", aay(&[])),
         ("DeviceNumber", Val::T(0)), ("Id", s(&if d.uuid.is_empty() { String::new() } else { format!("by-uuid-{}", d.uuid) })),
-        ("Size", Val::T(d.size)), ("ReadOnly", Val::B(false)), ("Drive", o(&d.drive())),
+        ("Size", Val::T(d.size)), ("ReadOnly", Val::B(d.disk.starts_with("sr"))), ("Drive", o(&d.drive())),
         ("MDRaid", o("/")), ("MDRaidMember", o("/")), ("IdUsage", s(usage)), ("IdType", s(&d.fstype)),
         ("IdVersion", s(match d.fstype.as_str() { "vfat" => "FAT32", "exfat" => "1.0", _ => "" })),
         ("IdLabel", s(&d.label)), ("IdUUID", s(&d.uuid)),
@@ -195,7 +208,7 @@ fn block_ifaces(devs: &[Dev], d: &Dev) -> Vec<(&'static str, Vec<(&'static str, 
 }
 
 fn mgr_props() -> Vec<(&'static str, Val)> {
-    vec![("Version", s("2.10.1")), ("SupportedFilesystems", as_(&["vfat", "exfat", "ext2", "ext3", "ext4", "ntfs", "xfs", "btrfs"])),
+    vec![("Version", s("2.10.1")), ("SupportedFilesystems", as_(&["vfat", "exfat", "ext2", "ext3", "ext4", "ntfs", "xfs", "btrfs", "iso9660", "udf"])),
         ("SupportedEncryptionTypes", as_(&[])), ("DefaultEncryptionType", s(""))]
 }
 
@@ -254,6 +267,12 @@ fn unmount_all(d: &Dev) -> Result<(), String> {
     Ok(())
 }
 
+/// The tray opens.
+fn eject(disk: &str) {
+    let fd = sys::open(&format!("/dev/{}", disk), sys::O_RDONLY, 0);
+    if fd >= 0 { sys::ioctl(fd as i32, 0x5309, 0); sys::close(fd as i32); }
+}
+
 fn mount(bus: &mut Bus, d: &Dev, sender: &str) -> Result<String, String> {
     if let Some(m) = d.mounts.first() { return Err(format!("already mounted at {}", m)); }
     let base: String = if d.label.is_empty() { d.name.clone() } else { d.label.chars().map(|c| if c == '/' || c.is_control() { '_' } else { c }).collect() };
@@ -263,7 +282,7 @@ fn mount(bus: &mut Bus, d: &Dev, sender: &str) -> Result<String, String> {
     fs::mkdir_p(&target, 0o755).map_err(|e| format!("{}: {}", target, sys::strerror(e)))?;
     let uid = bus.uid_of(sender).unwrap_or(0);
     let data = if matches!(d.fstype.as_str(), "vfat" | "exfat") { format!("uid={},gid={},fmask=0022,dmask=0022", uid, uid) } else { String::new() };
-    let r = sys::mount_data(&format!("/dev/{}", d.name), &target, "", 0, &data);
+    let r = sys::mount_data(&format!("/dev/{}", d.name), &target, "", d.disk.starts_with("sr") as u64, &data);
     if r < 0 { let _ = sys::rmdir(&target); return Err(format!("cannot mount /dev/{}: {}", d.name, sys::strerror(r))); }
     sys::klog(&format!("udisks: /dev/{} mounted on {}", d.name, target));
     Ok(target)
@@ -321,7 +340,7 @@ fn handle(bus: &mut Bus, st: &mut St, m: &Msg) -> bool {
             for d in &devs { if let Err(e) = unmount_all(d) { err = Some(e); break; } }
             match err {
                 Some(e) => bus.error(m, "org.freedesktop.UDisks2.Error.DeviceBusy", &e),
-                None => { sys::sync(); sys::klog(&format!("udisks: /dev/{} can be removed safely", devs[0].disk)); bus.reply(m, &[]); changed = true; }
+                None => { sys::sync(); if devs[0].disk.starts_with("sr") { eject(&devs[0].disk); } sys::klog(&format!("udisks: /dev/{} can be removed safely", devs[0].disk)); bus.reply(m, &[]); changed = true; }
             }
         }
         (I_BLOCK, "Rescan") => { bus.reply(m, &[]); changed = true; }

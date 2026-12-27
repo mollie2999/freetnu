@@ -1,4 +1,4 @@
-//! IDE: hard disks with the wide ribbon cable, and SATA disks behind a
+//! IDE: hard disks and CD drives with the wide ribbon cable, and SATA ones behind a
 //! controller that the firmware setup has put into "IDE" or "legacy" mode.
 //!
 //! Two channels with two drives each, one command at a time, polled. Data go
@@ -45,7 +45,10 @@ fn attach(d: &PciDevice) {
         let Some(mem) = pmm::low_alloc(1 + XFER / 4096, 16) else { return };
         let ch = Arc::new(Mutex::new(Channel { io, ctl, bm: if bm != 0 { bm + 8 * c } else { 0 }, mem, unit: 0xFF }));
         if !ch.lock().reset() { pmm::low_free(mem, 1 + XFER / 4096); continue; }
-        for unit in 0..2 { if let Some(dr) = Drive::find(&ch, unit) { register(Box::new(dr), false); } }
+        for unit in 0..2 {
+            if let Some(dr) = Drive::find(&ch, unit) { register(Box::new(dr), false); }
+            else if let Some(cd) = Cd::find(&ch, unit) { super::cd::add(Box::new(cd)); }
+        }
     }
 }
 
@@ -115,7 +118,99 @@ impl Channel {
             if s & (DF | ERR) != 0 { Err(s) } else { Ok(()) }
         }
     }
+    /// A packet, and its data word by word: how many bytes came.
+    fn packet(&mut self, unit: u8, cdb: &[u8; 12], into: &mut [u8], dma: bool, ms: u64) -> Result<usize, u8> {
+        if !self.idle(5000) { return Err(0xFF); }
+        self.select(unit, 0);
+        if !self.idle(5000) { return Err(0xFF); }
+        let (io, data, desc) = (self.io, self.mem, self.mem + XFER as u64);
+        // (that many bytes at once)
+        let most = into.len().clamp(2, 0xF000) as u16 & !1;
+        unsafe {
+            cpu::outb(io + 1, dma as u8); cpu::outb(io + 2, 0); cpu::outb(io + 4, most as u8); cpu::outb(io + 5, (most >> 8) as u8);
+            cpu::outb(io + 7, 0xA0);
+            for _ in 0..4 { self.status(); }
+            let ready = wait(|| { let s = self.status(); s & BSY == 0 && s & (DRQ | ERR) != 0 }, 3000);
+            if !ready || self.status() & DRQ == 0 { return Err(cpu::inb(io + 7)); }
+            if dma {
+                let t = phys_to_virt(desc) as *mut u32;
+                t.write_volatile(data as u32);
+                t.add(1).write_volatile(1 << 31 | into.len().next_multiple_of(2) as u32 & 0xFFFF);
+                cpu::dma_mb();
+                cpu::outb(self.bm, 0);
+                cpu::outl(self.bm + 4, desc as u32);
+                cpu::outb(self.bm + 2, cpu::inb(self.bm + 2) & 0x60 | 6);
+                cpu::outb(self.bm, 8);
+            }
+            for w in cdb.chunks_exact(2) { cpu::outw(io, u16::from_le_bytes([w[0], w[1]])); }
+            if dma { cpu::outb(self.bm, 9); }
+            for _ in 0..4 { self.status(); }
+            if dma {
+                let ended = wait(|| { let s = self.status(); s & (BSY | DRQ) == 0 || cpu::inb(self.bm + 2) & 2 != 0 }, ms);
+                wait(|| self.status() & BSY == 0, 100);
+                cpu::outb(self.bm, 0);
+                let (b, s) = (cpu::inb(self.bm + 2), cpu::inb(io + 7));
+                cpu::outb(self.bm + 2, b & 0x60 | 6);
+                if !ended || b & 2 != 0 || s & (BSY | DRQ | ERR) != 0 { return Err(s); }
+                into.copy_from_slice(&self.data(into.len())[..]);
+                return Ok(into.len());
+            }
+            let mut n = 0;
+            loop {
+                if !self.idle(ms) { return Err(0xFF); }
+                let s = cpu::inb(io + 7);
+                if s & (ERR | DF) != 0 { return Err(s); }
+                if s & DRQ == 0 { return Ok(n.min(into.len())); }
+                let k = u16::from_le_bytes([cpu::inb(io + 4), cpu::inb(io + 5)]) as usize;
+                for _ in 0..k.div_ceil(2) {
+                    let w = cpu::inw(io).to_le_bytes();
+                    for b in w { if n < into.len() { into[n] = b; } n += 1; }
+                }
+                for _ in 0..4 { self.status(); }
+            }
+        }
+    }
     fn data(&self, n: usize) -> &'static mut [u8] { unsafe { core::slice::from_raw_parts_mut(phys_to_virt(self.mem), n) } }
+}
+
+/// A CD or DVD drive.
+struct Cd { ch: Arc<Mutex<Channel>>, unit: u8, dma: bool }
+
+impl Cd {
+    fn find(ch: &Arc<Mutex<Channel>>, unit: u8) -> Option<Cd> {
+        if crate::cmdline_arg("nocd").is_some() { return None; }
+        let mut c = ch.lock();
+        c.select(unit, 0);
+        c.idle(3000);
+        // (its mark, which IDENTIFY DEVICE makes it write again)
+        if matches!(c.status(), 0x7F | 0xFF) { return None; }
+        let _ = c.command(unit, 0xEC, 0, 0, 512, false, false, false, 3000);
+        let mark = unsafe { (cpu::inb(c.io + 4), cpu::inb(c.io + 5)) };
+        if mark != (0x14, 0xEB) && mark != (0x69, 0x96) { return None; }
+        c.command(unit, 0xA1, 0, 0, 512, false, false, false, 3000).ok()?;
+        let id = c.data(512);
+        let w = |i: usize| u16::from_le_bytes([id[i * 2], id[i * 2 + 1]]);
+        // packets of 12 bytes, a CD drive, a DMA mode that is set
+        if w(0) & 0x3 != 0 || w(0) >> 8 & 0x1F != 5 { return None; }
+        let dma = c.bm != 0 && w(49) & 1 << 8 != 0 && w(62) & 1 << 15 == 0 && (w(63) >> 8 & 7 != 0 || w(53) & 4 != 0 && w(88) >> 8 != 0 || !matches!(w(76), 0 | 0xFFFF)) && crate::cmdline_arg("idepio").is_none();
+        Some(Cd { ch: ch.clone(), unit, dma })
+    }
+}
+
+impl super::cd::Packet for Cd {
+    fn packet(&mut self, cdb: &[u8; 12], into: &mut [u8], ms: u64) -> Result<usize, super::cd::Sense> {
+        use super::cd::{sense, SILENT};
+        let mut c = self.ch.lock();
+        // (only what is read from the disc: answers are of no fixed length)
+        let dma = self.dma && cdb[0] == 0x28 && into.len() <= XFER;
+        let s = match c.packet(self.unit, cdb, into, dma, ms) { Ok(n) => return Ok(n), Err(s) => s };
+        if s & (BSY | DRQ) != 0 { c.reset(); if dma { self.dma = false; crate::klog!("cd: DMA does not work, it goes on without"); } return Err(SILENT); }
+        let mut b = [0u8; 18];
+        match c.packet(self.unit, &[3, 0, 0, 0, 18, 0, 0, 0, 0, 0, 0, 0], &mut b, false, 3000) { Ok(_) => Err(sense(&b)), Err(_) => { c.reset(); Err(SILENT) } }
+    }
+    fn limit(&self) -> usize { XFER / 2 }
+    fn resume(&mut self, _lost: bool) { self.ch.lock().reset(); }
+    fn bus(&self) -> &'static str { "IDE" }
 }
 
 struct Drive { ch: Arc<Mutex<Channel>>, unit: u8, sectors: u64, ss: usize, big: bool, dma: bool, cache: bool, model: String, serial: String }
@@ -133,7 +228,7 @@ impl Drive {
             if cpu::inb(c.io + 2) != 0x55 || cpu::inb(c.io + 3) != 0xAA { return None; }
             s
         };
-        if (mid, high) == (0x14, 0xEB) || (mid, high) == (0x69, 0x96) { crate::klog!("ide: port {:#x}: a CD or DVD drive, which has no driver", c.io); return None; }
+        if (mid, high) == (0x14, 0xEB) || (mid, high) == (0x69, 0x96) { return None; }
         if c.command(unit, 0xEC, 0, 0, 512, false, false, false, 3000).is_err() { return None; }
         let id = c.data(512);
         let w = |i: usize| u16::from_le_bytes([id[i * 2], id[i * 2 + 1]]);

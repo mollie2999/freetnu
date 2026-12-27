@@ -1,0 +1,18 @@
+WAIT login:
+SEND root\n
+WAIT assword
+SEND freetnu\n
+WAIT #
+SEND ls /sys/block; lsblk; n=0; while [ $n -lt 15 ] && [ ! -e /media/FIRST/big.bin ]; do sleep 1; n=$((n+1)); done; mount | grep media; echo "sum $(md5sum < /media/FIRST/big.bin)"; ls /media/FIRST/dir; echo ONE"DONE"\n
+WAIT ONEDONE
+SEND D=$(mount | grep FIRST | cut -d' ' -f1); echo "drive $D"; blkid $D; eject $D; echo "eject $?"; sleep 5; ls /media $D; echo TWO"DONE"\n
+WAIT TWODONE
+MON @SECOND@
+SEND n=0; while [ $n -lt 20 ] && [ ! -e /media/SECOND/big.bin ]; do sleep 1; n=$((n+1)); done; mount | grep media; echo "sum $(md5sum < /media/SECOND/big.bin)"; echo THREE"DONE"\n
+WAIT THREEDONE
+SEND dmesg | grep -E "cd:|sr0|sr1|guard"; echo FOUR"DONE"\n
+WAIT FOURDONE
+MON @FORCE@
+SLEEP 7
+SEND ls /media; dmesg | tail -4; poweroff\n
+SLEEP 3

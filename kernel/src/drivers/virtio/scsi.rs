@@ -86,6 +86,30 @@ struct Ctrl {
     /// The write or flush nobody waits for, and the units where one failed.
     going: Option<Going>,
     failed: Vec<(u16, u16)>,
+    /// The units that are CD drives.
+    discs: Vec<(u16, u16)>,
+}
+
+/// A CD drive of the adapter.
+struct Cd { ctrl: Arc<Mutex<Ctrl>>, target: u16, lun: u16 }
+
+impl crate::drivers::block::cd::Packet for Cd {
+    fn packet(&mut self, cdb: &[u8; 12], into: &mut [u8], ms: u64) -> Result<usize, crate::drivers::block::cd::Sense> {
+        use crate::drivers::block::cd::{Sense, GONE, SILENT};
+        let mut c = self.ctrl.lock();
+        c.settle();
+        let n = into.len();
+        if n > XFER { return Err(SILENT); }
+        // (once: that the disc is another one is for whoever asked)
+        match c.exec(self.target, self.lun, cdb, if n == 0 { Dir::None } else { Dir::In(n) }, ms) {
+            Ok((GOOD, resid, _)) | Ok((CHECK_CONDITION, resid, (1, _, _))) => { let k = n - (resid as usize).min(n); into[..k].copy_from_slice(c.buf.slice(0, k)); Ok(k) }
+            Ok((CHECK_CONDITION, _, (k, a, q))) => Err(Sense(k, a, q)),
+            Err(Fail::NoTarget) => Err(GONE),
+            _ => Err(SILENT),
+        }
+    }
+    fn resume(&mut self, lost: bool) { let mut c = self.ctrl.lock(); if lost && !c.dead { c.again(); } }
+    fn bus(&self) -> &'static str { "virtio" }
 }
 #[derive(Clone, Copy)]
 struct Going { target: u16, lun: u16, cdb: [u8; 16], len: usize, dir: Dir, lba: u64, since: u64 }
@@ -124,7 +148,7 @@ fn attach(d: &PciDevice) -> Result<(), &'static str> {
     let hdr = Dma::new(4096).ok_or("out of memory")?;
     let buf = Dma::new(XFER).ok_or("out of memory")?;
     crate::klog!("vtscsi {}: {}, queue of {}{}, targets 0-{}", addr(d), dev.transport(), vq.size(), if dev.has(F_INDIRECT_DESC) { ", indirect descriptors" } else { "" }, max_target);
-    let ctrl = Arc::new(Mutex::new(Ctrl { dev, vq, hdr, buf, name: addr(d), cdb_size, sense_size, tag: 0, dead: false, going: None, failed: Vec::new() }));
+    let ctrl = Arc::new(Mutex::new(Ctrl { dev, vq, hdr, buf, name: addr(d), cdb_size, sense_size, tag: 0, dead: false, going: None, failed: Vec::new(), discs: Vec::new() }));
     let mut found = 0;
     for target in 0..=max_target.min(255) {
         let luns = { let mut c = ctrl.lock(); if c.dead { break; } c.report_luns(target, max_lun) };
@@ -137,6 +161,9 @@ fn attach(d: &PciDevice) -> Result<(), &'static str> {
             }
         }
     }
+    let discs = core::mem::take(&mut ctrl.lock().discs);
+    found += discs.len();
+    if crate::cmdline_arg("nocd").is_none() { for (target, lun) in discs { crate::drivers::block::cd::add(Box::new(Cd { ctrl: ctrl.clone(), target, lun })); } }
     if found == 0 { crate::klog!("vtscsi {}: no disks", addr(d)); }
     Ok(())
 }
@@ -304,7 +331,7 @@ impl Ctrl {
         // peripheral qualifier 0 (connected) and device type 0 (direct access)
         if b[0] >> 5 != 0 { return None; }
         if b[0] & 0x1F != 0 {
-            if b[0] & 0x1F == 5 { crate::klog!("{}: CD/DVD drive (not supported)", at); }
+            if b[0] & 0x1F == 5 { self.discs.push((target, lun)); }
             return None;
         }
         let model = ident(b[8..16].iter().map(|c| *c as char)) + " " + &ident(b[16..32].iter().map(|c| *c as char));

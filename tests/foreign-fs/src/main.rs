@@ -5,6 +5,8 @@ extern crate alloc;
  #[path = "../../../kernel/src/fs/btrfs.rs"] mod btrfs;
  #[path = "../../../kernel/src/fs/lzo.rs"] mod lzo;
 #[path = "../../../kernel/src/drivers/block/kdf.rs"] pub mod kdf;
+#[path = "../../../kernel/src/fs/iso9660.rs"] mod iso9660;
+#[path = "../../../kernel/src/fs/udf.rs"] mod udf;
 mod drivers { pub mod block { pub use crate::kdf; } }
 mod diskfs {
     pub type R<T> = Result<T, &'static str>;
@@ -29,6 +31,7 @@ impl reader::Source for Src {
     fn read(&self, d: usize, off: u64, b: &mut [u8]) -> bool { self.0[d].read_exact_at(b, off).is_ok() }
     fn all(&self) -> Vec<usize> { (0..self.0.len()).collect() }
     fn say(&self, t: &str) { println!("  says: {t}"); }
+    fn size(&self, d: usize) -> u64 { self.0[d].metadata().unwrap().len() }
 }
 fn md5(d: &[u8]) -> String { sum("md5", d) }
 fn sum(how: &str, d: &[u8]) -> String {
@@ -50,8 +53,52 @@ fn walk(f: &mut reader::ReadOnly, ino: u32, up: u32, path: &str, v: &mut Vec<Str
         if !path.ends_with("/MANIFEST") { v.push(format!("{:x} {} {} {} {} {} {path} {}", m.mode, m.uid, m.gid, m.links, m.size, m.mtime, sha(&d))); }
     } else { let d = f.read_dev(ino).unwrap(); let (a, b) = if t == 0o010000 { (0, 0) } else { (d >> 20, d & 0xfffff) }; v.push(format!("{:x} {} {} {} {a:x} {b:x} {path}", m.mode, m.uid, m.gid, m.links)); }
 }
+/// A disc and the directory it was made from: the same names, sizes, contents, links (and modes, times)?
+fn disc(f: &mut reader::ReadOnly, ino: u32, up: u32, dir: &std::path::Path, how: &str, n: &mut [usize; 2]) {
+    use std::os::unix::fs::MetadataExt;
+    let mut bad = |n: &mut [usize; 2], t: String| { n[1] += 1; if n[1] < 12 { println!("  {}: {t}", dir.display()); } };
+    if f.parent(ino).unwrap() != up { bad(n, "its parent is another".into()); }
+    let mut l = f.read_dir(ino).unwrap_or_else(|e| panic!("{}: {e}", dir.display())); l.sort();
+    let mut w: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect(); w.sort();
+    let have: Vec<_> = l.iter().map(|x| x.0.clone()).collect();
+    if have != w { bad(n, format!("names: {:?} instead of {:?}", have.iter().filter(|x| !w.contains(x)).take(4).collect::<Vec<_>>(), w.iter().filter(|x| !have.contains(x)).take(4).collect::<Vec<_>>())); }
+    for (name, i, t) in l {
+        let p = dir.join(&name); let Ok(h) = std::fs::symlink_metadata(&p) else { continue }; n[0] += 1;
+        let m = f.meta(i).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
+        if h.mode() as u16 >> 12 != m.mode >> 12 { bad(n, format!("{name}: type {:x} instead of {:x}", m.mode, h.mode())); continue; }
+        if t != match m.mode >> 12 { 8 => 1, 4 => 2, 10 => 7, 1 => 5, _ => 0 } { bad(n, format!("{name}: listed as {t}")); }
+        if how == "rock" && (h.mode() as u16 != m.mode && h.mode() & 0o170000 != 0o120000 || h.uid() != m.uid) { bad(n, format!("{name}: mode {:o} uid {} instead of {:o} {}", m.mode, m.uid, h.mode(), h.uid())); }
+        if how != "plain" && h.mtime() as u64 != m.mtime && m.mode >> 12 == 8 { bad(n, format!("{name}: time {} instead of {}", m.mtime, h.mtime())); }
+        match m.mode >> 12 {
+            4 => disc(f, i, ino, &p, how, n),
+            10 => { let (a, b) = (f.read_link(i).unwrap(), std::fs::read_link(&p).unwrap()); if a != b.to_str().unwrap() { bad(n, format!("{name}: link to {a:?} instead of {b:?}")); } }
+            8 => {
+                if h.len() != m.size { bad(n, format!("{name}: {} bytes instead of {}", m.size, h.len())); continue; }
+                let file = std::fs::File::open(&p).unwrap(); let (mut a, mut b) = (vec![0u8; 1 << 20], vec![0u8; 1 << 20]);
+                let mut o = 0u64; while o < m.size {
+                    let k = (m.size - o).min(1 << 20) as usize; file.read_exact_at(&mut b[..k], o).unwrap(); b[k..].fill(0);
+                    a.fill(0xAA); f.read_pages(i, o / 4096, &mut a).unwrap(); if a != b { bad(n, format!("{name}: other bytes from {o}")); break; }
+                    // the same from where they are said to be
+                    if k == 1 << 20 { if let Some(w) = f.where_is(i, o / 4096, 256) { let mut at = 0; for (_, off, len) in w { IMAGE.get().unwrap().read_exact_at(&mut a[at..at + len], off).unwrap(); at += len; } if at != k || a != b { bad(n, format!("{name}: elsewhere from {o}")); break; } } }
+                    o += k as u64; if m.size > 64 << 20 && o > 8 << 20 && o + (8 << 20) < m.size { o = (m.size - (8 << 20)) & !4095; }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+static IMAGE: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
 fn main() {
-    let a: Vec<String> = std::env::args().skip(1).collect(); let src = Src(a[1..].iter().map(|f| std::fs::File::open(f).unwrap()).collect());
+    let a: Vec<String> = std::env::args().skip(1).collect();
+    // iso|rock|joliet|plain|udf IMAGE DIR [FIRST-SECTOR]
+    if matches!(a[0].as_str(), "iso" | "rock" | "joliet" | "plain" | "udf") {
+        let src = || Box::new(Src(vec![std::fs::File::open(&a[1]).unwrap()])); let _ = IMAGE.set(std::fs::File::open(&a[1]).unwrap());
+        let fs: Box<dyn reader::Reader> = if a[0] == "udf" { assert!(udf::probe(&*src(), 0), "it is not known as UDF"); Box::new(udf::Udf::mount(src(), 0).unwrap_or_else(|e| panic!("{e}"))) }
+            else { let i = iso9660::Iso::mount(src(), 0, a.get(3).map_or(0, |n| n.parse().unwrap())).unwrap_or_else(|e| panic!("{e}")); assert_eq!(i.rock_ridge(), a[0] == "rock"); Box::new(i) };
+        let mut f = reader::ReadOnly::new(0, fs); let r = f.root(); let mut n = [0, 0]; let t = f.describe();
+        disc(&mut f, r, r, std::path::Path::new(&a[2]), &a[0], &mut n);
+        println!("  {t}: {} entries, {}", n[0], if n[1] == 0 { "all the same".into() } else { format!("{} DIFFERENT", n[1]) }); std::process::exit((n[1] != 0) as i32);
+    } let src = Src(a[1..].iter().map(|f| std::fs::File::open(f).unwrap()).collect());
     let fs: Box<dyn reader::Reader> = match a[0].as_str() { "xfs" => Box::new(xfs::Xfs::mount(Box::new(src), 0).unwrap_or_else(|e| panic!("{e}"))),
          t => Box::new(btrfs::Btrfs::mount(Box::new(src), 0, t.strip_prefix("btrfs").unwrap().trim_start_matches(':')).unwrap_or_else(|e| panic!("{e}"))),
         #[cfg(any())] _ => panic!() };

@@ -167,3 +167,30 @@ pub fn umount(a: &[String]) -> i32 {
     }
     st
 }
+
+/// eject [DEVICE|DIRECTORY]: the drive gives its disc back.
+pub fn eject(a: &[String]) -> i32 {
+    let o = crate::opts(a, "");
+    let mounts = fs::read_to_string("/proc/mounts").unwrap_or_default();
+    let of = |l: &str| -> Option<(String, String)> { let mut w = l.split_whitespace(); Some((String::from(w.next()?), w.next()?.replace("\\040", " "))) };
+    let on: Vec<(String, String)> = mounts.lines().filter_map(of).collect();
+    let dev = match o.rest.first() {
+        Some(d) => {
+            let d = d.trim_end_matches('/');
+            let d = if d == "cdrom" || d == "/dev/cdrom" || d == "/dev/dvd" { "/dev/sr0" } else { d };
+            on.iter().find(|m| m.1 == d).map(|m| m.0.clone()).unwrap_or_else(|| if d.starts_with('/') { String::from(d) } else { format!("/dev/{}", d) })
+        }
+        None => String::from("/dev/sr0"),
+    };
+    let fd = sys::open(&dev, sys::O_RDONLY | 0x800, 0);
+    if fd < 0 { eprintln!("eject: {}: {}", dev, if fd == -2 { "no disc is in the drive (or there is no drive)" } else { sys::strerror(fd) }); return 1; }
+    for (_, at) in on.iter().filter(|m| m.0 == dev).rev() {
+        let r = sys::umount(at);
+        if r < 0 { eprintln!("eject: {}: {}", at, sys::strerror(r)); sys::close(fd as i32); return 1; }
+        if at.starts_with("/media/") { let _ = sys::rmdir(at); }
+    }
+    let r = sys::ioctl(fd as i32, 0x5309, 0);
+    sys::close(fd as i32);
+    if r < 0 { eprintln!("eject: {}: {}", dev, sys::strerror(r)); return 1; }
+    0
+}

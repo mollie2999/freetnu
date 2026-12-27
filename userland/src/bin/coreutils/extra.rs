@@ -746,7 +746,11 @@ pub fn probe(d: &str) -> Vec<(&'static str, String)> {
         let l = text(&b[q + 4..q + 15]); if !l.is_empty() && l != "NO NAME" { tags.push(("LABEL", l)); }
         tags.push(("UUID", format!("{:02X}{:02X}-{:02X}{:02X}", b[q + 3], b[q + 2], b[q + 1], b[q]))); tags.push(("TYPE", String::from("vfat")));
     } else if &b[3..7] == b"NTFS" { tags.push(("UUID", b[0x48..0x50].iter().rev().map(|x| format!("{:02X}", x)).collect())); tags.push(("TYPE", String::from("ntfs")));
-    } else if n > 32774 && &b[0x8001..0x8006] == b"CD001" { tags.push(("LABEL", text(&b[0x8028..0x8048]))); tags.push(("TYPE", String::from("iso9660")));
+    } else if n > 32774 && matches!(&b[0x8001..0x8006], b"CD001" | b"BEA01") {
+        // (what both ISO 9660 and UDF describe is one volume)
+        let udf = (17..24).any(|i| &b[i * 2048 + 1..i * 2048 + 4] == b"NSR");
+        if &b[0x8001..0x8006] == b"CD001" { tags.push(("LABEL", text(&b[0x8028..0x8048]))); }
+        tags.push(("TYPE", String::from(if udf { "udf" } else { "iso9660" })));
     } else if &b[..4] == b"XFSB" || n > 66192 && &b[65600..65608] == b"_BHRfS_M" {
         let x = b[0] == b'X' && &b[..4] == b"XFSB";
         let l = text(if x { &b[108..120] } else { &b[65835..66091] }); if !l.is_empty() { tags.push(("LABEL", l.split('\0').next().unwrap_or("").to_string())); }

@@ -1399,7 +1399,7 @@ fn disks(mount: bool) {
     }
     let Some(pending) = PENDING_MSC.try_lock().map(|mut p| core::mem::take(&mut *p)) else { return };
     for (hc, id) in pending {
-        let mut info = None;
+        let (mut info, mut disc) = (None, None);
         {
             let mut hcs = HCS.lock();
             let Some(h) = hcs.get_mut(hc) else { continue };
@@ -1409,6 +1409,7 @@ fn disks(mount: bool) {
                 let mut model = String::new();
                 if h.scsi(mi, lun, &[0x12, 0, 0, 0, 36, 0], true, 36).is_ok() {
                     let d = unsafe { core::slice::from_raw_parts(phys_to_virt(h.mscs[mi].data), 36) };
+                    if d[0] & 0x1F == 5 { disc = Some(lun); break; }
                     if d[0] & 0x1F != 0 && d[0] & 0x1F != 0x0E { continue; } // not a direct-access device
                     model = alloc::format!("{} {}", core::str::from_utf8(&d[8..16]).unwrap_or("").trim(), core::str::from_utf8(&d[16..32]).unwrap_or("").trim());
                 }
@@ -1438,6 +1439,10 @@ fn disks(mount: bool) {
                 break;
             }
         }
+        if let Some(lun) = disc {
+            if crate::cmdline_arg("nocd").is_none() { crate::drivers::block::cd::add(Box::new(UsbCd { hc, id, lun })); }
+            continue;
+        }
         match info {
             Some((lun, sectors, bs, model, serial, big)) => {
                 crate::drivers::block::register(Box::new(UsbDisk { hc, id, lun, sectors, bs, model, serial, big, going: None, failed: false, no_cache: false }), false);
@@ -1458,6 +1463,23 @@ fn disks(mount: bool) {
 }
 
 fn drop_wait(ms: u64) { let t = pit::uptime_us(); while pit::uptime_us() - t < ms * 1000 { core::hint::spin_loop(); } }
+
+/// A CD or DVD drive.
+struct UsbCd { hc: usize, id: u32, lun: u8 }
+impl crate::drivers::block::cd::Packet for UsbCd {
+    fn packet(&mut self, cdb: &[u8; 12], into: &mut [u8], _ms: u64) -> Result<usize, crate::drivers::block::cd::Sense> {
+        use crate::drivers::block::cd::{sense, GONE, SILENT};
+        let mut hcs = HCS.lock();
+        let h = hcs.get_mut(self.hc).ok_or(GONE)?;
+        let mi = h.mscs.iter().position(|m| m.id == self.id && !m.gone).ok_or(GONE)?;
+        if into.len() > MSC_BUF { return Err(SILENT); }
+        let at = |h: &Hc, n: usize| unsafe { core::slice::from_raw_parts(phys_to_virt(h.mscs[mi].data), n) };
+        if let Ok(n) = h.scsi(mi, self.lun, cdb, true, into.len()) { into[..n].copy_from_slice(at(h, n)); return Ok(n); }
+        if h.mscs[mi].gone { return Err(GONE); }
+        match h.scsi(mi, self.lun, &[3, 0, 0, 0, 18, 0, 0, 0, 0, 0, 0, 0], true, 18) { Ok(n) => Err(sense(at(h, n))), Err(()) => Err(SILENT) }
+    }
+    fn bus(&self) -> &'static str { "USB" }
+}
 
 struct UsbDisk { hc: usize, id: u32, lun: u8, sectors: u64, bs: usize, model: String, serial: String, big: bool,
     /// What `Msc::job` does: a write (block, bytes), or a flush of no bytes.

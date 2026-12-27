@@ -45,7 +45,7 @@ const UTILS: &[(&str, Util)] = &[
     ("tr", tr), ("true", |_| 0), ("tty", |_| { match sys::readlink("/proc/self/fd/0") { Ok(p) if p.starts_with("/dev/") => { println!("{}", if p == "/dev/console" { "/dev/tty1" } else { &p }); 0 } _ => { println!("not a tty"); 1 } } }), ("umount", mount::umount),
     ("uname", uname), ("uniq", uniq), ("uptime", uptime), ("users", whoami), ("watch", watch), ("wc", wc),
     ("which", which), ("who", who), ("whoami", whoami), ("xargs", xargs), ("xxd", compare::xxd), ("yes", yes),
-    ("gzip", extra::gzip), ("gunzip", extra::gzip), ("zcat", extra::gzip), ("setsid", extra::setsid), ("flock", extra::flock), ("chroot", extra::chroot), ("pidof", extra::pidof), ("renice", extra::renice), ("taskset", extra::taskset), ("ionice", extra::ionice), ("chrt", extra::ionice), ("stdbuf", extra::ionice), ("getent", extra::getent), ("getopt", extra::getopt), ("chgrp", files::chown), ("mknod", extra::mknod), ("link", extra::link), ("unlink", extra::unlink), ("mountpoint", extra::mountpoint), ("findmnt", extra::findmnt), ("shuf", extra::shuf), ("fmt", extra::fmt), ("join", extra::join), ("column", extra::column), ("factor", extra::factor), ("numfmt", extra::numfmt), ("tsort", extra::tsort), ("base32", extra::base32), ("dir", extra::dir), ("vdir", extra::dir), ("lscpu", extra::lscpu), ("lsmod", extra::lsmod), ("blkid", extra::blkid), ("vmstat", extra::vmstat), ("logger", extra::logger), ("hwclock", extra::hwclock), ("chvt", extra::chvt), ("locale", extra::locale), ("tput", extra::tput), ("wget", extra::wget), ("ip", extra::ip), ("ss", extra::ss),
+    ("gzip", extra::gzip), ("gunzip", extra::gzip), ("zcat", extra::gzip), ("setsid", extra::setsid), ("flock", extra::flock), ("chroot", extra::chroot), ("pidof", extra::pidof), ("renice", extra::renice), ("taskset", extra::taskset), ("ionice", extra::ionice), ("chrt", extra::ionice), ("stdbuf", extra::ionice), ("getent", extra::getent), ("getopt", extra::getopt), ("chgrp", files::chown), ("mknod", extra::mknod), ("link", extra::link), ("unlink", extra::unlink), ("eject", mount::eject), ("mountpoint", extra::mountpoint), ("findmnt", extra::findmnt), ("shuf", extra::shuf), ("fmt", extra::fmt), ("join", extra::join), ("column", extra::column), ("factor", extra::factor), ("numfmt", extra::numfmt), ("tsort", extra::tsort), ("base32", extra::base32), ("dir", extra::dir), ("vdir", extra::dir), ("lscpu", extra::lscpu), ("lsmod", extra::lsmod), ("blkid", extra::blkid), ("vmstat", extra::vmstat), ("logger", extra::logger), ("hwclock", extra::hwclock), ("chvt", extra::chvt), ("locale", extra::locale), ("tput", extra::tput), ("wget", extra::wget), ("ip", extra::ip), ("ss", extra::ss),
     ("man", tnu::man::man), ("apropos", tnu::man::apropos), ("whatis", tnu::man::whatis),
 ];
 
@@ -736,7 +736,7 @@ fn lsblk(a: &[String]) -> i32 {
     if list.is_empty() { println!("{:<12} {:>8} {:>2} {:<5} {:<7} {:<24} {}", "ram0", size(sys::sysinfo().total_kb * 1024), 0, "ram", "tmpfs", "", "/"); return 0; }
     let rows: Vec<Vec<String>> = list.lines().map(|l| l.split('\t').map(String::from).collect::<Vec<String>>()).filter(|f| f.len() >= 5).collect();
     let mut usb_disks: Vec<String> = Vec::new();
-    for f in &rows { if f[3] == "USB" { usb_disks.push(f[0].clone()); } }
+    for f in &rows { if matches!(f[3].as_str(), "USB" | "CD") { usb_disks.push(f[0].clone()); } }
     for (k, f) in rows.iter().enumerate() {
         if !o.rest.is_empty() && !o.rest.iter().any(|d| { let d = d.trim_start_matches("/dev/"); f[0].starts_with(d) }) { continue; }
         let part = f[3] == "part";
@@ -748,7 +748,7 @@ fn lsblk(a: &[String]) -> i32 {
         println!("{:<12} {:>8} {:>2} {:<5} {:<7} {:<24} {}", name, size(f[1].parse().unwrap_or(0)), rm as u8, if part { "part" } else if f[3] == "dm" {
             let id = fs::read_to_string(&format!("/sys/block/{}/dm/uuid", f[0])).unwrap_or_default();
             if id.starts_with("CRYPT-") { "crypt" } else if id.starts_with("LVM-") { "lvm" } else { "dm" }
-        } else { "disk" }, fst, label, mp_of(&f[0]));
+        } else if f[3] == "CD" { "rom" } else { "disk" }, fst, label, mp_of(&f[0]));
     }
     0
 }
@@ -762,6 +762,7 @@ fn fstype(dev: &str) -> String {
     let mut iso = vec![0u8; 8];
     sys::lseek(fd as i32, 0x8001, 0);
     let ni = sys::read(fd as i32, &mut iso);
+    let udf = (17..24i64).any(|i| { let mut d = [0u8; 6]; sys::lseek(fd as i32, i * 2048, 0); sys::read(fd as i32, &mut d) == 6 && &d[1..4] == b"NSR" });
     let mut bt = [0u8; 8];
     sys::lseek(fd as i32, 0x10040, 0);
     let nb = sys::read(fd as i32, &mut bt);
@@ -782,6 +783,7 @@ fn fstype(dev: &str) -> String {
     if &b[512..520] == b"LABELONE" { return String::from("LVM2_member"); }
     if &b[0..4] == b"FTRI" || &b[0..8] == b"FREETNU\0" { return String::from("tnuroot"); }
     if nb == 8 && &bt == b"_BHRfS_M" { return String::from("btrfs"); }
+    if udf && ni == 8 && matches!(&iso[..5], b"CD001" | b"BEA01") { return String::from("udf"); }
     if ni == 8 && &iso[..5] == b"CD001" { return String::from("iso9660"); }
     if le16(510) == 0xAA55 && &b[512..520] == b"EFI PART" { return String::new(); }
     String::new()

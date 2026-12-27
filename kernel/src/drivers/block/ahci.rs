@@ -1,4 +1,4 @@
-//! AHCI SATA driver (SSDs and hard disks). One command slot per port,
+//! AHCI SATA driver (SSDs, hard disks; CD drives, for cd.rs). One command slot per port,
 //! polled, with a 64 KiB bounce buffer; every wait is bounded.
 use super::{register, Disk};
 use crate::arch::pit;
@@ -21,6 +21,9 @@ pub struct AhciPort {
     model: String,
     serial: String,
     lba48: bool,
+    /// it takes packets; and wants to be told which way the data go
+    cd: bool,
+    way: bool,
     /// The slot is taken by a command that nobody waits for: its number, its
     /// first sector and since when.
     going: Option<(u8, u64, u64)>,
@@ -79,7 +82,8 @@ unsafe fn attach(d: &PciDevice) {
     for p in 0..32u64 {
         if pi & (1 << p) == 0 { continue; }
         let port = hba + 0x100 + p * 0x80;
-        if let Some(ap) = AhciPort::init(port, cap) { register(Box::new(ap), false); }
+        let Some(ap) = AhciPort::init(port, cap) else { continue };
+        if ap.cd { super::cd::add(Box::new(ap)); } else { register(Box::new(ap), false); }
     }
 }
 
@@ -99,7 +103,9 @@ impl AhciPort {
             if r32(port + 0x28) & 0xF != 3 { return None; }
         }
         let sig = r32(port + 0x24);
-        if sig == 0xEB14_0101 || sig == 0xC33C_0101 || sig == 0x9669_0101 { return None; } // ATAPI, SEMB, port multiplier
+        if sig == 0xC33C_0101 || sig == 0x9669_0101 { return None; } // SEMB, port multiplier
+        let cd = sig == 0xEB14_0101;
+        if cd && crate::cmdline_arg("nocd").is_some() { return None; }
         // stop the command engine
         w32(port + 0x18, r32(port + 0x18) & !1);
         if !wait(|| r32(port + 0x18) & (1 << 15) == 0, 500) { return None; }
@@ -117,12 +123,12 @@ impl AhciPort {
         w32(port + 0x30, 0xFFFF_FFFF); // clear SERR
         w32(port + 0x10, 0xFFFF_FFFF); // clear IS
         w32(port + 0x14, 0);
-        w32(port + 0x18, r32(port + 0x18) | (1 << 4));
+        w32(port + 0x18, r32(port + 0x18) & !(1 << 24) | (1 << 4) | (cd as u32) << 24);
         w32(port + 0x18, r32(port + 0x18) | 1);
         // wait for BSY/DRQ to clear
         wait(|| r32(port + 0x20) & 0x88 == 0, 1000);
-        let mut ap = AhciPort { port, hba: port & !0xFFF, clb, _fis: fis, tbl, buf, sectors: 0, ss: 512, model: String::new(), serial: String::new(), lba48: true, going: None, failed: false, bad: None };
-        if !ap.cmd(0xEC, 0, 0, 512, false) { return None; }
+        let mut ap = AhciPort { port, hba: port & !0xFFF, clb, _fis: fis, tbl, buf, sectors: 0, ss: 512, model: String::new(), serial: String::new(), lba48: true, cd, way: false, going: None, failed: false, bad: None };
+        if !ap.cmd(if cd { 0xA1 } else { 0xEC }, 0, 0, 512, false) { return None; }
         let id = ap.buf.slice(0, 512);
         let w = |i: usize| u16::from_le_bytes([id[i * 2], id[i * 2 + 1]]);
         let mut model = String::new();
@@ -130,6 +136,7 @@ impl AhciPort {
         ap.model = String::from(model.trim());
         // words 10-19, two characters per word, high byte first
         ap.serial = super::ident((10..20).flat_map(|i| { let v = w(i); [(v >> 8) as u8 as char, v as u8 as char] }));
+        if cd { ap.way = w(62) & 1 << 15 != 0; return Some(ap); }
         ap.lba48 = w(83) & (1 << 10) != 0;
         ap.sectors = if ap.lba48 { w(100) as u64 | (w(101) as u64) << 16 | (w(102) as u64) << 32 | (w(103) as u64) << 48 } else { w(60) as u64 | (w(61) as u64) << 16 };
         if w(106) & 0xC000 == 0x4000 && w(106) & (1 << 12) != 0 {
@@ -210,7 +217,7 @@ impl AhciPort {
             w32(port + 0x00, self.clb.phys as u32); w32(port + 0x04, (self.clb.phys >> 32) as u32);
             w32(port + 0x08, self._fis.phys as u32); w32(port + 0x0C, (self._fis.phys >> 32) as u32);
             // power, spin up, link active
-            w32(port + 0x18, r32(port + 0x18) & !(0xF << 28) | 2 | 4 | 1 << 28 | 1 << 4);
+            w32(port + 0x18, r32(port + 0x18) & !(0xF << 28 | 1 << 24) | 2 | 4 | 1 << 28 | 1 << 4 | (self.cd as u32) << 24);
             if !wait(|| r32(port + 0x28) & 0xF == 3, 1000) {
                 w32(port + 0x2C, r32(port + 0x2C) & !0xF | 1);
                 pit::udelay(2000);
@@ -224,7 +231,7 @@ impl AhciPort {
             wait(|| r32(port + 0x20) & 0x88 == 0, 15_000);
             w32(port + 0x18, r32(port + 0x18) | 1);
         }
-        if !self.cmd(0xEC, 0, 0, 512, false) { crate::klog!("ahci: {} does not come back", self.model); }
+        if !self.cmd(if self.cd { 0xA1 } else { 0xEC }, 0, 0, 512, false) { crate::klog!("ahci: {} does not come back", self.model); }
     }
 
     fn recover(&mut self) {
@@ -236,6 +243,56 @@ impl AhciPort {
             w32(p + 0x10, 0xFFFF_FFFF);
             w32(p + 0x18, r32(p + 0x18) | 1);
         }
+    }
+}
+
+impl super::cd::Packet for AhciPort {
+    fn packet(&mut self, cdb: &[u8; 12], into: &mut [u8], ms: u64) -> Result<usize, super::cd::Sense> {
+        use super::cd::{sense, GONE, SILENT};
+        unsafe {
+            if r32(self.port + 0x28) & 0xF != 3 { return Err(GONE); }
+            if self.raw(cdb, into.len(), ms) {
+                let n = (*self.clb.at::<u32>(0).add(1) as usize).min(into.len());
+                into[..n].copy_from_slice(self.buf.slice(0, n));
+                return Ok(n);
+            }
+        }
+        // (what was wrong; that was the question already: no answer)
+        if cdb[0] == 3 || !unsafe { self.raw(&[3, 0, 0, 0, 18, 0, 0, 0, 0, 0, 0, 0], 18, 3000) } { return Err(SILENT); }
+        Err(sense(self.buf.slice(0, 18)))
+    }
+    fn limit(&self) -> usize { XFER }
+    fn resume(&mut self, lost: bool) { if lost { self.again(); } }
+    fn bus(&self) -> &'static str { "SATA" }
+}
+
+impl AhciPort {
+    /// A packet and its data (in the buffer). Nothing is said about a fault:
+    /// a drive without a disc has one every time it is asked.
+    unsafe fn raw(&mut self, cdb: &[u8; 12], bytes: usize, ms: u64) -> bool {
+        let (p, t) = (self.port, self.tbl.virt);
+        if bytes > XFER || !wait(|| r32(p + 0x20) & 0x88 == 0, 2000) { return false; }
+        core::ptr::write_bytes(t, 0, 0x90);
+        *t = 0x27; *t.add(1) = 0x80; *t.add(2) = 0xA0;
+        // by DMA (from the drive), or none at all
+        *t.add(3) = if bytes > 0 { 1 | (self.way as u8) << 2 } else { 0 };
+        core::ptr::copy_nonoverlapping(cdb.as_ptr(), t.add(0x40), 12);
+        let prd = t.add(0x80) as *mut u32;
+        *prd = self.buf.phys as u32; *prd.add(1) = (self.buf.phys >> 32) as u32;
+        // (an even number, and the drive may give less)
+        *prd.add(3) = (bytes.next_multiple_of(2) as u32).wrapping_sub(1) & 0x3F_FFFF;
+        let hdr = self.clb.at::<u32>(0);
+        *hdr = 5 | 1 << 5 | ((bytes > 0) as u32) << 16;
+        *hdr.add(1) = 0;
+        crate::arch::cpu::dma_mb();
+        w32(p + 0x10, 0xFFFF_FFFF);
+        w32(p + 0x38, 1);
+        let ok = wait(|| self.ended(), ms);
+        if ok && r32(p + 0x20) & 1 == 0 && r32(p + 0x10) & (1 << 30) == 0 { return true; }
+        self.recover();
+        // (it still has the command: the line is reset)
+        if r32(p + 0x20) & 0x88 != 0 { self.again(); }
+        false
     }
 }
 
