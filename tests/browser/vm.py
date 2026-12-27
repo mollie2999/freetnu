@@ -51,8 +51,9 @@ class Machine:
     def say(self, t): self.s.sendall(t.encode())
     def run(self, cmd, secs=30):
         """Runs a command at the prompt and gives back what it said."""
-        m = f"ZZ{random.randrange(10**6)}Q"; self.say(cmd + (" " if cmd.rstrip().endswith("&") else "; ") + f'echo {m}""=$?\n'); t, ok = self.until(lambda t: re.search(m + r"=\d+", t), secs)
-        t = re.sub(r"^.*?" + m + r'""=\$\?\n', "", t, count=1, flags=re.S); r = re.search(m + r"=(\d+)", t); self.status = int(r[1]) if r else 124
+        m = f"ZZ{random.randrange(10**6)}Q"; self.say(f'echo B""{m}; ' + cmd + (" " if cmd.rstrip().endswith("&") else "; ") + f'echo {m}""=$?\n'); t, ok = self.until(lambda t: re.search(m + r"=\d+", t), secs)
+        # (a slow machine shows the typed line two times: what counts begins after the word that the command says itself)
+        t = t[t.rfind("B" + m) + len(m) + 1:].lstrip("\n") if "B" + m in t else t; r = re.search(m + r"=(\d+)", t); self.status = int(r[1]) if r else 124
         return t[:r.start()] if r else t + f"\n[no answer after {secs} s]"
     # ---- hands
     def key(self, *k): self.ask("send-key", keys=[{"type": "qcode", "data": x} for x in k])

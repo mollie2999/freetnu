@@ -193,7 +193,7 @@ pub fn recv(n: &mut NetState, id: usize, buf: &mut [u8], flags: u32) -> Result<R
     let Some(d) = (if peek { so.rq.front().map(|d| Datagram { from: d.from, data: d.data.clone(), fds: Vec::new(), ifindex: d.ifindex, ttl: 0, dst: d.dst, unix: d.unix.clone() }) } else { so.rq.pop_front() }) else {
         if so.error != 0 { return Err(core::mem::take(&mut so.error)); }
         if so.stype != SOCK_DGRAM && so.peer.is_none() && !so.peer_closed { return Err(ENOTCONN); }
-        if so.peer_closed && so.stype != SOCK_DGRAM { return Ok(RecvResult { n: 0, from: None, fds: Vec::new(), truncated: false, pktinfo: None, hops: None, cred: None }); }
+        if (so.peer_closed || so.shut_rd) && so.stype != SOCK_DGRAM { return Ok(RecvResult { n: 0, from: None, fds: Vec::new(), truncated: false, pktinfo: None, hops: None, cred: None }); }
         return Err(EAGAIN);
     };
     if !peek { so.rq_bytes = so.rq_bytes.saturating_sub(d.data.len()); }
@@ -213,7 +213,7 @@ pub fn poll(n: &NetState, id: usize) -> u16 {
         _ => {}
     }
     if so.stype == SOCK_STREAM {
-        if so.stream.len() >= so.lowat || so.peer_closed || so.shut_rd { r |= POLLIN; }
+        if so.stream.len() >= so.lowat || so.peer_closed { r |= POLLIN; }
         if so.want != 0 && (so.stream.len() >= so.want || so.peer_closed || so.shut_rd || !so.unix_fds.is_empty()) { r |= crate::fs::file::POLL_ALL; }
         if so.peer_closed { r |= crate::fs::file::POLLRDHUP; }
         // half-closed by the peer: no hang-up while we can still answer
@@ -230,7 +230,7 @@ pub fn poll(n: &NetState, id: usize) -> u16 {
         if !so.peer.and_then(|p| n.sockets.get(&p)).is_some_and(|p| p.rq_bytes >= p.rcvbuf) { r |= POLLOUT; }
         if so.peer_closed && so.stype != SOCK_DGRAM { r |= POLLHUP | POLLIN; }
     }
-    r
+    r | super::socket::shut(so)
 }
 
 pub fn shutdown_write(n: &mut NetState, id: usize) {

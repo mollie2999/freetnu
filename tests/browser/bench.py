@@ -165,7 +165,9 @@ class Bench:
         """The browser is closed and started once more, with the same profile."""
         try: self.host.tell("win.setTimeout(() => Services.startup.quit(Ci.nsIAppStartup.eForceQuit), 300); return 1", 20)
         except queue.Empty: pass
-        time.sleep(6 * self.slow); self.start()
+        t0 = time.time(); time.sleep(1); gone = lambda: "no" in self.sh("pgrep -x firefox >/dev/null || echo no", 20).split()
+        while not gone() and time.time() - t0 < 90 * self.slow: time.sleep(.3)
+        self.table["quit"] = {"gone_ms": round((time.time() - t0) * 1000)}; print("quit", json.dumps(self.table["quit"]), flush=True); time.sleep(1); self.start(); print("start", json.dumps(self.table["start"]), flush=True)
     def trace(self, ms=250):
         """Which threads make which calls while a page is scrolled (x86 numbers): a quarter of a second of each name, from the kernel's log."""
         o = {}
