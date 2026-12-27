@@ -1005,13 +1005,14 @@ pub fn report() -> String {
         let _ = writeln!(s, "{}\nnow: {}, {} interrupts, {} reads, {} frames, {} repeated reads dropped, {} errors{}\n{}", head,
             if ACTIVE.load(Ordering::Relaxed) { "working" } else { "off" }, IRQS.load(Ordering::Relaxed), READS.load(Ordering::Relaxed), frames, dups, errors,
             if last.is_empty() { String::new() } else { format!(" (last: {})", last) }, fields);
-    } else if s.is_empty() && OTHERS.lock().is_empty() {
+    } else if s.is_empty() && OTHERS.lock().is_empty() && super::ps2pad::report().is_empty() {
         s.push_str("no HID-over-I2C device found (the ACPI namespace must be loaded: see /sys/firmware/acpi/aml)\n");
     }
     for o in OTHERS.lock().iter() {
         let c = o.counts.lock();
         let _ = writeln!(s, "\n{}now: {} interrupts, {} reads, {} reports{}", o.about.split_once("\n\n").map_or(&o.about[..], |x| x.0).trim_end().to_string() + "\n", o.irqs.load(Ordering::Relaxed), c.1, c.0, if c.2.is_empty() { String::new() } else { format!(" (last error: {})", c.2) });
     }
+    s.push_str(&super::ps2pad::report());
     s
 }
 

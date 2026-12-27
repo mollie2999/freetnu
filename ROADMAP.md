@@ -166,7 +166,7 @@
 - [x] Read-only disks: `BLKROGET`, `EPERM` on write, `mount` falls back to
   read-only; `dd` reports read errors
 
-## Done (0.5.24, more devices of Linux's, two computers that did not start)
+## Done (0.6.0, more devices of Linux's, two computers that did not start)
 
 - [x] The firmware's memory map is mapped before it is read: a page fault at the
   start on an HP Spectre 13 (`tests/qemu/efimap/run.py` has such a firmware)

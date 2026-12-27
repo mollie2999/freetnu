@@ -35,6 +35,7 @@ pub mod gfxsysfs;
 pub mod aml;
 pub mod laptop;
 pub mod touchpad;
+pub mod ps2pad;
 pub mod sound;
 pub mod sof;
 pub mod power;

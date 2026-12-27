@@ -315,6 +315,7 @@ static MPKT: spin::Mutex<([u8; 4], usize)> = spin::Mutex::new(([0; 4], 0));
 static MWHEEL: AtomicBool = AtomicBool::new(false);
 
 fn mouse_byte(b: u8) {
+    if CLAIMED.load(Ordering::Relaxed) { super::ps2pad::byte(b); return; }
     let mut g = MPKT.lock();
     let (ref mut p, ref mut n) = *g;
     if *n == 0 && b & 0x08 == 0 { return; } // resync: bit 3 is always set in byte 0
@@ -342,15 +343,33 @@ fn aux_cmd(c: u8) -> Option<u8> {
     }
 }
 
+/// The controller has a second port, for mice.
+static AUX: AtomicBool = AtomicBool::new(false);
+/// It is a touchpad's, whose bytes go to ps2pad.rs.
+static CLAIMED: AtomicBool = AtomicBool::new(false);
+pub fn has_aux() -> bool { AUX.load(Ordering::Relaxed) }
+
+/// The second port with its clock on. False: there is none.
+unsafe fn aux_clock() -> bool {
+    wait_write(); outb(0x64, 0xA8); // enable port 2
+    wait_write(); outb(0x64, 0x20);
+    let cfg = if wait_read() { inb(0x60) } else { return false };
+    !(cfg & 0x20 != 0 && { wait_write(); outb(0x64, 0x20); wait_read() && inb(0x60) & 0x20 != 0 })
+}
+unsafe fn aux_irq() {
+    wait_write(); outb(0x64, 0x20);
+    let cfg = if wait_read() { inb(0x60) } else { 0x47 };
+    wait_write(); outb(0x64, 0x60);
+    wait_write(); outb(0x60, (cfg | 2) & !0x20); // IRQ12 on, aux clock on
+}
+
 /// Enable the PS/2 aux port (mouse / touchpad in PS/2 emulation) with the
 /// IntelliMouse wheel extension when available.
 pub fn init_mouse() -> bool {
     if !PRESENT.load(Ordering::Relaxed) || crate::cmdline_arg("nomouse").is_some() { return false; }
     unsafe {
-        wait_write(); outb(0x64, 0xA8); // enable port 2
-        wait_write(); outb(0x64, 0x20);
-        let cfg = if wait_read() { inb(0x60) } else { return false };
-        if cfg & 0x20 != 0 && { wait_write(); outb(0x64, 0x20); wait_read() && inb(0x60) & 0x20 != 0 } { return false; } // no aux clock
+        if !aux_clock() { return false; }
+        AUX.store(true, Ordering::Relaxed);
         if aux_cmd(0xF6) != Some(0xFA) { return false; }
         // IntelliMouse knock: sample rates 200, 100, 80 then read the ID
         for r in [200u8, 100, 80] { aux_cmd(0xF3); aux_cmd(r); }
@@ -359,13 +378,37 @@ pub fn init_mouse() -> bool {
         MWHEEL.store(id == 3, Ordering::Relaxed);
         aux_cmd(0xF3); aux_cmd(100);
         if aux_cmd(0xF4) != Some(0xFA) { return false; }
-        wait_write(); outb(0x64, 0x20);
-        let cfg = if wait_read() { inb(0x60) } else { 0x47 };
-        wait_write(); outb(0x64, 0x60);
-        wait_write(); outb(0x60, (cfg | 2) & !0x20); // IRQ12 on, aux clock on
+        aux_irq();
     }
     MOUSE.store(true, Ordering::Relaxed);
     true
+}
+
+/// Who has the second port: ps2pad.rs (`pad`), or the mouse driver here, which sets it
+/// up anew if there is something (`mouse`) or was at the start.
+pub fn aux_claim(pad: bool, mouse: bool) -> bool {
+    if !has_aux() { return false; }
+    let on = crate::arch::cpu::irq_save();
+    CLAIMED.store(pad, Ordering::Relaxed);
+    *MPKT.lock() = ([0; 4], 0);
+    if pad { unsafe { aux_clock(); aux_irq(); } } else if mouse || MOUSE.load(Ordering::Relaxed) { init_mouse(); }
+    crate::arch::cpu::irq_restore(on);
+    true
+}
+/// A byte to what hangs on the second port.
+pub fn aux_put(b: u8) -> bool {
+    let on = crate::arch::cpu::irq_save();
+    let ok = wait_write() && { unsafe { outb(0x64, 0xD4); } wait_write() };
+    if ok { unsafe { outb(0x60, b); } }
+    crate::arch::cpu::irq_restore(on);
+    ok
+}
+/// A byte from there that waits in the controller.
+pub fn aux_poll() -> Option<u8> {
+    let on = crate::arch::cpu::irq_save();
+    let r = unsafe { (inb(0x64) & 0x21 == 0x21).then(|| inb(0x60)) };
+    crate::arch::cpu::irq_restore(on);
+    r
 }
 
 fn emit(s: &[u8]) {
@@ -527,7 +570,7 @@ fn map_it(code: u8, shift: bool, altgr: bool) -> Option<&'static str> {
 /// After suspend to RAM: the controller and what hangs off it, as at boot.
 pub fn resume() {
     if PRESENT.load(Ordering::Relaxed) { init(); }
-    if MOUSE.load(Ordering::Relaxed) { init_mouse(); }
+    if CLAIMED.load(Ordering::Relaxed) { aux_claim(true, false); } else if MOUSE.load(Ordering::Relaxed) { init_mouse(); }
     *MPKT.lock() = ([0; 4], 0);
     { let mut l = LAMPS.lock(); l.step = 0; l.shown = 0xFF; }
 }

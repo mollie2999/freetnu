@@ -1,0 +1,33 @@
+# A touchpad on the PS/2 mouse port, simulated by QEMU with tests/qemu/devices/ps2-pad.patch:
+#   PS2_PAD=synaptics (or elantech) QEMU=.../qemu-system-x86_64 python3 tools/qemu_script.py ISO tests/qemu/ps2pad.txt
+# In the list of events: one finger (145), two (14d), three (14e), a click (110). Without
+# PS2_PAD it is a mouse, and there is no touchpad in the list.
+WAIT login:
+SEND root\n
+WAIT assword
+SEND freetnu\n
+WAIT #
+SEND cat /proc/driver/touchpad; grep -B1 -A9 -i "touchpad" /proc/bus/input/devices; ls /dev/input; dmesg | grep -iE "pms|pckbc|wsmouse|aux port"; echo A"A1"\n
+WAIT AA1
+SEND E=$(grep -A5 -i touchpad /proc/bus/input/devices | grep -o "event[0-9]*" | head -1); echo "node $E"; timeout 14 cat /dev/input/$E > /tmp/pad & sleep 1; echo A"A2"\n
+WAIT AA2
+MON mouse_move 10 5
+MON mouse_move 20 0
+MON mouse_move 20 0
+MON mouse_move 0 0 1
+MON mouse_button 4
+MON mouse_move 0 20
+MON mouse_move 0 20
+MON mouse_move 0 0 1
+MON mouse_button 0
+MON mouse_button 2
+MON mouse_move 15 0
+MON mouse_move 0 0 1
+MON mouse_button 0
+MON mouse_move 5 5
+MON mouse_button 1
+MON mouse_button 0
+MON mouse_move 0 0 1
+SEND sleep 13; echo; echo "events: type code value"; od -An -tu2 -w24 -v /tmp/pad | awk '{print $9, $10, $11}' | uniq -c; cat /proc/driver/touchpad | tail -2; echo A"A3"\n
+WAIT AA3
+MON quit
