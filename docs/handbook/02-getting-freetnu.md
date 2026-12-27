@@ -4,7 +4,7 @@
 
 - a PC with a 64-bit Intel or AMD processor (nearly all since 2006), with BIOS
   or UEFI; or a virtual machine on a computer with a 64-bit ARM processor, a Mac
-  for example ([how](../arm64.md));
+  for example ([how](https://github.com/tnuproject/freetnu/blob/main/docs/arm64.md));
 - memory as in the table of the [introduction](01-introduction.md#three-editions).
   The live system is held in memory; an installed one needs less;
 - a USB stick of 2 GB or more, or a virtual machine;

@@ -83,7 +83,7 @@ def markdown(text, pages):
     def link(m):
         t, u = m[1], m[2]
         f, _, frag = u.partition("#")
-        if f.endswith(".md"): u = re.sub(r"^\d+-|\.md$", "", f) + ".html" + (f"#{frag}" if frag else "")
+        if f.endswith(".md") and "://" not in f: u = re.sub(r"^\d+-|\.md$", "", f) + ".html" + (f"#{frag}" if frag else "")
         return f'<a href="{u}">{t}</a>'
     def inline(t):
         keep = []
@@ -168,7 +168,7 @@ def main():
     os.makedirs(f"{OUT}/img")
     shutil.copy(os.path.join(ROOT, "docs/screenshots/kde-installer.png"), f"{OUT}/img/")
     facts = {"VERSION": v, "DL": f"{REPO}/releases/download/v{v}", "REPO": REPO, "SITE": SITE, "FOOTER": FOOTER, "PACKAGES": packages(), "PAGES": str(manual()), "CHAPTERS": str(handbook()),
-             "SIZE_KDE": size(rel, "kde-desktop"), "SIZE_SERVER": size(rel, "server"), "SIZE_MINIMAL": size(rel, "minimal")}
+             "SIZE_KDE": size(rel, "x86_64-kde-desktop"), "SIZE_SERVER": size(rel, "x86_64-server"), "SIZE_MINIMAL": size(rel, "x86_64-minimal")}
     p = f"{OUT}/index.html"
     t = re.sub(r"@([A-Z_]+)@", lambda m: facts[m[1]], open(p, encoding="utf-8").read())
     open(p, "w", encoding="utf-8").write(t)

@@ -35,7 +35,7 @@
 <tr><td>Minimal</td><td>The text console, the package manager, Wi-Fi; build on it what you want</td><td class="num">@SIZE_MINIMAL@</td><td><a href="@DL@/FreeTNU-@VERSION@-x86_64-minimal.iso">minimal.iso</a></td></tr>
 </tbody></table>
 <p style="margin-top:18px"><a href="@DL@/SHA256SUMS">Checksums</a> · <a href="@REPO@/releases/tag/v@VERSION@">What is new</a> · <a href="@REPO@/releases">Older releases</a></p>
-<p class="dim">For 64-bit PCs with BIOS or UEFI. Every image starts a live system: you can look around before you install.</p></div>
+<p class="dim">For 64-bit PCs with BIOS or UEFI. For 64-bit ARM there are <a href="@DL@/FreeTNU-@VERSION@-aarch64-server.iso">server.iso</a> and <a href="@DL@/FreeTNU-@VERSION@-aarch64-minimal.iso">minimal.iso</a>, new and tried in virtual machines only, on a Mac for example: <a href="@REPO@/blob/main/docs/arm64.md">how, and what is missing</a>. Every image starts a live system: you can look around before you install.</p></div>
 </div></section>
 
 <section class="band shot"><div class="in"><h2>The desktop is the KDE you know</h2>
@@ -52,9 +52,9 @@ sudo desktop-install</pre></li></ol></div></section>
 
 <section class="band" id="hardware" style="padding-top:0"><div class="in split"><div><h2>What works, and what does not yet</h2><p style="margin-top:18px" class="dim">FreeTNU is young. It is tested in virtual machines on every change, and on one laptop. Do not put your only copy of anything on it.</p></div>
 <div class="rule"><table class="stack"><thead><tr><th>Part</th><th>State</th></tr></thead><tbody>
-<tr><td>Disks</td><td>NVMe, SATA, USB and VirtIO. Installs to ext4; reads and writes ext4, NTFS, FAT and exFAT.</td></tr>
+<tr><td>Disks</td><td>NVMe, SATA, USB and VirtIO. eMMC and SD cards. Installs to ext4, encrypted if you like; reads and writes ext4, NTFS, FAT and exFAT, reads Btrfs and XFS.</td></tr>
 <tr><td>Network cards</td><td>The PCI and USB Ethernet drivers of OpenBSD, and VirtIO.</td></tr>
-<tr><td>Wi-Fi</td><td>OpenBSD's drivers for Intel, Realtek, Atheros, Ralink, MediaTek and Broadcom, with WPA2. Used on real hardware so far: Intel AX201. <span class="no">No WPA3, and no recent Realtek or Qualcomm chips.</span></td></tr>
+<tr><td>Wi-Fi</td><td>OpenBSD's drivers for Intel, Realtek, Atheros, Ralink, MediaTek and Broadcom, with WPA2; WPA3 with Intel's from Wi-Fi 5 on and Qualcomm's Wi-Fi 6 and 7. Used on real hardware so far: Intel AX201. <span class="no">Not all of the newest chips have a driver.</span></td></tr>
 <tr><td>Graphics</td><td>Any screen the firmware can light, drawn by the processor. Drivers for Intel, AMD and NVIDIA graphics exist and are <span class="no">not yet tested on real cards.</span></td></tr>
 <tr><td>Sound</td><td>Intel HD Audio: speakers, headphones, line and microphone jacks, and the microphones in the lid of Intel laptops. <span class="no">Those are tested with a simulated audio processor only.</span></td></tr>
 <tr><td>Bluetooth</td><td>Keyboards, mice and headphones, from KDE or the command line. <span class="no">Tested with simulated devices only.</span></td></tr>
