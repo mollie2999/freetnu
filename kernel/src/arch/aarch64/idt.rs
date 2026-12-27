@@ -89,6 +89,23 @@ global_asm!(
     "mov x0, #\\kind",
     "b trap_common",
     ".endm",
+    // An exception of our own. When a kernel stack has run out, the page below it
+    // has none of its registers to give, and saving them there is the next
+    // exception, and so on until the stack of somebody else is reached: such an
+    // address (within 2 KiB of the stack pointer) is told on a stack kept for that.
+    // The first register waits in one that programs may read, so it is cleared.
+    ".macro enter_own",
+    ".balign 128",
+    "msr tpidrro_el0, x0",
+    "mrs x0, esr_el1", "lsr x0, x0, #26", "cmp x0, #0x25", "b.ne 8f",
+    "mrs x0, far_el1", "sub x0, sp, x0", "add x0, x0, #2048", "cmp x0, #1, lsl #12", "b.hs 8f",
+    "mrs x0, tpidr_el1", "cbz x0, 8f", "ldr x0, [x0, #8]", "cbnz x0, trap_deep",
+    "8:", "mrs x0, tpidrro_el0", "msr tpidrro_el0, xzr",
+    "sub sp, sp, #304",
+    "stp x0, x1, [sp]",
+    "mov x0, #0",
+    "b trap_common",
+    ".endm",
     ".section .text",
     ".balign 2048",
     ".global trap_vectors",
@@ -96,10 +113,26 @@ global_asm!(
     // on the stack of programs (we never are), on our own, a program, an old
     // 32-bit one (there are none): each an exception, IRQ, FIQ, bad memory
     "enter 0", "enter 1", "enter 2", "enter 3",
-    "enter 0", "enter 1", "enter 2", "enter 3",
+    "enter_own", "enter 1", "enter 2", "enter 3",
     "enter 0", "enter 1", "enter 2", "enter 3",
     "enter 0", "enter 1", "enter 2", "enter 3",
     ".balign 128",
+    // x0: the top of the other stack. They change places without a third register.
+    "trap_deep:",
+    "add sp, sp, x0", "sub x0, sp, x0", "sub sp, sp, x0",
+    "sub sp, sp, #304",
+    "str x1, [sp, #8]", "mrs x1, tpidrro_el0", "msr tpidrro_el0, xzr", "str x1, [sp]",
+    "stp x2, x3, [sp, #16]", "stp x4, x5, [sp, #32]", "stp x6, x7, [sp, #48]", "stp x8, x9, [sp, #64]",
+    "stp x10, x11, [sp, #80]", "stp x12, x13, [sp, #96]", "stp x14, x15, [sp, #112]", "stp x16, x17, [sp, #128]",
+    "stp x18, x19, [sp, #144]", "stp x20, x21, [sp, #160]", "stp x22, x23, [sp, #176]", "stp x24, x25, [sp, #192]",
+    "stp x26, x27, [sp, #208]", "stp x28, x29, [sp, #224]",
+    "mrs x3, elr_el1", "mrs x4, spsr_el1", "mrs x5, esr_el1", "mrs x6, far_el1",
+    "mov x2, x0", "mov x0, #8",
+    "stp x30, x2, [sp, #240]", "stp x3, x4, [sp, #256]", "stp x0, xzr, [sp, #272]", "stp x6, x5, [sp, #288]",
+    "mov x0, sp",
+    "bl trap_dispatch",
+    // (nobody comes back from there)
+    "5:", "wfi", "b 5b",
     "trap_common:",
     "stp x2, x3, [sp, #16]", "stp x4, x5, [sp, #32]", "stp x6, x7, [sp, #48]", "stp x8, x9, [sp, #64]",
     "stp x10, x11, [sp, #80]", "stp x12, x13, [sp, #96]", "stp x14, x15, [sp, #112]", "stp x16, x17, [sp, #128]",
@@ -183,8 +216,19 @@ global_asm!(
 );
 extern "C" { static trap_vectors: u8; }
 
+/// For a kernel stack that has run out, one for each processor.
+const DEEP: usize = 16384;
+#[repr(C, align(16))]
+struct Deep([[u8; DEEP]; super::super::smp::MAX_CPUS]);
+static mut DEEPS: Deep = Deep([[0; DEEP]; super::super::smp::MAX_CPUS]);
+
 pub fn init() { load(); }
-pub fn load() { sysreg!(write "vbar_el1", &raw const trap_vectors as u64); unsafe { core::arch::asm!("isb"); } }
+/// (the processor's own block is there already)
+pub fn load() {
+    let c = super::super::smp::this();
+    c.user_rsp = &raw const DEEPS as u64 + ((c.id as usize + 1) * DEEP) as u64;
+    sysreg!(write "vbar_el1", &raw const trap_vectors as u64); unsafe { core::arch::asm!("isb"); }
+}
 
 /// What has happened, by the PC's numbers, and the "error code" of a page
 /// fault (1 the page is there, 2 a write, 4 a program, 16 an instruction).
@@ -236,6 +280,8 @@ extern "C" fn trap_dispatch(frame: *mut TrapFrame) -> *mut TrapFrame {
             }
         }
         3 => (f.vector, f.error) = (18, 0),
+        // (trap_deep: the PC calls it a double fault)
+        8 => {}
         _ => match super::gic::take() { Some(v) => (f.vector, f.error) = (v, 0), None => return frame },
     }
     crate::trap::dispatch(frame)

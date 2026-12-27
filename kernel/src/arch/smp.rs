@@ -25,7 +25,7 @@ pub const IPI_HALT: u8 = 0xF2;
 #[repr(C, align(64))]
 pub struct PerCpu {
     pub kstack_top: u64,      // 0
-    pub user_rsp: u64,        // 8
+    pub user_rsp: u64,        // 8 (64-bit ARM: the stack for a kernel stack that has run out)
     pub id: u64,              // 16
     pub self_ptr: u64,        // 24
     pub current: AtomicU32,   // pid running here (0 = idle)
@@ -621,8 +621,8 @@ fn ap_run(idx: usize, first: bool) -> ! {
         super::gdt::reload(idx);
         if let Some(m) = &*MTRRS.lock() { super::wake::mtrr_restore(m); }
     }
-    super::idt::load();
     set_own(c);
+    super::idt::load();
     super::tsc::align(idx);
     super::syscall_entry::init();
     super::lapic::ap_init();
@@ -687,8 +687,8 @@ pub fn unpark() -> usize {
 pub fn bsp_back() {
     super::fpu::on_cpu();
     super::gdt::reload(0);
-    super::idt::load();
     set_own(cpu(0));
+    super::idt::load();
     super::syscall_entry::init();
 }
 

@@ -175,8 +175,9 @@
 - [x] The stop page names the reason, readable on a photograph
 - [x] `tests/qemu/guard/run.sh`: every part of the start fails once, on purpose
 
-Not yet: on 64-bit ARM a kernel stack that runs out is not noticed at the page below it
-(`deep=kworker` in the test).
+After 0.5.23: on 64-bit ARM a kernel stack that runs out is told on a stack kept for that
+(`trap_deep`), as on the PC. Until then the handler saved its registers on the stack that
+had none left, down into the memory of others.
 
 Next: what failed on the ThinkPad (11th generation Core, started from a USB
 stick) that this was written for: `/proc/driver/failed`, or a photograph of the page.
