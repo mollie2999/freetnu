@@ -1,0 +1,14 @@
+# Does the whole system stand still while a Wi-Fi driver written for Linux waits for its card? Boot with lockup.ms=200 (kernel/src/lockup.rs):
+# who keeps the kernel for longer is named in the log. The card (devices/dev-testrtl.c, full=1) lets rtw88 wait for 400 ms at each scan.
+#   QEMU=.../qemu-system-x86_64 QS_PORT=4850 tests/qemu/run.sh ISO tests/qemu/rtlwait.txt -nic none -netdev user,id=n -device testrtl,chip=8822ce,netdev=n,full=1
+WAIT login:
+SEND root\n
+WAIT assword
+SEND freetnu\n
+WAIT #
+SEND for i in $(seq 40); do wifi status 2>/dev/null | grep -q rtw88 && break; sleep 0.5; done; grep -q lockup.ms=200 /proc/cmdline || echo "boot with lockup.ms=200"; wifi scan | grep -q FreeTNU-RTL-Open && echo "it scans: o""k"; echo SCAN E"ND"\n
+WAIT SCAN END
+SEND wifi connect FreeTNU-RTL freetnu-wifi --no-save; sleep 2; ping -c 3 10.0.2.2 | grep -q " 0% packet loss" && echo "it joins: o""k"; echo JOIN E"ND"\n
+WAIT JOIN END
+SEND dmesg | grep "lockup:" | grep -q rtw88 || echo "nobody waited for it: o""k"; dmesg | grep "lockup:" | tail -20; echo ALL E"ND"\n
+WAIT ALL END

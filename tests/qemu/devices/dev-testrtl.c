@@ -2,8 +2,8 @@
  *
  * Not part of QEMU; built like dev-testcam.c (docs/testing.md), in hw/misc. No firmware runs here: this answers as it
  * would. There are the power switch (what is off reads 0xea and forgets what is written), the efuse, the loader with
- * its checksum, the list of the pages, both kinds of rings, the mailbox, the keys, the radio with its channel, the
- * calibrations as far as they are waited for.
+ * its checksum, the list of the pages, both kinds of rings, the mailbox and the commands in packets, the keys, the radio
+ * with its channel, the calibrations as far as they are waited for, the scan that the newer firmware does by itself.
  *   chip=        8812ae 8821ae 8723be (descriptors with an OWN bit), 8192ee 8821ce 8822ce (buffer descriptors)
  *   netdev=      where both access points lead (-netdev user,id=n -device testrtl,chip=8821ae,netdev=n)
  *   ssid= pass=  a network with WPA2 ("FreeTNU-RTL", "freetnu-wifi") on channel 36, or 6 where there is no 5 GHz;
@@ -13,6 +13,8 @@
  *   msi=0        no message ever arrives; lose=N: every Nth does not; intx=1: the card has none, but a wire;
  *                intx=2: and now and then the wire is only touched: a request that is gone before the CPU asks whose it was
  *   hang=1       the card hangs in a transfer until that part of it is reset
+ *   crash=MS     the firmware fails so long after each association
+ *   full=1       8821ce, 8822ce: there is always a frame that has not gone out yet, and the driver waits for it
  *   log=1        what the driver does, on stderr (2: and each register that it writes); what it does wrong is always told, as "rtl: ERROR"
  */
 #include "qemu/osdep.h"
@@ -71,18 +73,19 @@ struct Rtl {
     NICState *nic;
     NICConf conf;
     char *chip, *ssid, *pass, *fw;
-    uint32_t wide, msi, lose, intx, hang, log;
+    uint32_t wide, msi, lose, intx, hang, crash, full, log;
     const Chip *c;
     uint8_t *reg, *ram, *pages, *file;              /* the registers, the firmware's memory, the memory for frames, fw= */
     gsize file_n;
     uint8_t efuse[1024];
     uint32_t rf[2][256], cam[256];
     uint8_t llt[256];
-    bool on, runs, level, checked;
+    bool on, runs, level, checked, dead;
     uint32_t at[NQ], rx_at, tag, fw_n, fw_at, kicks;
     unsigned irqs, errors, tx, rxn, lost;
     QEMUBH *bh;
-    QEMUTimer *blip, *cpu, *eapol, *beacon;
+    QEMUTimer *blip, *cpu, *eapol, *beacon, *fail, *scan;
+    uint8_t list[512]; int list_n, list_at, home; uint32_t looks, told[32], told_n, side;     /* the channels that the firmware goes through by itself; where it comes from */
     GQueue rx;
     /* the network */
     Ap ap[2], *ap_on;
@@ -127,7 +130,7 @@ static void raise_irq(Rtl *s, uint32_t a, uint32_t bits) { S(s, a, L(s, a) | bit
 
 /* which queues are stopped; bit 15 of the newer cards is no queue: receive descriptors get a running number */
 static int stopped(Rtl *s) { return s->reg[0x301] & (s->c->own ? 0xff : 0x7f); }
-static bool rx_on(Rtl *s) { return s->on && (Wd(s, 0x100) & 0x8a) == 0x8a && !(s->reg[0x286] & 4) && L(s, s->c->own ? 0x340 : 0x338) && !stopped(s) && !s->hang; }
+static bool rx_on(Rtl *s) { return s->on && (Wd(s, 0x100) & 0x8a) == 0x8a && !(s->reg[0x286] & 4) && L(s, s->c->own ? 0x340 : 0x338) && !stopped(s) && !s->hang && !s->dead; }
 
 static void rx_flush(Rtl *s)
 {
@@ -168,6 +171,7 @@ static void rx_put(Rtl *s, Msg *m)
 static int channel(Rtl *s)
 {
     static const int8_t part[16] = { 0, 2, -2, 6, -6 };
+    if (s->looks) { return s->looks & 0xff; }
     return (s->rf[0][0x18] & 0xff) + (Wd(s, 0x668) >> 7 & 3 ? part[s->reg[0x483] & 15] : 0);
 }
 /* a message of the firmware */
@@ -197,8 +201,8 @@ static void from_air(Rtl *s, Ap *a, const uint8_t *f, int n, int rate, int enc)
         switch (s->c->sig) {
         case SIG_JAGUAR: if (rate < 4) { q[5] = s->c->id == 0x8812 ? 5 << 5 | 14 : 4 << 5 | 10; } else { q[0] = q[1] = 60; stw_le_p(q + 2, a->chan); } break;
         case SIG_N: q[0] = q[1] = 30; q[4] = 120; q[5] = rate < 4 ? 6 << 5 | 5 : 0; break;
-        case SIG_21C: q[0] = rate < 4 ? 0 : 1; q[1] = 60; if (rate < 4) { q[12] = 0x0a; q[13] = 0x20; } else { q[4] = a->chan; } break;
-        case SIG_22C: q[0] = rate < 4 ? 0 : 1; q[1] = 60; if (rate < 4) { q[2] = 0x20; q[4] = 60; q[5] = 0x20; q[3] = a->chan; } else { q[2] = 60; q[5] = a->chan; } break;
+        case SIG_21C: q[0] = rate < 4 ? 0 : 1; q[1] = 60; if (rate < 4) { q[13] = 3 << 5 | 14; } else { q[15] = (Wd(s, 0x668) >> 7 & 3) << 4; } break;
+        case SIG_22C: q[0] = rate < 4 ? 0 : 1; q[1] = 60; q[6] = a->chan; if (rate < 4) { q[2] = (s->reg[0x1a98] >> 6 & 3) << 4 | (s->reg[0x1a73] & 15); q[16] = 60; q[19] = q[2]; } else { q[2] = 60; } break;
         }
     }
     memcpy(p + 24 + info, f, n);
@@ -389,7 +393,7 @@ static void sent_mgmt(Rtl *s, Ap *a, const uint8_t *f, int n)
         if (!s->authed || a != s->ap_on) { ERR(s, "association without authentication"); return; }
         if (a->wpa && !memmem(f, n, rsn, 8)) { ERR(s, "association without RSN"); }
         stw_le_p(b, a->wpa ? 0x11 : 1); stw_le_p(b + 4, 0xc001);
-        s->assoc = true; s->since = now(); s->qseq = 0; s->pn = s->pn_in = 0; mgmt(s, a, f[0] + 0x10, b, 6 + ies(s, a, b + 6, false));
+        s->assoc = true; s->since = now(); if (s->crash) { timer_mod(s->fail, now() + s->crash); } s->qseq = 0; s->pn = s->pn_in = 0; mgmt(s, a, f[0] + 0x10, b, 6 + ies(s, a, b + 6, false));
         if (a->wpa) { s->step = 1; timer_mod(s->eapol, now() + 20); }
         break;
     case 0xc0: case 0xa0: gone(s); break;
@@ -457,15 +461,63 @@ static void command(Rtl *s, const uint8_t *m)
     case 0x20:                                      /* sleep between beacons */
         if (m[1] & 0x7f) { s->reg[0x604] |= 0x80; } else { uint8_t r[8] = { 0 }; s->reg[0x604] &= ~0x80; if (s->c->big) { c2h(s, 0x32, r, 8); } }
         break;
+    case 0x59: if (!m[1]) { uint8_t r[8] = { 0 }; c2h(s, 0x38, r, 8); } break;     /* (how much is going on) */
     case 0x61: { uint8_t r[8] = { 1 }; c2h(s, 0x09, r, 8); break; }     /* (Bluetooth has nothing to do) */
     case 0x6d: s->reg[0x1e7] |= 1; s->reg[0x49c] |= 1; break;
     }
+}
+/* The firmware looks for networks by itself: it tells of each channel before and after it goes there, and sends what it was given. */
+static void look(void *o)
+{
+    Rtl *s = o; uint8_t r[8] = { 0x22 }; const uint8_t *c = s->list + s->list_at;
+    if (!s->runs || !s->on) { s->looks = 0; return; }
+    if (s->list_at >= s->list_n) {
+        uint8_t e[8] = { 3 };
+        SAY(s, "the firmware has looked, and goes back to channel %d", s->home);
+        s->looks = s->told_n = 0; if (s->home) { s->rf[0][0x18] = (s->rf[0][0x18] & ~0xff) | s->home; }
+        c2h(s, 0xff, e, 8); return;
+    }
+    r[2] = c[0]; r[3] = 0; c2h(s, 0xff, r, 8); r[3] = 1; c2h(s, 0xff, r, 8);
+    s->looks = 1 << 8 | c[0]; SAY(s, "the firmware looks at channel %d for %d ms, %s", c[0], c[2], (c[3] & 0x7f) == 1 ? "and asks" : "and listens");
+    for (int i = c[0] > 14; (c[3] & 0x7f) == 1 && i < s->told_n; i += 2) {
+        uint32_t at = (Wd(s, 0x204) & 0xfff) * 128 + s->told[i]; const uint8_t *d = s->pages + at, *f = d + s->c->desc; int len = lduw_le_p(d);
+        if (at + 512 > 0x40000 || len < 24 || len > 450 || f[0] != 0x40) { ERR(s, "what it is to send on channel %d is no question (%x: %d bytes, %02x)", c[0], at, len, f[0]); continue; }
+        for (int k = 0; k < 2; k++) { if (s->ap[k].chan == c[0]) { sent_mgmt(s, &s->ap[k], f, len); } }
+    }
+    timer_mod(s->scan, now() + c[2]); s->list_at += c[3] & 0x80 ? 6 + c[5] : 4;
+}
+static void scan_packet(Rtl *s, const uint8_t *p)
+{
+    uint32_t w2 = ldl_le_p(p + 8), w3 = ldl_le_p(p + 12), at = ((Wd(s, 0x204) & 0xfff) + (w3 & 0xff)) * 128 + s->c->desc; int n = 0, i;
+    if (!(w2 & 1)) { uint8_t e[8] = { 3, 0, 0x10 }; if (s->looks) { s->looks = 0; timer_del(s->scan); c2h(s, 0xff, e, 8); } return; }
+    if (s->looks) { ERR(s, "it is to look, and still does"); return; }
+    s->list_n = w2 >> 16; s->list_at = 0; s->home = w2 >> 1 & 1 ? w3 >> 8 & 0xff : 0;
+    if (s->list_n > sizeof(s->list) || at + s->list_n > 0x40000) { ERR(s, "a list of %d bytes at %x", s->list_n, at); return; }
+    memcpy(s->list, s->pages + at, s->list_n);
+    for (i = 0; i + 4 <= s->list_n; n++) { i += s->list[i + 3] & 0x80 ? 6 + s->list[i + 5] : 4; }
+    if (i != s->list_n || n != (w2 >> 8 & 0xff)) { ERR(s, "a list of %d channels, and it has %d (%d of %d bytes)", w2 >> 8 & 0xff, n, i, s->list_n); return; }
+    if (s->told_n != 2 * (ldl_le_p(p + 20) >> 4 & 15)) { ERR(s, "%u frames to ask with, for %u names", s->told_n, ldl_le_p(p + 20) >> 4 & 15); }
+    SAY(s, "the firmware is to look at %d channels, and comes from %d", n, s->home);
+    s->looks = 1; look(s);
+}
+static void fail(void *o)
+{
+    Rtl *s = o;
+    if (!s->on || !s->runs) { return; }
+    SAY(s, "the firmware fails"); s->dead = true; s->runs = false; s->looks = 0; timer_del(s->scan);
+    s->reg[0x84] = 1; raise_irq(s, 0xb4, 1 << 10);
 }
 static void packet(Rtl *s, const uint8_t *p, int n)
 {
     int id = lduw_le_p(p + 2);
     SAY(s, "command packet %02x, %d bytes: %08x %08x %08x", id, lduw_le_p(p + 4), ldl_le_p(p + 8), ldl_le_p(p + 12), ldl_le_p(p + 16));
     if (p[0] != 1 || p[1] != 0xff) { ERR(s, "a command packet that begins with %02x %02x", p[0], p[1]); }
+    if (id == 0x0c) {                               /* where a frame is that it may send: for each name one for 2.4 GHz, then one for 5 */
+        uint32_t w = ldl_le_p(p + 8);
+        SAY(s, "frame %u: %u bytes at %x", w >> 16 & 0xff, w & 0xffff, (w >> 24) * 128);
+        if ((w >> 16 & 0xff) == 0) { s->told[s->told_n++ % 32] = (w >> 24) * 128; }
+    }
+    if (id == 0x19) { scan_packet(s, p); }
     if (id == 0x0e) { s->reg[0x2d9c] = 0xaa; s->rf[0][8] = 0xabcde; }
 }
 static void cpu_step(void *o)
@@ -485,6 +537,7 @@ static bool fw_there(Rtl *s)
 static void ddma(Rtl *s, uint32_t v)
 {
     uint32_t from = L(s, 0x1200), to = L(s, 0x1204), n = v & 0x3ffff;
+    if (v >> 26 & 1) { S(s, 0x1208, v & ~(1u << 31)); return; }     /* (what has failed is read out) */
     if (from < 0x18780000 || from + n > 0x18780000 + 0x40000) { ERR(s, "a transfer inside the card from %x", from); return; }
     if (!(v >> 24 & 1)) { SAY(s, "firmware: a part for %x", to); }
     if (s->file && (s->fw_at + n > s->file_n || memcmp(s->pages + from - 0x18780000, s->file + s->fw_at, n))) { ERR(s, "the firmware's bytes from %u on are others", s->fw_at); v |= 1u << 27; }
@@ -572,7 +625,7 @@ static void work(void *o)
 {
     Rtl *s = o; uint32_t k = s->kicks;
     s->kicks = 0;
-    if (s->on && !s->hang) {
+    if (s->on && !s->hang && !s->dead) {
         for (int q = 0; q < NQ; q++) { if (k >> q & 1) { if (s->c->own) { tx_own(s, q); } else { tx_bd(s, q); } } }
         rx_flush(s);
     }
@@ -591,13 +644,16 @@ static void drop(Rtl *s)
 {
     Msg *m;
     while ((m = g_queue_pop_head(&s->rx))) { g_free(m->b); g_free(m); }
-    s->kicks = 0; s->runs = s->checked = false; timer_del(s->cpu); gone(s);
+    s->kicks = 0; s->runs = s->checked = false; s->looks = s->told_n = 0; timer_del(s->cpu); timer_del(s->scan); timer_del(s->fail);
+    if (!s->dead) { gone(s); }                      /* (nobody has told the network of a failure) */
+    s->dead = false;
 }
 static void power(Rtl *s, bool on)
 {
     SAY(s, "%s", on ? "on" : "off");
     drop(s); s->on = on; s->rx_at = 0; memset(s->at, 0, sizeof(s->at));
-    memset(s->reg + 0x100, 0, 0xf00); memset(s->reg + 0x1100, 0, 0xef00);
+    /* (the bus part of the newer cards has power all the time, and their driver counts on it) */
+    memset(s->reg + 0x100, 0, 0x200); memset(s->reg + (s->c->big ? 0x400 : 0x300), 0, s->c->big ? 0xc00 : 0xd00); memset(s->reg + 0x1100, 0, 0xef00);
     memset(s->cam, 0, sizeof(s->cam)); memset(s->rf, 0, sizeof(s->rf)); memset(s->llt, 0, 256);
     S(s, 0xb0, 0); S(s, 0xb4, 0); S(s, 0xb8, 0); S(s, 0xbc, 0); S(s, 0x80, 0); irq(s);
 }
@@ -619,9 +675,13 @@ static uint32_t rd(Rtl *s, uint32_t a)
     case 0xf0: return s->c->version;
     case 0x350: return s->hang && (v >> 26 & 1) ? v | 3 << 24 : v;
     case 0x418: return v | 0xffff << 16;            /* no frame waits */
+    case 0x204: return s->c->big ? v : (v & 0xffff0000) | Wd(s, 0x200);     /* all pages are free */
+    case 0x214: return s->c->big ? v : (v & 0xff00ff) * 0x101;
+    case 0x230: case 0x234: case 0x238: case 0x23c: case 0x240: return s->c->big ? (v & 0xffff) * 0x10001 - (s->full ? 0x10000 : 0) : v;
     case 0x560: return qemu_clock_get_us(QEMU_CLOCK_VIRTUAL);
     case 0x564: return qemu_clock_get_us(QEMU_CLOCK_VIRTUAL) >> 32;
     case 0x7c0: case 0x1700: return v | 1 << 29;
+    case 0x8000: return s->dead ? 64 : v;           /* (what the firmware leaves behind: its length) */
     }
     if (s->c->sig == SIG_JAGUAR) {
         int p = a >= 0xd40;
@@ -639,12 +699,13 @@ static uint32_t rd(Rtl *s, uint32_t a)
         }
     }
     if (s->c->sig == SIG_22C) {
-        int p = a >= 0x4100 ? 0x4100 : 0x1800;
+        int p = a >= 0x4500 ? 0x4100 : 0x1800;
         switch (a) {
         case 0x2808: case 0x2834: case 0x4508: case 0x4534: return 0x7fff80;
         case 0x2824: case 0x4524: return (L(s, p + 0xbc) >> 28 | (L(s, p + 0xc0) & 15) << 4) << 19;
         case 0x2850: case 0x4550: return (L(s, p + 0xd8) >> 28 | (L(s, p + 0xdc) & 15) << 4) << 19;
         case 0x1bfc: return 1u << 31;
+        case 0x2dbc: v = L(s, s->side + 0x68); return (v & 0x3ff) << 12 | (v >> 10 & 0x3ff);     /* (a radio without an offset of its own shows what is added to it) */
         }
     }
     return v;
@@ -721,7 +782,7 @@ static void rtl_write(void *o, hwaddr at, uint64_t val, unsigned size)
     case 0x39c: if (!s->c->own) { static const uint16_t i[] = { 0x3a0, 0x3a4, 0x3a8, 0x3ac, 0x3b0, 0x3b4, 0x3b8 }; for (int k = 0; k < 7; k++) { S(s, i[k], 0); } } break;
     case 0x3d8: if (m >> 8 & 0xff) { v = (v & ~(0xff << 16)) | (~old & (1 << 23)); } break;
     case 0x3f0: v &= ~(3 << 16); break;
-    case 0x3f4: v &= ~(1 << 5); break;
+    case 0x3f8: v &= ~(1 << 5); break;
     case 0x670:
         if (w >> 31) {
             if (w >> 30 & 1) { memset(s->cam, 0, sizeof(s->cam)); }
@@ -729,9 +790,10 @@ static void rtl_write(void *o, hwaddr at, uint64_t val, unsigned size)
             v &= ~(1u << 31);
         }
         break;
-    case 0x1208: S(s, a, v); if (w >> 31) { if (w >> 26 & 1) { v &= ~(1u << 31); break; } ddma(s, v & ~(w >> 25 & 1 ? 1u << 27 : 0)); return; } if (w >> 25 & 1) { v &= ~(5u << 25); } break;
+    case 0x1208: S(s, a, v); if (w >> 31) { ddma(s, v & ~(w >> 25 & 1 ? 1u << 27 : 0)); return; } if (w >> 25 & 1) { v &= ~(5u << 25); } break;
     case 0x1330: if (w >> 16 & 1) { S(s, 0x132c, 0); } v &= ~0x10100; break;
     case 0x1b00: s->reg[0x2d9c] = 0x55; break;
+    case 0x1868: case 0x4168: s->side = a - 0x68; break;
     }
     S(s, a, v);
     if (s->c->own) {
@@ -791,6 +853,7 @@ static void rtl_realize(PCIDevice *dev, Error **errp)
     s->blip = timer_new_ms(QEMU_CLOCK_VIRTUAL, touch, s);
     if (s->intx > 1) { timer_mod(s->blip, now() + 200); }
     s->cpu = timer_new_ms(QEMU_CLOCK_VIRTUAL, cpu_step, s); s->eapol = timer_new_ms(QEMU_CLOCK_VIRTUAL, eapol_step, s);
+    s->fail = timer_new_ms(QEMU_CLOCK_VIRTUAL, fail, s); s->scan = timer_new_ms(QEMU_CLOCK_VIRTUAL, look, s);
     s->beacon = timer_new_ms(QEMU_CLOCK_VIRTUAL, beacon_step, s); timer_mod(s->beacon, now() + 100);
     g_queue_init(&s->rx);
     if (!s->ssid) { s->ssid = g_strdup("FreeTNU-RTL"); }
@@ -811,7 +874,7 @@ static const Property rtl_props[] = {
     DEFINE_PROP_STRING("chip", Rtl, chip), DEFINE_PROP_STRING("fw", Rtl, fw),
     DEFINE_PROP_STRING("ssid", Rtl, ssid), DEFINE_PROP_STRING("pass", Rtl, pass),
     DEFINE_PROP_UINT32("wide", Rtl, wide, 0), DEFINE_PROP_UINT32("msi", Rtl, msi, 1), DEFINE_PROP_UINT32("lose", Rtl, lose, 0),
-    DEFINE_PROP_UINT32("intx", Rtl, intx, 0), DEFINE_PROP_UINT32("hang", Rtl, hang, 0), DEFINE_PROP_UINT32("log", Rtl, log, 0),
+    DEFINE_PROP_UINT32("intx", Rtl, intx, 0), DEFINE_PROP_UINT32("hang", Rtl, hang, 0), DEFINE_PROP_UINT32("crash", Rtl, crash, 0), DEFINE_PROP_UINT32("full", Rtl, full, 0), DEFINE_PROP_UINT32("log", Rtl, log, 0),
 };
 static void rtl_class(ObjectClass *c, const void *d)
 {
