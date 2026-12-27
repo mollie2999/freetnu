@@ -1,0 +1,27 @@
+# Realtek's Wi-Fi cards on PCIe (devices/dev-testrtl.c) with the driver rtw88: it finds the card, loads the firmware, sees both
+# networks, joins the one with WPA2 and the open one, gets an address, fetches 60 MB and sends them, goes down and up again.
+# At port 9790 of the computer there is tests/qemu/sum_server.py. chip= is 8812ae, 8821ae, 8723be, 8192ee, 8821ce or 8822ce;
+# and again with lose=3 (every third interrupt does not arrive), msi=0 and hang=1. The card says on stderr what is wrong ("ERROR").
+#   QEMU=.../qemu-system-x86_64 QS_PORT=4850 tests/qemu/run.sh build/freetnu.iso tests/qemu/rtl.txt -nic none -netdev user,id=n -device testrtl,chip=8812ae,netdev=n,log=1
+WAIT login:
+SEND root\n
+WAIT assword
+SEND freetnu\n
+WAIT #
+SEND for i in $(seq 40); do wifi status 2>/dev/null | grep -q rtw88 && break; sleep 0.5; done; dmesg | grep -i "rtw88\|lxwork\|irq:" | tail -25; echo CARD E"ND"\n
+WAIT CARD END
+SEND U=http://10.0.2.2:9790; big() { curl -s $U/sum > /tmp/a; time curl -s $U/f | sha1sum | cut -c1-40 > /tmp/b; cmp /tmp/a /tmp/b && [ -s /tmp/a ] && echo "$1, 60 MB: o""k"; }; pings() { ping -c 3 10.0.2.2 | grep -q " 0% packet loss" && echo "$1: o""k"; }\n
+SEND wifi scan 2>&1 | tee /tmp/l; grep -q "FreeTNU-RTL " /tmp/l && grep -q FreeTNU-RTL-Open /tmp/l && echo "both networks: o""k"; echo SCAN E"ND"\n
+WAIT SCAN END
+SEND wifi connect FreeTNU-RTL wrong-passphrase --no-save | tail -1; wifi connect FreeTNU-RTL freetnu-wifi --no-save; sleep 2; wifi status; echo JOIN E"ND"\n
+WAIT JOIN END
+SEND wifi status | grep -q "WPA2-PSK" && pings WPA2; echo PING E"ND"\n
+WAIT PING END
+SEND big WPA2; curl -s $U/f -o /tmp/f; time curl -s -T /tmp/f $U/f | grep -q same && echo "sent, 60 MB: o""k"; rm /tmp/f; echo BIG E"ND"\n
+WAIT BIG END
+SEND for i in 1 2 3; do ifconfig wlan0 down; sleep 1; ifconfig wlan0 up; sleep 1; done; wifi connect FreeTNU-RTL freetnu-wifi --no-save | tail -1; sleep 2; pings "down and up"; echo AGAIN E"ND"\n
+WAIT AGAIN END
+SEND wifi connect FreeTNU-RTL-Open --no-save; sleep 2; pings open; big open; echo OPEN E"ND"\n
+WAIT OPEN END
+SEND wifi status; grep -i "rtw88" /proc/interrupts; dmesg | tail -30; echo ALL E"ND"\n
+WAIT ALL END
