@@ -948,7 +948,7 @@ fn set_ids(at: &At, node: &vfs::Node) -> (Option<u32>, Option<u32>) {
     // (set-group-id without group execute marked mandatory locking)
     let (su, sg) = (mode & 0o4000 != 0, mode & 0o2010 == 0o2010);
     if !su && !sg { return (None, None); }
-    let nosuid = match at.mnt() { Some(m) => m.flags(), None => mount::global_flags(&canonical(&at.path)) } & mount::NOSUID != 0;
+    let nosuid = at.flags() & mount::NOSUID != 0;
     let ok = !nosuid && at.in_own_ns() && proc::with_current(|p| !p.cred.no_new_privs && (p.userns.is_none() || p.inode_mapped(uid, gid)));
     if ok { (su.then_some(uid), sg.then_some(gid)) } else { (None, None) }
 }
@@ -957,7 +957,7 @@ fn set_ids(at: &At, node: &vfs::Node) -> (Option<u32>, Option<u32>) {
 fn file_caps(at: &At, node: &Arc<vfs::Node>) -> Option<cred::FileCaps> {
     vfs::ensure_xattrs(node);
     let v = node.inner.lock().xattrs.iter().find(|x| x.0 == "security.capability").map(|x| x.1.clone())?;
-    let nosuid = match at.mnt() { Some(m) => m.flags(), None => mount::global_flags(&canonical(&at.path)) } & mount::NOSUID != 0;
+    let nosuid = at.flags() & mount::NOSUID != 0;
     if nosuid || !at.in_own_ns() { return None; }
     proc::with_current(|p| if p.cred.no_new_privs { None } else { cred::FileCaps::of(p, &v) })
 }
@@ -1026,7 +1026,7 @@ fn sys_execve(tf: &mut TrapFrame, dirfd: i64, p: u64, argv: u64, envp: u64, flag
     // /proc/self/exe is the file itself, symlinks resolved, as on Linux
     // (musl and glibc expand $ORIGIN from it: /usr/bin/java -> .../jvm/.../bin/java)
     let exe_node = at.node().ok();
-    let (exe, exe_at) = { let p = at.path.clone(); match at.pos() { Some(x) => (p, Some(x)), None => (canonical(&p), None) } };
+    let (exe, exe_at) = { let p = at.path.clone(); match at.pos() { Some(x) => (p, Some(x)), None => (vfs::real(&p), None) } };
     // de-thread: other threads of the group die, and this one gets the
     // process's number if it was not the first
     let was = proc::current_pid();
@@ -1138,31 +1138,4 @@ fn text_out(buf: u64, len: u64, t: alloc::string::String) -> i64 {
         }
     }
     t.len() as i64
-}
-
-/// `path` (absolute, of an ordinary task) with every symlink resolved
-fn canonical(path: &str) -> String {
-    let mut out: Vec<String> = Vec::new();
-    let mut todo: alloc::collections::VecDeque<String> = path.split('/').map(String::from).collect();
-    let mut links = 0;
-    while let Some(c) = todo.pop_front() {
-        if c.is_empty() || c == "." { continue; }
-        if c == ".." { out.pop(); continue; }
-        out.push(c);
-        let cur = alloc::format!("/{}", out.join("/"));
-        let target = match vfs::lookup(&cur, false) {
-            Ok(n) => match &n.inner.lock().kind { crate::fs::vfs::Kind::Symlink(t) => Some(t.clone()), _ => None },
-            Err(_) => return String::from(path),
-        };
-        if let Some(t) = target {
-            links += 1;
-            if links > 40 { return String::from(path); }
-            out.pop();
-            if t.starts_with('/') { out.clear(); }
-            let mut rest: alloc::collections::VecDeque<String> = t.split('/').map(String::from).collect();
-            rest.extend(todo.drain(..));
-            todo = rest;
-        }
-    }
-    alloc::format!("/{}", out.join("/"))
 }

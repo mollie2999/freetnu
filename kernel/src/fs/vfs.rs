@@ -405,37 +405,112 @@ pub fn normalize(cwd: &str, path: &str) -> String {
     s
 }
 
-const MAX_LINKS: u32 = 16;
+/// Symbolic links on one way, those met on the way of a link counted too.
+const MAX_LINKS: u32 = 40;
 
-/// Like `normalize`, but ".." after a symbolic link to a directory is the
-/// parent of that directory, not the place of the link.
-pub fn physical(cwd: &str, path: &str, depth: u32) -> Result<String, i64> {
-    let base = if path.starts_with('/') { "" } else { cwd };
-    let mut dots = false;
-    let mut below = 0usize;
-    for c in path.split('/') { match c { "" | "." => {} ".." => { dots = true; } _ => below += 1 } }
-    if !dots || (below == 0 && base.is_empty()) { return Ok(normalize(cwd, path)); }
-    let mut s = String::with_capacity(base.len() + path.len() + 2);
-    let mut n = depth;
-    for c in base.split('/').chain(path.split('/')) {
-        match c {
-            "" | "." => {}
-            ".." => {
-                while !s.is_empty() {
-                    let Ok(node) = lookup_depth(&s, false, n) else { break };
-                    let t = match &node.inner.lock().kind { Kind::Symlink(t) => t.clone(), _ => break };
-                    n += 1;
-                    if n > MAX_LINKS { return Err(-40); }
-                    let up = s.rfind('/').unwrap_or(0);
-                    s = physical(&s[..up], &t, n)?;
-                }
-                s.truncate(s.rfind('/').unwrap_or(0));
-            }
-            x => { s.push('/'); s.push_str(x); }
-        }
+/// May the caller look for names in this directory? None: the kernel itself,
+/// which may always.
+pub type Search<'a> = Option<&'a dyn Fn(&Node) -> bool>;
+
+/// A way through the tree: the directories below the root it has come through,
+/// links not among them.
+struct Way<'a> { chain: Vec<(String, Arc<Node>)>, links: u32, search: Search<'a> }
+
+impl<'a> Way<'a> {
+    fn new(search: Search<'a>) -> Way<'a> { Way { chain: Vec::new(), links: 0, search } }
+    fn last(&self) -> Arc<Node> { self.chain.last().map_or_else(root, |c| c.1.clone()) }
+
+    /// In the directory of a task in /proc: whose?
+    fn task(&self) -> Option<u32> {
+        let i = self.chain.iter().rposition(|(_, n)| proc_space(n.ino).is_some())?;
+        crate::proc::ns::named(&self.chain.get(i + 1)?.0, proc_space(self.chain[i].1.ino)?)
     }
+
+    /// Go on along `path` (from the root if it is absolute). The last name may
+    /// be missing, which is returned, and be a link that is not followed.
+    /// Every link is counted once, so this takes as long as the names are many.
+    fn go(&mut self, path: &str, follow: bool) -> Result<Option<String>, i64> {
+        fn names(p: &str, ask: bool) -> impl Iterator<Item = (String, bool)> + '_ { p.split('/').rev().filter(|c| !c.is_empty() && *c != ".").map(move |c| (String::from(c), ask)) }
+        if path.starts_with('/') { self.chain.clear(); }
+        let mut todo: Vec<(String, bool)> = names(path, true).collect();
+        while let Some((c, ask)) = todo.pop() {
+            let cur = self.last();
+            if !cur.is_dir() { return Err(-20); }
+            if ask && self.search.is_some_and(|f| !f(&cur)) { return Err(-13); }
+            if c == ".." { self.chain.pop(); continue; }
+            let Some(next) = child(&cur, &c) else { return if todo.is_empty() { Ok(Some(c)) } else { Err(-2) } };
+            let to = match &next.inner.lock().kind { Kind::Symlink(t) if follow || !todo.is_empty() => Some(t.clone()), _ => None };
+            let Some(to) = to else { self.chain.push((c, next)); continue };
+            self.links += 1;
+            if self.links > MAX_LINKS { return Err(-40); } // ELOOP
+            if to.is_empty() { return Err(-2); }
+            // the links in /proc/PID mean the file itself: whoever may look at
+            // the task needs no permission on the way there
+            let mut ask = ask;
+            if let (true, Some(pid)) = (ask && self.search.is_some(), self.task()) {
+                if crate::syscall::pidfd::may_look(pid).is_err() { return Err(-13); }
+                ask = false;
+            }
+            if to.starts_with('/') { self.chain.clear(); }
+            todo.extend(names(&to, ask));
+        }
+        Ok(None)
+    }
+
+    fn text(&self) -> String {
+        if self.chain.is_empty() { return String::from("/"); }
+        let mut s = String::new();
+        for (c, _) in &self.chain { s.push('/'); s.push_str(c); }
+        s
+    }
+}
+
+/// `path` below `base` like `normalize`, but ".." after a symbolic link to a
+/// directory is the parent of that directory, not the place of the link. And
+/// how much of the text (in bytes) needs no more asking for permission: `base`,
+/// where the caller is already, and what has been gone through here.
+pub fn physical(base: &str, path: &str, search: Search) -> Result<(String, usize), i64> {
+    let base = if path.starts_with('/') { "" } else { base };
+    let len = |s: &str| if s == "/" { 0 } else { s.len() };
+    let mut last = None;
+    let mut at = 0;
+    for c in path.split('/') { at += c.len(); if c == ".." { last = Some(at); } at += 1; }
+    let Some(last) = last else { return Ok((normalize(base, path), len(&normalize("/", base)))) };
+    let mut way = Way::new(None);
+    // the names as they were given, and which of them are links
+    let mut text: Vec<(String, bool)> = Vec::new();
+    let mut step = |way: &mut Way, c: &str| -> Result<bool, i64> {
+        if c.is_empty() || c == "." { return Ok(true); }
+        if c == ".." {
+            let link = text.pop().is_some_and(|t| t.1);
+            way.go(c, true)?;
+            if link { text = way.chain.iter().map(|c| (c.0.clone(), false)).collect(); }
+            return Ok(true);
+        }
+        let n = way.links;
+        if way.go(c, true)?.is_some() { return Ok(false); }
+        text.push((String::from(c), way.links != n));
+        Ok(true)
+    };
+    for c in base.split('/') {
+        // (the working directory is gone: by its text, asking all the way)
+        if !step(&mut way, c).unwrap_or(false) { return Ok((normalize(base, path), 0)); }
+    }
+    way.search = search;
+    for c in path[..last].split('/') { if !step(&mut way, c)? { return Err(-2); } }
+    let mut s = String::with_capacity(path.len() + 2);
+    for (c, _) in &text { s.push('/'); s.push_str(c); }
+    let known = s.len();
+    for c in path[last..].split('/').filter(|c| !c.is_empty() && *c != ".") { s.push('/'); s.push_str(c); }
     if s.is_empty() { s.push('/'); }
-    Ok(s)
+    Ok((s, known))
+}
+
+/// `path` (absolute) with every symbolic link resolved; as it is if it leads
+/// nowhere.
+pub fn real(path: &str) -> String {
+    let mut w = Way::new(None);
+    match w.go(path, true) { Ok(None) => w.text(), _ => String::from(path) }
 }
 
 pub fn split_parent(abs: &str) -> (String, String) {
@@ -448,26 +523,31 @@ pub fn split_parent(abs: &str) -> (String, String) {
 
 /// Resolve an absolute normalized path. Follows symlinks (also the last
 /// component when `follow` is set).
-pub fn lookup(abs: &str, follow: bool) -> Result<Arc<Node>, i64> { lookup_depth(abs, follow, 0) }
+pub fn lookup(abs: &str, follow: bool) -> Result<Arc<Node>, i64> { lookup_as(abs, follow, 0, None) }
 
-fn lookup_depth(abs: &str, follow: bool, depth: u32) -> Result<Arc<Node>, i64> {
-    if depth > MAX_LINKS { return Err(-40); } // ELOOP
+/// The same for a program: from byte `from` of the path on it is asked about
+/// every directory in which a name is looked for (see `physical`).
+pub fn lookup_as(abs: &str, follow: bool, from: usize, search: Search) -> Result<Arc<Node>, i64> {
     let mut cur = root();
     let mut pos = 0;
     loop {
-        let from = pos + abs[pos..].len() - abs[pos..].trim_start_matches('/').len();
-        if from == abs.len() { return Ok(cur); }
-        let c = abs[from..].split('/').next().unwrap_or("");
-        pos = from + c.len();
+        let at = pos + abs[pos..].len() - abs[pos..].trim_start_matches('/').len();
+        if at == abs.len() { return Ok(cur); }
+        let c = abs[at..].split('/').next().unwrap_or("");
+        if pos >= from && search.is_some_and(|f| !f(&cur)) { return Err(if cur.is_dir() { -13 } else { -20 }); }
+        pos = at + c.len();
         let next = match child(&cur, c) { Some(n) => n, None => return Err(if cur.is_dir() { -2 } else { -20 }) };
-        let rest = &abs[pos..];
-        let to = match &next.inner.lock().kind {
-            Kind::Symlink(t) if follow || !rest.trim_start_matches('/').is_empty() => Some(alloc::format!("{}{}", t, rest)),
-            _ => None,
-        };
-        if let Some(to) = to { return lookup_depth(&physical(&abs[..from], &to, depth + 1)?, follow, depth + 1); }
+        let link = matches!(next.inner.lock().kind, Kind::Symlink(_));
+        if link && (follow || !abs[pos..].trim_start_matches('/').is_empty()) { break; }
         cur = next;
     }
+    // most paths have no link: only now is it worth writing down the way
+    let (had, rest) = abs.split_at(from.min(abs.len()));
+    let mut w = Way::new(None);
+    if w.go(had, true)?.is_some() { return Err(-2); }
+    w.search = search;
+    // (what follows `had` goes on from there)
+    match w.go(if had.is_empty() { rest } else { rest.trim_start_matches('/') }, follow)? { None => Ok(w.last()), Some(_) => Err(-2) }
 }
 
 /// Entry `name` of directory `dir` (/proc/<pid> is made on the spot).
@@ -786,6 +866,13 @@ pub fn exchange_in(fdir: &Arc<Node>, fname: &str, tdir: &Arc<Node>, tname: &str)
     Ok(())
 }
 
+/// Search permission on a directory, for each step of each path: most are open
+/// to all, which is told by the mode alone.
+pub fn search(dir: &Node, uid: u32, gid: u32) -> bool {
+    { let g = dir.inner.lock(); if g.mode & 0o111 == 0o111 && !g.xa_disk && g.xattrs.is_empty() && matches!(g.kind, Kind::Dir(_)) { return true; } }
+    access(dir, uid, gid, 1)
+}
+
 /// Unix permission check. `want`: 4 read, 2 write, 1 exec.
 pub fn access(node: &Node, uid: u32, gid: u32, want: u32) -> bool {
     if access_as(node, uid, gid, want, false) { return true; }
@@ -794,7 +881,9 @@ pub fn access(node: &Node, uid: u32, gid: u32, want: u32) -> bool {
     if want & 1 == 0 && attr.is_some_and(crate::sysctl::of_network) && crate::syscall::net_admin() { return true; }
     // (the kernel's own work at boot has no task)
     let over = if crate::proc::current_pid() == 0 { uid == 0 } else {
-        crate::proc::with_current(|p| p.inode_capable(ouid, ogid, crate::proc::cred::CAP_DAC_OVERRIDE))
+        // (to read everything and search every directory there is another one)
+        let looks = want & 2 == 0 && (want & 1 == 0 || node.is_dir());
+        crate::proc::with_current(|p| p.inode_capable(ouid, ogid, crate::proc::cred::CAP_DAC_OVERRIDE) || looks && p.inode_capable(ouid, ogid, crate::proc::cred::CAP_DAC_READ_SEARCH))
     };
     over && access_as(node, uid, gid, want, true)
 }

@@ -285,7 +285,7 @@ fn sys_statfs(path: Option<u64>, fd: Option<u64>, out: u64) -> i64 {
             return match put(out, s) { Ok(()) => 0, Err(e) => e };
         }
         match at.node() { Ok(n) => (Some(n), at.flags(), magic(&at.path)), Err(e) => return e }
-    } else { match get_fd_path(fd.unwrap()) { Ok(f) => { let n = file::node_of(&f); let g = f.lock(); (n, g.at.as_ref().map_or(0, |a| a.last().mnt.flags()), magic(&g.path)) } Err(e) => return e } };
+    } else { match get_fd_path(fd.unwrap()) { Ok(f) => { let n = file::node_of(&f); let g = f.lock(); let (at, path) = (g.at.clone(), g.path.clone()); drop(g); (n, at.map_or_else(|| mount::global_flags(&vfs::real(&path)), |a| a.last().mnt.flags()), magic(&path)) } Err(e) => return e } };
     let pseudo = if node.as_ref().is_some_and(crate::cgroup::holds) { 0x6367_7270 } else { pseudo };
     // a namespace is on nsfs, by whatever name it was opened
     let space = node.as_ref().is_some_and(|n| matches!(n.inner.lock().kind, Kind::Ns(_)))
@@ -1613,18 +1613,22 @@ fn sys_fchown(fd: u64, uid: u32, gid: u32) -> i64 { fchange(fd, |n| chown_node(n
 
 fn sys_faccessat(dirfd: i64, p: u64, mode: u32, flags: u64) -> i64 {
     if mode & !7 != 0 || flags as u32 & !(0x200 | 0x100 | 0x1000) != 0 { return EINVAL; }
-    let at = match upath_at(dirfd, p, flags & AT_SYMLINK_NOFOLLOW == 0) { Ok(x) => x, Err(e) => return e };
+    // with the real ids, or the effective ones (AT_EACCESS)
+    let (uid, gid, own) = proc::with_current(|p| if flags & 0x200 != 0 || p.ruid == p.uid && p.rgid == p.gid { (p.uid, p.gid, true) } else { (p.ruid, p.rgid, false) });
+    let may = |n: &Node, want: u32| {
+        if own { return vfs::access(n, uid, gid, want); }
+        let (ouid, ogid) = { let g = n.inner.lock(); (g.uid, g.gid) };
+        let over = proc::with_current(|p| p.real_root() && p.cred.perm & (1 << CAP_DAC_OVERRIDE) != 0 && (p.userns.is_none() || p.inode_mapped(ouid, ogid)));
+        vfs::access_as(n, uid, gid, want, over)
+    };
+    let s = match ustr(p) { Ok(s) if s.is_empty() => return ENOENT, Ok(s) => s, Err(e) => return e };
+    let at = match super::path::resolve_by(dirfd, &s, flags & AT_SYMLINK_NOFOLLOW == 0, &|n| may(n, 1)) { Ok(x) => x, Err(e) => return e };
     if at.file.is_some() { return 0; }
     let n = match at.node() { Ok(n) => n, Err(e) => return e };
     if mode == 0 { return 0; }
-    let (ouid, ogid, special) = { let g = n.inner.lock(); (g.uid, g.gid, matches!(g.kind, Kind::Dev(_) | Kind::Socket(_) | Kind::Fifo(_))) };
-    // with the real ids, or the effective ones (AT_EACCESS)
-    let (uid, gid, over) = proc::with_current(|p| {
-        if flags & 0x200 != 0 || p.ruid == p.uid && p.rgid == p.gid { (p.uid, p.gid, p.inode_capable(ouid, ogid, CAP_DAC_OVERRIDE)) }
-        else { (p.ruid, p.rgid, p.real_root() && p.cred.perm & (1 << CAP_DAC_OVERRIDE) != 0 && (p.userns.is_none() || p.inode_mapped(ouid, ogid))) }
-    });
+    let special = matches!(n.inner.lock().kind, Kind::Dev(_) | Kind::Socket(_) | Kind::Fifo(_));
     if mode & 1 != 0 && !n.is_dir() && at.flags() & mount::NOEXEC != 0 { return EACCES; }
-    if !vfs::access_as(&n, uid, gid, mode & 7, over) { return EACCES; }
+    if !may(&n, mode & 7) { return EACCES; }
     if mode & 2 != 0 && !special { if let Err(e) = at.check_rw() { return e; } }
     0
 }

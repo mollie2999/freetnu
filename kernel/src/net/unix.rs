@@ -67,18 +67,18 @@ pub fn listen(n: &mut NetState, id: usize, backlog: i32) -> i64 {
     0
 }
 
-fn find_bound(n: &NetState, path: &str) -> Option<usize> {
+fn find_bound(n: &NetState, path: &str) -> Result<usize, i64> {
     if !path.starts_with('@') {
-        let node = resolve(path, true).and_then(|a| a.node()).ok()?;
-        if let crate::fs::vfs::Kind::Socket(id) = node.inner.lock().kind { if n.sockets.contains_key(&id) { return Some(id); } }
-        return None;
+        let node = resolve(path, true).and_then(|a| a.node())?;
+        if let crate::fs::vfs::Kind::Socket(id) = node.inner.lock().kind { if n.sockets.contains_key(&id) { return Ok(id); } }
+        return Err(ECONNREFUSED); // no socket, or whose owner is gone
     }
-    n.sockets.iter().find(|(_, s)| s.domain == Domain::Unix && s.unix_path.as_deref() == Some(path)).map(|(k, _)| *k)
+    n.sockets.iter().find(|(_, s)| s.domain == Domain::Unix && s.unix_path.as_deref() == Some(path)).map(|(k, _)| *k).ok_or(ECONNREFUSED)
 }
 
 pub fn connect(n: &mut NetState, id: usize, sa: &[u8]) -> Result<i64, i64> {
     let path = parse_path(sa)?;
-    let target = find_bound(n, &path).ok_or(if path.starts_with('@') { ECONNREFUSED } else { ENOENT })?;
+    let target = find_bound(n, &path)?;
     let (stype, uid, pid, gid) = { let s = n.sockets.get(&id).ok_or(-9i64)?; (s.stype, s.uid, s.pid, s.gid) };
     if stype == SOCK_DGRAM {
         let so = n.sockets.get_mut(&id).unwrap();
@@ -127,7 +127,7 @@ pub fn send(n: &mut NetState, id: usize, data: &[u8], to: Option<&[u8]>, fds: Ve
     let stype = so.stype;
     let from = so.unix_path.clone();
     let target = match to {
-        Some(t) if t.len() > 2 && stype == SOCK_DGRAM => { let p = parse_path(t)?; find_bound(n, &p).ok_or(ECONNREFUSED)? }
+        Some(t) if t.len() > 2 && stype == SOCK_DGRAM => { let p = parse_path(t)?; find_bound(n, &p)? }
         _ => match so.peer { Some(p) => p, None => return Err(match (so.peer_closed, stype == SOCK_DGRAM) { (true, true) => ECONNREFUSED, (true, false) => EPIPE, _ => ENOTCONN }) },
     };
     crate::proc::stamp(stamp_of(target));

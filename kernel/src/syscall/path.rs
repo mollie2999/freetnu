@@ -84,6 +84,14 @@ pub fn upath_how(dirfd: i64, ptr: u64, follow: bool, how: u32) -> Result<At, i64
 /// Resolve a user path relative to `dirfd`. Only the last component may be
 /// missing (creating it is up to the caller); `follow` it if a symlink.
 pub fn resolve_at(dirfd: i64, path: &str, follow: bool) -> Result<At, i64> {
+    let (uid, gid) = creds();
+    resolve_by(dirfd, path, follow, &|n| vfs::search(n, uid, gid))
+}
+
+/// The same with `may`: which directories the caller may search. The one the
+/// path begins at is asked for too, those above it are not: a task can be where
+/// it could not go, after it gave up its rights or was handed a descriptor.
+pub fn resolve_by(dirfd: i64, path: &str, follow: bool, may: &dyn Fn(&Node) -> bool) -> Result<At, i64> {
     let relative = !path.starts_with('/');
     let (view, cwd, cwd_at) = proc::with_current(|p| (p.view.clone(), p.cwd.clone(), if relative { p.cwd_at.clone() } else { None }));
     let (base, start) = if !relative || dirfd == AT_FDCWD { (cwd, cwd_at.map(|c| (*c).clone())) } else {
@@ -93,7 +101,7 @@ pub fn resolve_at(dirfd: i64, path: &str, follow: bool) -> Result<At, i64> {
         (p, if at || view.is_some() { Some(mount::file_pos(&f).ok_or(ENOTDIR)?) } else { None })
     };
     // (with a view or a place of its own the walk below does it)
-    let virt = if view.is_none() && start.is_none() { vfs::physical(&base, path, 0)? } else { vfs::normalize(&base, path) };
+    let (virt, known) = if view.is_none() && start.is_none() { vfs::physical(&base, path, Some(may))? } else { (vfs::normalize(&base, path), 0) };
     // the name of an open file in /proc is that file, whatever has become of
     // the path it was opened by
     if let Some(f) = if follow && !path.ends_with('/') { fd_link(&virt, || view.as_ref().map_or(0, |v| proc_at(v)))? } else { None } {
@@ -125,17 +133,21 @@ pub fn resolve_at(dirfd: i64, path: &str, follow: bool) -> Result<At, i64> {
     let path = path.as_str();
     let dotted = matches!(path.trim_end_matches('/').rsplit('/').next(), Some("." | ".."));
     if view.is_none() && start.is_none() && !vfs::restricted() {
-        let node = match vfs::lookup(&virt, follow) { Ok(n) => Some(n), Err(ENOENT) => None, Err(e) => return Err(e) };
+        let node = match vfs::lookup_as(&virt, follow, known, Some(may)) { Ok(n) => Some(n), Err(ENOENT) => None, Err(e) => return Err(e) };
         return Ok(At { path: virt.clone(), virt, node, pos: None, dotted: false, file: None });
     }
     let confined = view.is_some() || start.is_some();
     let root = match &view { Some(v) => v.root.clone(), None => mount::global_pos() };
-    let (uid, gid) = creds();
-    let search = |n: &Node| vfs::access(n, uid, gid, 1);
     let found = match start {
-        Some(s) => mount::walk_from(&root, s, path, follow, Some(&search))?,
+        Some(s) => mount::walk_from(&root, s, path, follow, Some(may))?,
+        None if confined => mount::walk_from(&root, (*root).clone(), if path.starts_with('/') { path } else { &virt }, follow, Some(may))?,
         // (ordinary tasks: as above, by the text of the path)
-        None => mount::walk_from(&root, (*root).clone(), &virt, follow, if confined { Some(&search) } else { None })?,
+        None => {
+            let (had, rest) = virt.split_at(known.min(virt.len()));
+            let at = mount::walk_from(&root, (*root).clone(), had, true, None)?;
+            if at.missing.is_some() { return Err(ENOENT); }
+            mount::walk(&root, at.pos, 0, if had.is_empty() { rest } else { rest.trim_start_matches('/') }, follow, Some(may))?
+        }
     };
     if let Some(f) = found.file { return Ok(At { path: virt.clone(), virt, node: None, pos: None, dotted: false, file: Some(f) }); }
     let node = if found.missing.is_none() { Some(found.pos.last().node.clone()) } else { None };
@@ -185,10 +197,11 @@ impl At {
     }
     pub fn exists(&self) -> bool { self.node.is_some() }
     pub fn mnt(&self) -> Option<&Arc<Mnt>> { self.pos.as_ref().map(|p| &p.0.last().mnt) }
-    /// Flags of the mount it is on (0: an ordinary path, where none count).
     /// In the tree made at boot, not on a mount of somebody's namespace?
     pub fn pos_none(&self) -> bool { self.pos.is_none() }
-    pub fn flags(&self) -> u32 { self.mnt().map_or(0, |m| m.flags()) }
+    /// Flags of the mount it is on. (An ordinary path has to be gone through
+    /// again for them: for devices, programs and the like, not for every file.)
+    pub fn flags(&self) -> u32 { self.mnt().map_or_else(|| mount::global_flags(&vfs::real(&self.path)), |m| m.flags()) }
     /// On a mount of the caller's own namespace?
     pub fn in_own_ns(&self) -> bool {
         let Some((p, _)) = &self.pos else { return true };
@@ -285,7 +298,7 @@ pub fn fd_check_rw(f: &FileRef) -> Result<(), i64> {
     let (at, path) = { let g = f.lock(); (g.at.clone(), if g.at.is_none() && vfs::restricted() { g.path.clone() } else { String::new() }) };
     match at {
         Some(p) => mount::check_rw(Some(&p.last().mnt)),
-        None if !path.is_empty() && mount::global_flags(&path) & mount::RO != 0 => Err(EROFS),
+        None if !path.is_empty() && mount::global_flags(&vfs::real(&path)) & mount::RO != 0 => Err(EROFS),
         None => Ok(()),
     }
 }
