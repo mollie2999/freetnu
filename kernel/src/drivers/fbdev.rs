@@ -20,6 +20,7 @@ pub fn write(off: usize, data: &[u8]) -> usize {
     let Some(i) = info() else { return 0 };
     let n = data.len().min(size(&i).saturating_sub(off));
     unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), base(&i).add(off), n); }
+    super::fb::painted(off / i.pitch.max(1), (off + n).div_ceil(i.pitch.max(1)));
     n
 }
 

@@ -8,6 +8,7 @@
 //! ring entries, lengths, configuration fields) is checked before use, and
 //! the chain links are kept in our own memory, not read back from the ring.
 pub mod blk;
+pub mod gpu;
 pub mod net;
 pub mod rng;
 pub mod scsi;
@@ -614,8 +615,9 @@ pub fn init() {
 /// Timer tick.
 pub fn tick() {
     rng::tick();
+    gpu::tick();
 }
 
 /// Disks and network cards have ways of their own (block::, NetDriver).
 pub fn suspend() {}
-pub fn resume() { rng::resume(); }
+pub fn resume() { gpu::resume(); rng::resume(); }

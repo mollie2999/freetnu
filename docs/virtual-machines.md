@@ -12,6 +12,7 @@ controller or Intel network card is needed to install it or to boot it.
 | virtio-scsi | 1af4:1004, 1af4:1048 | disks as `/dev/sda`, `/dev/sdb`… (kind `SCSI` in `lsblk` and the installer) |
 | virtio-net | 1af4:1000, 1af4:1041 | `vtnet0`, `vtnet1`… |
 | virtio-rng | 1af4:1005, 1af4:1044 | feeds `/dev/urandom` and `getrandom()` |
+| virtio-gpu | 1af4:1050 | the screen, in 2D, where the firmware leaves no frame buffer: text consoles, `/dev/fb0`, `/dev/dri/card0` |
 
 Each driver works with both PCI transports of the VirtIO specification:
 

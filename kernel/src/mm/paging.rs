@@ -522,7 +522,8 @@ impl AddressSpace {
         match &m.backing {
             Backing::Phys { base } => {
                 let phys = base + (page - m.start);
-                map(self.pml4, page, phys, flags | NOFREE | wc_bits())
+                // (the picture of a virtual display is ordinary memory)
+                map(self.pml4, page, phys, flags | NOFREE | if crate::drivers::virtio::gpu::owns(phys) { 0 } else { wc_bits() })
             }
             Backing::Anon => {
                 let Some(f) = user_frame(true) else { return false };

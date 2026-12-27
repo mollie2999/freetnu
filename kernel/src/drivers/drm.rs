@@ -259,6 +259,7 @@ fn scanout(s: &State, id: u32, rows: Option<(u32, u32)>) {
             }
         }
     }
+    super::fb::painted(y0, y1);
 }
 
 fn take_display(s: &mut State) {

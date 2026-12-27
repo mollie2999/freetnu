@@ -194,6 +194,7 @@ fn load_display_driver() -> Result<(), i64> {
             let Some(d) = boot_device().or_else(|| GPUS.lock().first().map(|g| g.pci)) else { return Ok(()) };
             match image_for(&d) {
                 Some(n) => n,
+                None if crate::drivers::virtio::gpu::active() => return Ok(()),
                 None => {
                     crate::klog!("gpu: no driver image for {:04x}:{:04x}: the display stays on the firmware framebuffer{}", d.vendor, d.device,
                         if d.vendor == 0x10DE { " (drivers: invidio, or the package nouveau-firmware)" } else { "" });

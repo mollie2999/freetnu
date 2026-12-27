@@ -214,7 +214,7 @@ extern "C" fn kmain() -> ! {
     if let Some((_, h, p, a)) = fb_info {
         let v = mm::paging::map_wc(a, h as u64 * p as u64);
         console::remap_framebuffer(v);
-        klog!("fbcon: framebuffer remapped write-combining (PAT) at {:#x}", v);
+        klog!("fbcon: framebuffer remapped write-combining at {:#x}", v);
     }
     syscall_entry::init();
     if PC { klog!("syscall: SYSCALL/SYSRET MSRs programmed (LSTAR fast path)"); }
@@ -251,6 +251,8 @@ extern "C" fn kmain() -> ! {
     for d in pci::DEVICES.lock().iter() {
         klog!("  pci {:02x}:{:02x}.{} [{:04x}:{:04x}] {}", d.bus, d.dev, d.func, d.vendor, d.device, pci::class_name(d.class, d.subclass, d.prog_if));
     }
+
+    drivers::virtio::gpu::probe();
 
     if keyboard::init() {
         klog!("input: AT Translated Set 2 keyboard on i8042 as /dev/input/event0");

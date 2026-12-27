@@ -105,6 +105,7 @@ fn screen() -> Option<(*mut u32, usize, usize, usize, impl Fn([u32; 3]) -> u32)>
 fn wipe() {
     let Some((fb, w, h, stride, _)) = screen() else { return };
     for y in 0..h { for x in 0..w { unsafe { fb.add(y * stride + x).write_volatile(0); } } }
+    super::fb::painted(0, h);
 }
 fn paint() { paint_with(true) }
 fn paint_with(bar: bool) {
@@ -116,6 +117,7 @@ fn paint_with(bar: bool) {
             unsafe { fb.add(y * stride + x).write_volatile(c); }
         }
     }
+    super::fb::painted(0, h);
     if bar { line(a, AT.load(Relaxed) as usize, true); }
 }
 
@@ -133,7 +135,7 @@ pub fn field(dots: Option<usize>, aside: i32) {
     let left = (w - fw) / 2;
     let clear = |x0: usize, x1: usize| for y in top..top + high { for x in x0..x1 { unsafe { fb.add(y * stride + x).write_volatile(0); } } };
     let Some(dots) = dots else {
-        if ASKING.swap(false, SeqCst) { clear(left - 4 * u, left + fw + 4 * u); LAST.store(crate::arch::pit::uptime_ms(), Relaxed); line(a, AT.load(Relaxed) as usize, true); ON.store(true, SeqCst); }
+        if ASKING.swap(false, SeqCst) { clear(left - 4 * u, left + fw + 4 * u); super::fb::painted(top, top + high); LAST.store(crate::arch::pit::uptime_ms(), Relaxed); line(a, AT.load(Relaxed) as usize, true); ON.store(true, SeqCst); }
         return;
     };
     ON.store(false, SeqCst);
@@ -168,6 +170,7 @@ pub fn field(dots: Option<usize>, aside: i32) {
             unsafe { fb.add(y * stride + x).write_volatile(col([c[0] / 16, c[1] / 16, c[2] / 16])); }
         }
     }
+    super::fb::painted(top, top + high);
 }
 
 /// How much of a pixel (0 to 16) at (x, y) a line with round ends covers that
@@ -202,5 +205,6 @@ fn line(a: &Art, at: usize, all: bool) {
             unsafe { fb.add((oy + y) * stride + ox + x).write_volatile(col([mix(0), mix(1), mix(2)])); }
         }
     }
+    super::fb::painted(oy, oy + a.bh);
     *drawn = len;
 }

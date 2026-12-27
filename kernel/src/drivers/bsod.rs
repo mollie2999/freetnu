@@ -62,6 +62,7 @@ pub fn show(name: &str, code: u32, params: [u64; 4], detail: &[String]) {
 
     for l in &text { crate::kprintln!("{}", l); }
     if plain { calm(secs > 0); } else { draw(&text); }
+    super::virtio::gpu::last();
     if secs > 0 {
         let t = crate::arch::pit::uptime_ms();
         while crate::arch::pit::uptime_ms() < t + secs * 1000 { core::hint::spin_loop(); }
