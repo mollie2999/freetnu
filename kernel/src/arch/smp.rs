@@ -77,6 +77,8 @@ pub struct PerCpu {
     pub small: bool,
     /// a kernel thread runs here
     pub kthread: bool,
+    /// the task it goes on with has just been chosen (trap::trap_switched)
+    pub fresh: bool,
     /// how often this CPU has taken the kernel lock (lockup.rs)
     pub bkl_turn: AtomicU32,
     /// Interrupts of its timer, and calls of the other processors to look for work.
@@ -98,7 +100,7 @@ const _: () = assert!(core::mem::offset_of!(PerCpu, bsd_curproc) == 120);
 
 const fn blank() -> PerCpu {
     PerCpu {
-        kstack_top: 0, user_rsp: 0, id: 0, self_ptr: 0, current: AtomicU32::new(0), rush: AtomicBool::new(false), ran_from: 0, rem: false, cut: AtomicU64::new(0), yielded: false, called: AtomicU64::new(0), core: 0, cache: 0, small: false, kthread: false,
+        kstack_top: 0, user_rsp: 0, id: 0, self_ptr: 0, current: AtomicU32::new(0), rush: AtomicBool::new(false), ran_from: 0, rem: false, cut: AtomicU64::new(0), yielded: false, called: AtomicU64::new(0), core: 0, cache: 0, small: false, kthread: false, fresh: false,
         cr3: AtomicU64::new(0), flush: AtomicU32::new(0), flushed: AtomicU32::new(0), empty: AtomicBool::new(false), park: AtomicBool::new(false), online: AtomicBool::new(false), lapic_id: 0, bkl_depth: 0,
         idle_frame: 0, idle_stack_top: 0, busy_ticks: AtomicU64::new(0), idle_ticks: AtomicU64::new(0), timer_irqs: AtomicU64::new(0), calls: AtomicU64::new(0), why: 0, since: 0, lazy: false, wants: false, hurry: false, group: 0,
         tickless_since: AtomicU64::new(0), ldt_want: AtomicU64::new(0), in_irq: 0, bsd_curproc: 0, bkl_turn: AtomicU32::new(0),
@@ -338,9 +340,6 @@ pub fn bkl_exit() {
     c.bkl_depth -= 1;
     if c.bkl_depth == 0 { bkl_free(c); }
 }
-
-#[no_mangle]
-extern "C" fn trap_switched() { bkl_exit(); }
 
 /// Break the lock for the panic screen.
 pub unsafe fn bkl_force_release() { BROKEN.store(true, Ordering::SeqCst); OWNER.store(0, Ordering::Relaxed); this().bkl_depth = 0; }

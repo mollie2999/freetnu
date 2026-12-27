@@ -16,10 +16,11 @@ pub const NEEDS_RESTORER: bool = true;
 /// AT_HWCAP, AT_HWCAP2.
 pub fn hwcap() -> (u64, u64) { (super::cpu::cpuid(1, 0).edx as u64, 0) }
 
-/// Put the frame of `sig`'s handler on the program's stack and let it go on
-/// there. False: there is no such stack.
-pub fn build(p: &mut Process, tf: &mut TrapFrame, space: &crate::mm::paging::AddressSpace, sig: u32, act: SigAction, info: &Info) -> bool {
-    if p.c32.on { frame32(p, tf, space, sig, act, info) } else { frame64(p, tf, space, sig, act, info) }
+/// The frame of `sig`'s handler for the program's stack, for the caller to
+/// write (with no lock held), and registers to go on there. Empty: there is
+/// no such stack.
+pub fn build(p: &mut Process, tf: &mut TrapFrame, _space: &crate::mm::paging::AddressSpace, sig: u32, act: SigAction, info: &Info) -> Frame {
+    if p.c32.on { frame32(p, tf, sig, act, info) } else { frame64(p, tf, sig, act, info) }
 }
 
 const FRAME_SIZE: u64 = 8 + 304 + 128;
@@ -28,7 +29,7 @@ const FRAME_SIZE: u64 = 8 + 304 + 128;
 const UC_SIGCONTEXT_SS: u64 = 2;
 const UC_STRICT_RESTORE_SS: u64 = 4;
 
-fn frame64(p: &mut Process, tf: &mut TrapFrame, space: &crate::mm::paging::AddressSpace, sig: u32, act: SigAction, info: &Info) -> bool {
+fn frame64(p: &mut Process, tf: &mut TrapFrame, sig: u32, act: SigAction, info: &Info) -> Frame {
     let (mut sp, on_alt) = stack_for(p, tf, act, 128);
     let fsz = proc::fpu_size() as u64;
     sp -= fsz + 4; // and FP_XSTATE_MAGIC2
@@ -76,10 +77,6 @@ fn frame64(p: &mut Process, tf: &mut TrapFrame, space: &crate::mm::paging::Addre
     w(&mut buf, u + 296, restore_mask); // uc_sigmask
     let i = 8 + 304;
     buf[i..i + 128].copy_from_slice(&info.seen(&p.ns.pid));
-    let magic2 = !proc::xsave_on() || space.write(fp_addr + fsz, &0x46505845u32.to_le_bytes());
-    if !magic2 || !space.write(fp_addr, &fpu.0[..fsz as usize]) || !space.write(frame, &buf) {
-        return false;
-    }
     tf.rip = act.handler;
     tf.rsp = frame;
     tf.rdi = sig as u64;
@@ -90,7 +87,9 @@ fn frame64(p: &mut Process, tf: &mut TrapFrame, space: &crate::mm::paging::Addre
     tf.cs = USER_CS as u64;
     tf.ss = USER_DS as u64;
     tf.rflags &= !(1 << 10 | 1 << 8 | 1 << 16); // DF, TF, RF
-    true
+    let mut image = fpu.0[..fsz as usize].to_vec();
+    if proc::xsave_on() { image.extend(0x46505845u32.to_le_bytes()); } // FP_XSTATE_MAGIC2
+    alloc::vec![(fp_addr, image), (frame, buf.to_vec())]
 }
 
 /// rt_sigreturn: restore the context saved by `deliver`.
@@ -139,11 +138,11 @@ const F32_INFO: u64 = 16;
 const F32_UC: u64 = 144;
 const F32_SIZE: u64 = 268;
 
-fn frame32(p: &mut Process, tf: &mut TrapFrame, space: &crate::mm::paging::AddressSpace, sig: u32, act: SigAction, info: &Info) -> bool {
+fn frame32(p: &mut Process, tf: &mut TrapFrame, sig: u32, act: SigAction, info: &Info) -> Frame {
     let (mut sp, on_alt) = stack_for(p, tf, act, 0);
     sp &= 0xffff_ffff;
     let fsz = proc::fpu_size() as u64;
-    if sp < fsz + F32_SIZE + 128 { return false; }
+    if sp < fsz + F32_SIZE + 128 { return Frame::new(); }
     sp -= fsz;
     sp &= !63;
     let fp_addr = sp;
@@ -178,7 +177,6 @@ fn frame32(p: &mut Process, tf: &mut TrapFrame, space: &crate::mm::paging::Addre
     }
     let restore_mask = p.sig.saved_mask.take().unwrap_or(p.sig.mask);
     b[(u + 108) as usize..(u + 116) as usize].copy_from_slice(&restore_mask.to_le_bytes());
-    if !space.write(fp_addr, &fpu.0[..fsz as usize]) || !space.write(frame, &b) { return false; }
     tf.rip = act.handler & 0xffff_ffff;
     tf.rsp = frame;
     tf.rax = sig as u64;
@@ -188,7 +186,7 @@ fn frame32(p: &mut Process, tf: &mut TrapFrame, space: &crate::mm::paging::Addre
     tf.ss = USER_DS as u64;
     gdt::load_ds_es(USER_DS, USER_DS);
     tf.rflags &= !(1 << 10 | 1 << 8 | 1 << 16); // DF, TF, RF
-    true
+    alloc::vec![(fp_addr, fpu.0[..fsz as usize].to_vec()), (frame, b.to_vec())]
 }
 
 /// sigreturn (119, `rt` false: the handler's `ret` and libc's `pop eax`

@@ -34,6 +34,8 @@ const F_WC: u32 = 1;
 /// first touch by a read enters the page read-only, so that a later write
 /// has to come back to the pager
 const F_RO_FIRST: u32 = 2;
+/// the pager asks who is running, as real drivers do
+const F_ASKS: u32 = 4;
 
 struct Buf { frames: Mutex<Vec<u64>>, flags: u32, faults: AtomicU64 }
 
@@ -81,6 +83,7 @@ impl DevPager for Pager {
         let idx = ((offset + (addr - m.start)) / 4096) as usize;
         let Some(&frame) = self.0.frames.lock().get(idx) else { return Fault::Bus };
         self.0.faults.fetch_add(1, Ordering::Relaxed);
+        if self.0.flags & F_ASKS != 0 { crate::proc::with_current(|p| core::hint::black_box(p.pid)); }
         let prot = if self.0.flags & F_RO_FIRST != 0 && !write { m.prot & !2 } else { m.prot };
         let cache = if self.0.flags & F_WC != 0 { Cache::Wc } else { Cache::Wb };
         if devmap::enter(sp, addr, frame, prot, cache) { Fault::Done } else { Fault::Oom }

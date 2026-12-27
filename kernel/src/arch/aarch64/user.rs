@@ -32,15 +32,16 @@ fn put(b: &mut [u8], at: usize, v: u64) { b[at..at + 8].copy_from_slice(&v.to_le
 fn word(b: &[u8], at: usize) -> u32 { u32::from_le_bytes(b[at..at + 4].try_into().unwrap()) }
 fn long(b: &[u8], at: usize) -> u64 { u64::from_le_bytes(b[at..at + 8].try_into().unwrap()) }
 
-/// Put the frame of `sig`'s handler on the program's stack and let it go on
-/// there. False: there is no such stack.
-pub fn build(p: &mut Process, tf: &mut TrapFrame, space: &crate::mm::paging::AddressSpace, sig: u32, act: SigAction, info: &Info) -> bool {
+/// The frame of `sig`'s handler for the program's stack, for the caller to
+/// write (with no lock held), and registers to go on there. Empty: there is
+/// no such stack.
+pub fn build(p: &mut Process, tf: &mut TrapFrame, space: &crate::mm::paging::AddressSpace, sig: u32, act: SigAction, info: &Info) -> Frame {
     let (sp, on_alt) = stack_for(p, tf, act, 0);
     // above the frame: where the handler was "called" from, for debuggers
     let link = (sp & !15).wrapping_sub(16);
     let at = link.wrapping_sub(SIZE as u64);
     let back = if act.flags & SA_RESTORER != 0 && act.restorer != 0 { act.restorer } else {
-        let Some(vdso) = space.vmas.lock().iter().find(|m| m.name == "vdso").map(|m| m.start) else { return false };
+        let Some(vdso) = space.vmas.lock().iter().find(|m| m.name == "vdso").map(|m| m.start) else { return Frame::new() };
         vdso + (crate::vdso::CODE + super::vdso::sigreturn()) as u64
     };
     let mut b = alloc::vec![0u8; SIZE];
@@ -65,7 +66,6 @@ pub fn build(p: &mut Process, tf: &mut TrapFrame, space: &crate::mm::paging::Add
     let mut l = [0u8; 16];
     put(&mut l, 0, tf.rbp);
     put(&mut l, 8, tf.lr);
-    if !space.write(link, &l) || !space.write(at, &b) { return false; }
     tf.x[0] = sig as u64;
     tf.x[1] = at;
     tf.x[2] = at + INFO as u64;
@@ -74,7 +74,7 @@ pub fn build(p: &mut Process, tf: &mut TrapFrame, space: &crate::mm::paging::Add
     tf.rsp = at;
     tf.rip = act.handler;
     tf.set_flags(0);
-    true
+    alloc::vec![(link, l.to_vec()), (at, b)]
 }
 
 /// rt_sigreturn: the context `build` saved, as the handler left it.

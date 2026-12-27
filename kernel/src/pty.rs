@@ -73,6 +73,7 @@ pub fn master_close(i: u16) {
     if let Some((fg, sid)) = hup {
         let mut q = HANGUPS.lock();
         for g in [fg, sid] { if g > 1 { q.push(g); } }
+        crate::services::ask(crate::services::HANGUPS);
     }
     release_if_unused(i);
 }

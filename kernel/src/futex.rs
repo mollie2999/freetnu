@@ -9,6 +9,7 @@ use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::cell::Cell;
 use core::sync::atomic::{AtomicU32, Ordering::SeqCst};
 
 /// The word: in private memory the address space and the address, in shared
@@ -186,43 +187,83 @@ pub fn sys_futex_waitv(tf: &mut TrapFrame, list: u64, n: u64, flags: u32, timeou
     sleep(tf, on, ns)
 }
 
-/// A thread died with locks (set_robust_list): mark them, and let one of
-/// those who wait for each find out.
-pub fn robust_exit(procs: &mut BTreeMap<u32, Process>, space: &AddressSpace, head: u64, tid: u32, wide: bool) {
-    let tid = procs.get(&tid).map_or(tid, |p| proc::ns::inner(&p.ns.pid, tid));
-    let word = |at: u64| -> Option<u64> {
-        let mut b = [0u8; 8];
-        space.read(at, &mut b[..if wide { 8 } else { 4 }]).then(|| u64::from_le_bytes(b))
-    };
-    let size = if wide { 8 } else { 4 };
-    let (Some(mut entry), Some(offset), Some(pending)) = (word(head), word(head + size), word(head + 2 * size)) else { return };
-    let offset = if wide { offset } else { offset as u32 as i32 as i64 as u64 };
-    let mut died = |entry: u64, pending: bool| {
-        let at = (entry & !1).wrapping_add(offset);
-        if at & 3 != 0 || !crate::mm::paging::user_range(at, 4) { return; }
-        let Some(phys) = space.user_page(at, true) else { return };
-        // (its other threads go on using the word meanwhile)
-        let w = unsafe { AtomicU32::from_ptr(crate::mm::phys_to_virt(phys) as *mut u32) };
-        loop {
-            let v = w.load(SeqCst);
-            let k = key(space, at, false);
-            // died between letting go and waking the next one
-            if pending && v == 0 { wake_locked(procs, k, 1, u32::MAX); return; }
-            if v & TID_MASK != tid { return; }
-            if w.compare_exchange(v, v & WAITERS | OWNER_DIED, SeqCst, SeqCst).is_err() { continue; }
-            if v & WAITERS != 0 {
-                let n = wake_locked(procs, k, 1, u32::MAX);
-                if n == 0 && k != (space.pml4, at) { wake_locked(procs, (space.pml4, at), 1, u32::MAX); }
-            }
-            return;
-        }
-    };
-    for _ in 0..2048 {
-        if entry & !1 == head || entry == 0 { break; }
-        let next = word(entry & !1);
-        if entry != pending { died(entry, false); }
-        let Some(n) = next else { break };
-        entry = n;
+/// What a thread leaves in its memory when it ends: the locks it still holds
+/// (set_robust_list) are marked, and the word of set_tid_address becomes 0;
+/// one of those who wait for each finds out.
+pub struct Left { space: Arc<AddressSpace>, head: u64, word: u64, tid: u32, wide: bool }
+
+impl Left {
+    /// Taken from the task: it is done once.
+    pub fn of(p: &mut Process) -> Option<Left> {
+        let (head, word) = (core::mem::take(&mut p.robust), core::mem::take(&mut p.clear_tid));
+        if head == 0 && word == 0 { return None; }
+        Some(Left { space: p.space.clone()?, head, word, tid: proc::ns::inner(&p.ns.pid, p.pid), wide: !p.c32.on })
     }
-    if pending != 0 { died(pending, true); }
+
+    /// With the process table locked (`late` false) only memory that is there
+    /// at this moment is touched: to fetch a page may take the disk, or the
+    /// driver of a device, which asks who is running. False: not all of it was
+    /// there. Then all is done once more, late, with no lock held; what has
+    /// been done already is seen from the words.
+    pub fn settle(&self, late: bool, mut wake: impl FnMut(Key) -> u32) -> bool {
+        let there = Cell::new(true);
+        let page = |v: u64, write: bool| {
+            let p = if late { self.space.user_page(v, write) } else { self.space.page_there(v, write) };
+            if p.is_none() { there.set(false); }
+            p
+        };
+        // a word that several threads use
+        let shared = |at: u64| page(at, true).map(|phys| unsafe { AtomicU32::from_ptr(crate::mm::phys_to_virt(phys) as *mut u32) });
+        if self.head != 0 { self.locks(&page, &shared, &mut wake); }
+        // (the lists are in memory that goes when this word is 0)
+        if self.word != 0 && (there.get() || late) && crate::mm::paging::user_range(self.word, 4) {
+            if self.word & 3 != 0 { if late { self.space.write(self.word, &[0; 4]); } else { there.set(false); } }
+            else if let Some(w) = shared(self.word) { w.store(0, SeqCst); }
+            if there.get() || late { self.tell(self.word, &mut wake); }
+        }
+        there.get()
+    }
+
+    /// Another process may wait for it, if it is in shared memory.
+    fn tell(&self, at: u64, wake: &mut impl FnMut(Key) -> u32) {
+        let k = key(&self.space, at, false);
+        if wake(k) == 0 && k != (self.space.pml4, at) { wake((self.space.pml4, at)); }
+    }
+
+    fn locks(&self, page: &impl Fn(u64, bool) -> Option<u64>, shared: &impl Fn(u64) -> Option<&'static AtomicU32>, wake: &mut impl FnMut(Key) -> u32) {
+        let size = if self.wide { 8 } else { 4 };
+        let word = |at: u64| -> Option<u64> {
+            if !crate::mm::paging::user_range(at, size) { return None; }
+            let mut b = [0u8; 8];
+            let one = |at: u64, b: &mut [u8]| page(at, false).map(|p| unsafe { core::ptr::copy_nonoverlapping(crate::mm::phys_to_virt(p), b.as_mut_ptr(), b.len()) });
+            // (nobody promises that it does not lie across two pages)
+            if at & 0xfff <= 0x1000 - size { one(at, &mut b[..size as usize])?; } else { for i in 0..size { one(at + i, &mut b[i as usize..][..1])?; } }
+            Some(u64::from_le_bytes(b))
+        };
+        let (Some(mut entry), Some(offset), Some(pending)) = (word(self.head), word(self.head + size), word(self.head + 2 * size)) else { return };
+        let offset = if self.wide { offset } else { offset as u32 as i32 as i64 as u64 };
+        let mut died = |entry: u64, pending: bool| {
+            let at = (entry & !1).wrapping_add(offset);
+            if at & 3 != 0 || !crate::mm::paging::user_range(at, 4) { return; }
+            let Some(w) = shared(at) else { return };
+            // (its other threads go on using the word meanwhile)
+            loop {
+                let v = w.load(SeqCst);
+                // died between letting go and waking the next one
+                if pending && v == 0 { wake(key(&self.space, at, false)); return; }
+                if v & TID_MASK != self.tid { return; }
+                if w.compare_exchange(v, v & WAITERS | OWNER_DIED, SeqCst, SeqCst).is_err() { continue; }
+                if v & WAITERS != 0 { self.tell(at, wake); }
+                return;
+            }
+        };
+        for _ in 0..2048 {
+            if entry & !1 == self.head || entry == 0 { break; }
+            let next = word(entry & !1);
+            if entry != pending { died(entry, false); }
+            let Some(n) = next else { break };
+            entry = n;
+        }
+        if pending != 0 { died(pending, true); }
+    }
 }

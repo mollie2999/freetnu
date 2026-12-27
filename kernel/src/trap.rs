@@ -127,6 +127,7 @@ pub fn dispatch(frame: *mut TrapFrame) -> *mut TrapFrame {
             { static OFF: AtomicU32 = AtomicU32::new(0); crate::guard::part("sound", &OFF, crate::drivers::sound::tick, crate::drivers::sound::free); }
             proc::tick();
             crate::kthread::tick();
+            crate::services::tick();
             { static OFF: AtomicU32 = AtomicU32::new(0); crate::guard::part("clock of the drivers", &OFF, crate::compat::bsd::tick, || {}); }
             crate::drivers::irq::tick();
             crate::rng::interrupt();
@@ -172,24 +173,42 @@ fn finish(frame: *mut TrapFrame) -> *mut TrapFrame {
     // switched at the outermost level, where the lock is held exactly once
     // and the switch can hand it over
     if crate::arch::smp::this().bkl_depth != 1 { return frame; }
-    if unsafe { (*frame).from_user() } { proc::deferred_exit(); crate::mm::paging::call_undertaker(); if crate::syscall::uring::any() { crate::hardening::stac(); crate::syscall::uring::work(); crate::hardening::clac(); } }
+    if unsafe { (*frame).from_user() } { proc::deferred_exit(); crate::mm::paging::call_undertaker(); crate::services::after(); if crate::syscall::uring::any() { crate::hardening::stac(); crate::syscall::uring::work(); crate::hardening::clac(); } }
     if proc::needs_resched() { switch_from(frame) } else { deliver_at(frame) }
 }
 
-fn deliver_at(mut f: *mut TrapFrame) -> *mut TrapFrame {
-    loop {
-        let tf = unsafe { &mut *f };
-        if core::mem::take(&mut crate::arch::smp::this().rem) && tf.from_user() { proc::rest_of_sleep(); }
-        if !tf.from_user() || proc::signal::deliver(tf) { return f; }
-        // a signal ended or stopped it
-        f = proc::schedule(f);
-    }
+/// What the current task has to do on its way back to the program, on its own
+/// stack: it writes to the program's memory, and may have to wait for it.
+fn deliver_at(f: *mut TrapFrame) -> *mut TrapFrame {
+    let tf = unsafe { &mut *f };
+    let rem = core::mem::take(&mut crate::arch::smp::this().rem);
+    if !tf.from_user() { return f; }
+    if rem { proc::rest_of_sleep(); }
+    // (a signal ended or stopped it: the next one)
+    if proc::signal::deliver(tf) { f } else { switch_from(f) }
 }
 
 /// Leave the current task (`frame` is where it continues) for the next one
-/// to run; returns that one's frame, signals delivered. The caller switches
-/// to it and then lets go of the kernel lock (trap_switched).
-pub fn switch_from(frame: *mut TrapFrame) -> *mut TrapFrame { deliver_at(proc::schedule(frame)) }
+/// to run; returns that one's frame. The caller switches to it and calls
+/// `trap_switched` there.
+pub fn switch_from(frame: *mut TrapFrame) -> *mut TrapFrame {
+    let f = proc::schedule(frame);
+    crate::arch::smp::this().fresh = true;
+    f
+}
+
+/// On the stack of the frame that goes on now. A task that has just been
+/// chosen gets its signals here; when that ends or stops it the answer is
+/// another frame, to be switched to in the same way. Else the kernel lock goes.
+#[no_mangle]
+extern "C" fn trap_switched(f: *mut TrapFrame) -> *mut TrapFrame {
+    while core::mem::take(&mut crate::arch::smp::this().fresh) {
+        let g = deliver_at(f);
+        if g != f { return g; }
+    }
+    crate::arch::smp::bkl_exit();
+    f
+}
 
 // NMIs can interrupt anything, a holder of the console lock included: count
 // them there, report them from the timer.

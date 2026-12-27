@@ -538,6 +538,7 @@ fn exit_one(procs: &mut BTreeMap<u32, Process>, pid: u32, status: i32, todo: &mu
         crate::kthread::interrupt(pid);
         return;
     }
+    if p.kill.take().is_some() { KILLS.fetch_sub(1, Ordering::Relaxed); }
     p.state = State::Zombie(status);
     if p.uring.waiting() { crate::syscall::uring::leave(p, true); }
     // whoever waits for it, or for a file it had
@@ -614,21 +615,25 @@ fn exit_one(procs: &mut BTreeMap<u32, Process>, pid: u32, status: i32, todo: &mu
     }
 }
 
-/// What a thread leaves in its memory when it ends: the word of
-/// set_tid_address, and the robust locks it held.
+/// What ended threads leave in memory that was not there at that moment.
+static LEFT: Mutex<Vec<crate::futex::Left>> = Mutex::new(Vec::new());
+
+/// A thread ends, with the process table locked.
 fn thread_end(procs: &mut BTreeMap<u32, Process>, pid: u32) {
-    let Some(p) = procs.get_mut(&pid) else { return };
-    let Some(s) = p.space.clone() else { return };
-    let (tid, head) = (core::mem::take(&mut p.clear_tid), core::mem::take(&mut p.robust));
-    let wide = !p.c32.on;
-    if head != 0 { crate::futex::robust_exit(procs, &s, head, pid, wide); }
-    if tid != 0 {
-        s.write(tid, &0u32.to_le_bytes());
-        // (another process may wait for it, if it is in shared memory)
-        let key = crate::futex::key(&s, tid, false);
-        crate::futex::wake_locked(procs, key, 1, u32::MAX);
-        if key != (s.pml4, tid) { crate::futex::wake_locked(procs, (s.pml4, tid), 1, u32::MAX); }
-    }
+    let Some(l) = procs.get_mut(&pid).and_then(crate::futex::Left::of) else { return };
+    if !l.settle(false, |k| crate::futex::wake_locked(procs, k, 1, u32::MAX)) { LEFT.lock().push(l); crate::services::ask(crate::services::ENDS); }
+}
+
+/// The current thread is about to end or to become another program, and
+/// nothing is locked: its memory can be fetched.
+pub fn leave_memory() {
+    let Some(l) = with_current(crate::futex::Left::of) else { return };
+    l.settle(true, |k| crate::futex::wake_locked(&mut PROCS.lock(), k, 1, u32::MAX));
+}
+
+/// By the thread of services.rs: the rest of `thread_end`.
+pub fn settle_ends() {
+    for l in core::mem::take(&mut *LEFT.lock()) { l.settle(true, |k| crate::futex::wake_locked(&mut PROCS.lock(), k, 1, u32::MAX)); }
 }
 
 /// Exit every task of a thread group (exit_group, fatal signals).
@@ -661,7 +666,8 @@ static KILLS: AtomicU32 = AtomicU32::new(0);
 /// The current task is about to return to ring 3: if it was killed while it
 /// slept in the kernel, it ends here.
 pub fn deferred_exit() {
-    if KILLS.load(Ordering::Relaxed) == 0 { return; }
+    if !kill_pending() { return; }
+    leave_memory();
     let mut procs = PROCS.lock();
     let pid = current_pid();
     let Some(st) = procs.get_mut(&pid).and_then(|p| p.kill.take()) else { return };
@@ -676,6 +682,7 @@ pub fn kill_pending() -> bool {
 }
 
 pub fn exit_current(code: i32) {
+    leave_memory();
     let mut procs = PROCS.lock();
     let pid = current_pid();
     let tgid = procs.get(&pid).map(|p| p.tgid).unwrap_or(pid);
@@ -684,6 +691,7 @@ pub fn exit_current(code: i32) {
 
 /// exit(2): only the calling thread, unless it is the last one.
 pub fn exit_thread(code: i32) {
+    leave_memory();
     let mut procs = PROCS.lock();
     let pid = current_pid();
     let tgid = procs.get(&pid).map(|p| p.tgid).unwrap_or(pid);
@@ -693,7 +701,6 @@ pub fn exit_thread(code: i32) {
         exit_locked(&mut procs, pid, status);
     } else if others {
         // main() called pthread_exit: the process ends with its last thread
-        thread_end(&mut procs, pid);
         if let Some(p) = procs.get_mut(&pid) {
             p.done = Some(status);
             p.sig.mask = !0;

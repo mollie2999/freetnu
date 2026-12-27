@@ -308,20 +308,7 @@ pub(super) fn dispatch_inner(tf: &mut TrapFrame) {
     proc::ns::translate_in(n, &mut args);
     let [a, b, c, d, e, f] = args;
     proc::call_event(n, a);
-    crate::pty::deliver_pending();
-    crate::drivers::acpi::poll_power_button();
-    crate::drivers::laptop::poll();
-    crate::drivers::xhci::service();
-    crate::drivers::xhci::service_usbfs();
-    crate::drivers::ttyusb::service();
-    crate::drivers::uvc::service();
-    crate::drivers::uaudio::service();
-    crate::drivers::firmware::service();
-    crate::fs::mount::service();
-    crate::fs::diskroot::relieve();
-    crate::fs::diskroot::tend();
-    crate::net::virt::service();
-    crate::cgroup::charge();
+    crate::services::here();
     if crate::mm::pmm::starving() && must_wait(tf, n) { return; }
     if uring::any() { uring::work(); }
     let mut r: i64 = route(tf, n, args);

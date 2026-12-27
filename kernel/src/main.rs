@@ -22,6 +22,7 @@ pub mod time;
 pub mod vdso;
 pub mod trap;
 mod futex;
+pub mod services;
 mod hardening;
 mod rng;
 mod binfmt;

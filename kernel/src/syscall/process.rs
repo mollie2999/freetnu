@@ -1030,6 +1030,8 @@ fn sys_execve(tf: &mut TrapFrame, dirfd: i64, p: u64, argv: u64, envp: u64, flag
     // (musl and glibc expand $ORIGIN from it: /usr/bin/java -> .../jvm/.../bin/java)
     let exe_node = at.node().ok();
     let (exe, exe_at) = { let p = at.path.clone(); match at.pos() { Some(x) => (p, Some(x)), None => (canonical(&p), None) } };
+    // (the locks it held in the old memory, before that is gone)
+    proc::leave_memory();
     // de-thread: other threads of the group die, and this one gets the
     // process's number if it was not the first
     let was = proc::current_pid();

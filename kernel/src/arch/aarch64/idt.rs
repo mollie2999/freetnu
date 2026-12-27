@@ -149,9 +149,13 @@ global_asm!(
     "stp x30, x2, [sp, #240]", "stp x3, x4, [sp, #256]", "stp x0, xzr, [sp, #272]", "stp x6, x5, [sp, #288]",
     "mov x0, sp",
     "bl trap_dispatch",
+    "6:",
     "mov sp, x0",
-    // on the stack we return on: now the kernel lock can go
+    // on the stack we return on: now the kernel lock can go, unless it is
+    // another task's turn after all
     "bl trap_switched",
+    "mov x9, sp", "cmp x0, x9",
+    "b.ne 6b",
     ".global trap_return",
     "trap_return:",
     "msr daifset, #3",
@@ -209,8 +213,11 @@ global_asm!(
     "stp x30, x2, [sp, #240]", "stp x3, x4, [sp, #256]", "stp xzr, xzr, [sp, #272]", "stp xzr, xzr, [sp, #288]",
     "mov x0, sp",
     "bl kswitch_pick",
+    "6:",
     "mov sp, x0",
     "bl trap_switched",
+    "mov x9, sp", "cmp x0, x9",
+    "b.ne 6b",
     "b trap_return",
     "3: ret",
 );

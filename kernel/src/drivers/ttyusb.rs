@@ -52,7 +52,7 @@ static CLOSING: Mutex<Vec<Arc<Port>>> = Mutex::new(Vec::new());
 static CHAN: u8 = 0;
 
 fn by_id(id: i32) -> Option<Arc<Port>> { ALL.lock().iter().find(|p| p.id == id).cloned() }
-fn news(p: Arc<Port>, come: bool) { NEWS.lock().push((p, come)); WAITING.store(true, Release); crate::proc::event(); }
+fn news(p: Arc<Port>, come: bool) { NEWS.lock().push((p, come)); WAITING.store(true, Release); crate::services::ask(crate::services::DEVICES); crate::proc::event(); }
 
 // ------------------------------------------------------------------ for ucom.c
 
