@@ -5,7 +5,7 @@ use crate::fs::file::{self, EventFd, FileKind, O_ACCMODE, O_APPEND, O_CLOEXEC, O
 use super::path::{at_fd, fd_check_rw, set_cwd};
 use super::process::wait_mask;
 use crate::fs::mount;
-use crate::fs::vfs::{Device, Kind, Node};
+use crate::fs::vfs::{Device, Kind, Node, ProcFile};
 use crate::proc::cred::{self, real_id, CAP_CHOWN, CAP_DAC_OVERRIDE, CAP_FOWNER, CAP_FSETID};
 use crate::proc::Block;
 use alloc::collections::BTreeMap;
@@ -458,6 +458,10 @@ pub fn open_how(tf: &mut TrapFrame, dirfd: i64, p: u64, flags: u32, mode: u32, h
     }
     // a disk for oneself: mkfs and fsck learn like this that it is mounted
     if let Some(Device::Blk(b)) = dev { if flags & O_EXCL != 0 && flags & O_PATH == 0 && crate::drivers::block::claimed(b as usize) { return -16; } }
+    // the memory of a program: for those who may debug it (its owner's other
+    // programs may not, when it has more rights than they)
+    let of = match node.inner.lock().kind { Kind::Proc(ProcFile::PidMem(pid)) if flags & O_PATH == 0 => Some(pid), _ => None };
+    if let Some(Err(e)) = of.map(super::pidfd::may_look) { return if e == EPERM { EACCES } else { e }; }
     let f = file::open_node(node, path, flags & !(O_CREAT | O_EXCL | O_TRUNC | O_CLOEXEC));
     if let Some(pos) = at.pos() { f.lock().place(pos); }
     alloc_fd(f, flags & O_CLOEXEC != 0)
@@ -537,7 +541,7 @@ fn write_piece(tf: &mut TrapFrame, fd: u64, buf: u64, len: u64) -> i64 {
 fn seekable(f: &FileRef) -> bool {
     match &f.lock().kind {
         FileKind::Node(n) => matches!(n.inner.lock().kind, Kind::File(_) | Kind::Shm(_) | Kind::Dev(Device::Fb) | Kind::Dev(Device::Kmsg) | Kind::Dev(Device::Blk(_)) | Kind::Dev(Device::BootFile(_))),
-        FileKind::Snapshot(_) => true,
+        FileKind::Snapshot(_) | FileKind::Mem(_) => true,
         _ => false,
     }
 }
@@ -779,6 +783,7 @@ fn sys_lseek(fd: u64, off: i64, whence: u32) -> i64 {
             _ => Ok(0),
         },
         FileKind::Snapshot(d) => Ok(d.len() as i64),
+        FileKind::Mem(_) if whence < 2 => Ok(0),
         // a dma-buf has a size and nothing to read: Mesa asks with SEEK_END
         FileKind::Dev(d) => d.size().map(|s| s as i64).ok_or(ESPIPE),
         _ => Err(ESPIPE),

@@ -116,6 +116,8 @@ pub fn dynamic(name: &str, space: u64) -> Option<alloc::sync::Arc<Node>> {
         add("comm", Kind::Proc(ProcFile::PidComm(pid)), 0o644);
         add("maps", Kind::Proc(ProcFile::PidMaps(pid)), 0o444);
         add("environ", Kind::Proc(ProcFile::PidEnviron(pid)), 0o400);
+        add("mem", Kind::Proc(ProcFile::PidMem(pid)), 0o600);
+        add("auxv", Kind::Proc(ProcFile::PidAuxv(pid)), 0o400);
         add("mounts", Kind::Proc(ProcFile::PidMounts(pid)), 0o444);
         add("mountinfo", Kind::Proc(ProcFile::PidMountinfo(pid)), 0o444);
         add("uid_map", Kind::Proc(ProcFile::PidUidMap(pid)), 0o644);
@@ -193,7 +195,7 @@ pub fn load_tasks(dir: &Node) {
         // (a thread may have gone to other namespaces than the rest)
         let spaces = crate::proc::PROCS.lock().get(&t).map(crate::proc::ns::ids);
         if let Kind::Dir(f) = &mut d.inner.lock().kind {
-            for (n, k, mode) in [("stat", ProcFile::PidStat(t), 0o444), ("status", ProcFile::PidStatus(t), 0o444), ("comm", ProcFile::PidComm(t), 0o644), ("cmdline", ProcFile::PidCmdline(t), 0o444), ("statm", ProcFile::PidStatm(t), 0o444), ("children", ProcFile::PidChildren(t), 0o444)] {
+            for (n, k, mode) in [("stat", ProcFile::PidStat(t), 0o444), ("status", ProcFile::PidStatus(t), 0o444), ("comm", ProcFile::PidComm(t), 0o644), ("cmdline", ProcFile::PidCmdline(t), 0o444), ("statm", ProcFile::PidStatm(t), 0o444), ("children", ProcFile::PidChildren(t), 0o444), ("mem", ProcFile::PidMem(t), 0o600), ("auxv", ProcFile::PidAuxv(t), 0o400), ("maps", ProcFile::PidMaps(t), 0o444)] {
                 { let x = Node::new(Kind::Proc(k), mode, uid, gid); x.inner.lock().disk_size = space; f.insert(String::from(n), x); }
             }
             if let Some(s) = spaces { f.insert(String::from("ns"), ns_dir(s, uid, gid)); }
@@ -375,6 +377,12 @@ pub fn generate(p: ProcFile, space: u64) -> Vec<u8> {
         }
         ProcFile::NetAttr(i, a) => s.push_str(&crate::net::sysfs::read(i, a).unwrap_or_default()),
         ProcFile::PidStatus(pid) => pid_status(pid, &me, &mut s),
+        ProcFile::PidMem(_) => {} // not text (FileKind::Mem)
+        ProcFile::PidAuxv(pid) => {
+            let Some((space, (at, n))) = crate::proc::PROCS.lock().get(&pid).and_then(|p| Some((p.space.clone()?, p.aux_at))) else { return Vec::new() };
+            let mut b = alloc::vec![0u8; n as usize];
+            return if space.read(at, &mut b) { b } else { Vec::new() };
+        }
         ProcFile::PidEnviron(pid) => return block(pid, true).unwrap_or_default(),
         ProcFile::PidCmdline(pid) => match block(pid, false) {
             Some(b) if !b.is_empty() => return b,

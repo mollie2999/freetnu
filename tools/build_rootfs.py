@@ -588,6 +588,8 @@ def main():
     else:
         for f in ("services/35-invidio.service", "scripts/invidio.sh"): os.remove(f"{STAGE}/etc/bootd/{f}")
     install("sndtest", f"{STAGE}/usr/bin/sndtest")
+    # a package elsewhere; where there are none yet it is how one gets programs
+    if not PC: install("tuxjail", f"{STAGE}/usr/bin/tuxjail")
     install("tnufw", f"{STAGE}/usr/sbin/tnufw")
     install("sysinstall", f"{STAGE}/usr/sbin/sysinstall")
     install("tnu-setup", f"{STAGE}/usr/sbin/tnu-setup")

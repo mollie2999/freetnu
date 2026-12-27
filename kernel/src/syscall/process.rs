@@ -546,7 +546,7 @@ fn sys_sysinfo_tnu(out: u64) -> i64 {
 /// hundred in front, "100.6.0-freetnu"; there is no Linux with that number.
 /// Those that show it are known by name.
 pub fn release(plain: bool) -> String {
-    let plain = plain || !contained() && shows();
+    let plain = plain || !contained() && shows() && !packaging();
     fn shows() -> bool {
         const SHOW: &[&str] = &["uname", "fastfetch", "flashfetch", "neofetch", "hyfetch", "pfetch", "screenfetch", "inxi", "hostnamectl", "kinfocenter", "systemsettings", "kcmshell6", "plasmashell", "kde-inhibit",
         "drkonqi", "plasma-systemmonitor", "ksystemstats", "htop", "btop", "bottom", "btm", "glances", "hardinfo", "cpu-x", "gnome-control-center", "xfce4-about", "lxqt-about", "login", "getty", "agetty", "sddm", "sddm-greeter", "sddm-greeter-qt6",
@@ -556,6 +556,19 @@ pub fn release(plain: bool) -> String {
     if plain { return alloc::format!("freetnu-{}", crate::RELEASE); }
     let mut n = crate::RELEASE.split(|c: char| !c.is_ascii_digit()).filter_map(|x| x.parse::<u32>().ok());
     alloc::format!("{}.{}.{}-freetnu", 100 + n.next().unwrap_or(0), n.next().unwrap_or(0), n.next().unwrap_or(0))
+}
+
+/// Is this part of installing a package? The scripts in packages compare what
+/// `uname` says with the least Linux they want (Debian's libc6).
+fn packaging() -> bool {
+    let all = proc::PROCS.lock();
+    let mut at = proc::current_pid();
+    for _ in 0..12 {
+        let Some(p) = all.get(&at) else { return false };
+        if matches!(p.exe.rsplit('/').next().unwrap_or(""), "dpkg" | "rpm" | "dnf" | "dnf5" | "zypper" | "pacman" | "apk" | "xbps-install") { return true; }
+        at = p.ppid;
+    }
+    false
 }
 
 /// In a container (a process namespace of its own): what runs there was made
@@ -1033,6 +1046,7 @@ fn sys_execve(tf: &mut TrapFrame, dirfd: i64, p: u64, argv: u64, envp: u64, flag
         pr.exe_node = exe_node;
         pr.cmdline = args.clone();
         pr.args_at = img.args;
+        pr.aux_at = img.aux;
         cred::exec(pr, setuid, setgid, caps);
         pr.fs_base = 0;
         pr.clear_tid = 0;

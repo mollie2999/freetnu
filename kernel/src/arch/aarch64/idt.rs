@@ -30,6 +30,10 @@ const PAN: u64 = 1 << 22;
 /// timing shall not depend on data.
 const FLAGS: u64 = 0xf << 28 | 1 << 24;
 
+/// Has a debugger ever asked for single steps?
+#[no_mangle]
+static STEPS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 /// A call leaves nothing on the stack.
 pub const CALL_PUSH: u64 = 0;
 
@@ -60,7 +64,7 @@ impl TrapFrame {
     pub fn again(&mut self) { self.rip = self.rip.wrapping_sub(4); }
     pub fn go_on(&mut self) { self.rip = self.rip.wrapping_add(4); }
     /// One instruction, then a trap.
-    pub fn step(&mut self, on: bool) { if on { self.rflags |= 1 << 21; } else { self.rflags &= !(1 << 21); } }
+    pub fn step(&mut self, on: bool) { if on { STEPS.store(true, core::sync::atomic::Ordering::SeqCst); self.rflags |= 1 << 21; } else { self.rflags &= !(1 << 21); } }
     pub fn plain(&mut self) {}
     /// (hardening.rs) May the kernel touch the program's memory here?
     pub fn open(&self) -> bool { self.rflags & PAN == 0 }
@@ -126,6 +130,13 @@ global_asm!(
     "b.ne 2f",
     "msr sp_el0, x1",
     "add x1, sp, #304",
+    // a debugger lets it do one instruction: the processor has a switch for
+    // that besides the bit in PSTATE (asked for only once somebody has)
+    "adrp x9, STEPS", "ldrb w9, [x9, :lo12:STEPS]",
+    "cbz w9, 2f",
+    "ubfx x9, x10, #21, #1",
+    "msr mdscr_el1, x9",
+    "isb",
     "2:",
     // where the stack goes on may be anywhere (a new thread's): the last two
     // registers come from just below it

@@ -13,7 +13,9 @@ pub struct Image { pub entry: u64, pub rsp: u64, pub compat: bool,
     /// from uname(2), as FreeBSD gives it to its Linux programs
     pub glibc: bool,
     /// where the arguments start, the environment starts and ends
-    pub args: (u64, u64, u64) }
+    pub args: (u64, u64, u64),
+    /// the words for the C library (/proc/PID/auxv): where, how many bytes
+    pub aux: (u64, u64) }
 
 fn glibc(l: &Loaded) -> bool { l.interp.as_deref().is_some_and(|i| i.rsplit('/').next().is_some_and(|n| n.starts_with("ld-linux"))) }
 
@@ -256,7 +258,8 @@ pub fn load(space: &AddressSpace, f: &Prog, argv: &[String], envp: &[String], ex
     let brk = (main.end + 0xfff) & !0xfff;
     let brk = brk + 0x1000 + slide(random, 13);
     for b in &space.brk { b.store(brk, core::sync::atomic::Ordering::Relaxed); }
-    Ok(Image { entry, rsp: sp, compat: false, glibc: glibc(&main), args })
+    let aux = 16 * auxv.len() as u64;
+    Ok(Image { entry, rsp: sp, compat: false, glibc: glibc(&main), args, aux: (sp + bytes.len() as u64 - aux, aux) })
 }
 
 // ------------------------------------------------------------ i386
@@ -380,5 +383,6 @@ fn load32(space: &AddressSpace, f: &Prog, argv: &[String], envp: &[String], exec
     if top - sp > USER_STACK_SIZE / 4 { return Err(-7); }
     let brk = ((main.end + 0xfff) & !0xfff) + 0x1000;
     for b in &space.brk { b.store(brk, core::sync::atomic::Ordering::Relaxed); }
-    Ok(Image { entry, rsp: sp, compat: true, glibc: glibc(&main), args })
+    let aux = 8 * auxv.len() as u64;
+    Ok(Image { entry, rsp: sp, compat: true, glibc: glibc(&main), args, aux: (sp + bytes.len() as u64 - aux, aux) })
 }
