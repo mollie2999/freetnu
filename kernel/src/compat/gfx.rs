@@ -244,6 +244,7 @@ pub fn dumb(program: u64, n: i64, most: i64) -> bool {
     if p.pages == 0 && p.dumb == 0 { all.remove(&program); }
     true
 }
+extern "C" fn breathe_c() { crate::arch::smp::breathe(); }
 extern "C" fn charge_c(program: u64, n: i64) -> c_int { charge(program, n) as c_int }
 
 /// Pages of buffers this program made, besides the `mapped` pages it has in its
@@ -526,7 +527,7 @@ pub fn export_symbols() {
         ("freetnu_gfx_page_fill", set_page_fill as *const () as usize), ("freetnu_gfx_fpu_enter", fpu_enter as *const () as usize), ("freetnu_gfx_fpu_exit", fpu_exit as *const () as usize),
         ("freetnu_gfx_flush_caches", flush_caches as *const () as usize), ("freetnu_gfx_fd_reserve", fd_reserve as *const () as usize), ("freetnu_gfx_fd_set", fd_set as *const () as usize),
         ("freetnu_gfx_fd_unset", fd_unset as *const () as usize), ("freetnu_gfx_fd_get", fd_get as *const () as usize), ("freetnu_gfx_tell", tell as *const () as usize),
-        ("freetnu_gfx_acpi_table", acpi_table as *const () as usize), ("freetnu_gfx_program", program as *const () as usize), ("freetnu_gfx_charge", charge_c as *const () as usize),
+        ("freetnu_gfx_acpi_table", acpi_table as *const () as usize), ("freetnu_gfx_program", program as *const () as usize), ("freetnu_gfx_breathe", breathe_c as *const () as usize), ("freetnu_gfx_charge", charge_c as *const () as usize),
         ("freetnu_gfx_capable", capable as *const () as usize),
     ] { export(n, a as u64); }
 }

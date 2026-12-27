@@ -137,6 +137,21 @@ static MADE: Mutex<Vec<(Weak<ShmObj>, u64, u64)>> = Mutex::new(Vec::new());
 fn settle() {
     MADE.lock().retain(|(o, who, pages)| { let there = o.strong_count() != 0; if !there { gfx::dumb(*who, -(*pages as i64), 0); } there });
 }
+/// The program has let go of `obj`. If nobody else has it, its pages are given
+/// back a few at a time, a screen has thousands: the others get their turn in
+/// between. Called with nothing locked, by a system call or a kernel thread.
+fn let_go(obj: Arc<ShmObj>) {
+    const PIECE: u64 = 1 << 20;
+    let mut size = obj.size();
+    while size > 0 && Arc::strong_count(&obj) == 1 {
+        size = (size - 1) / PIECE * PIECE;
+        obj.truncate(size);
+        // (the first is for those on this processor, the second for the rest)
+        if crate::kthread::should_yield() { crate::kthread::yield_now(); } else { smp::breathe(); }
+    }
+    drop(obj);
+    settle();
+}
 fn is_dumb(obj: &Arc<ShmObj>) -> bool { MADE.lock().iter().any(|(o, ..)| core::ptr::eq(o.as_ptr(), Arc::as_ptr(obj))) }
 
 pub fn present() -> bool { super::fbdev::info().is_some() }
@@ -395,7 +410,7 @@ pub fn open(node: &Arc<Node>, flags: u32) -> i64 {
 impl Drop for Card {
     fn drop(&mut self) {
         let key = self.key();
-        *self.my.get_mut() = Mine::default();
+        let mine = core::mem::take(self.my.get_mut());
         let tgid = {
             let mut s = SCREEN.lock();
             if s.master == key { s.master = 0; }
@@ -409,8 +424,14 @@ impl Drop for Card {
                 core::mem::replace(&mut s.owner_tgid, 0)
             } else { 0 }
         };
-        settle();
         super::console::release_display(tgid);
+        // Not here, where the caller may have something locked.
+        if mine.handles.is_empty() && mine.fbs.is_empty() { return; }
+        crate::kthread::WORK.queue(move || {
+            let Mine { handles, fbs, .. } = mine;
+            for f in fbs.into_values() { if let Ok(f) = Arc::try_unwrap(f) { let_go(f.obj); } }
+            for o in handles.into_values() { let_go(o); }
+        });
     }
 }
 
@@ -568,8 +589,7 @@ impl Card {
     fn close_handle(&self, h: u32) -> bool {
         let gone = self.my.lock().handles.remove(&h);
         let was = gone.is_some();
-        drop(gone);
-        settle();
+        if let Some(o) = gone { let_go(o); }
         was
     }
 
@@ -736,9 +756,9 @@ impl Card {
                 need!(4);
                 let id = r32(b, 0);
                 let gone = self.my.lock().fbs.remove(&id);
-                if gone.is_none() { return -2; }
-                let mut s = SCREEN.lock();
-                if nr == 0xAF && s.shown.as_ref().is_some_and(|f| f.0 == id) { s.shown = None; }
+                let Some(gone) = gone else { return -2 };
+                { let mut s = SCREEN.lock(); if nr == 0xAF && s.shown.as_ref().is_some_and(|f| f.0 == id) { s.shown = None; } }
+                if let Ok(f) = Arc::try_unwrap(gone) { let_go(f.obj); }
                 0
             }
             0xAD => { // GETFB

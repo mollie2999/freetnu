@@ -30,6 +30,7 @@ zig cc -target x86_64-linux-musl $cflags -pthread "$here/powercut.c" -o "$out/bi
 zig cc -target x86_64-linux-musl $cflags -pthread "$here/devmap.c" -o "$out/bin/devmap"
 zig cc -target x86_64-linux-musl $cflags "$here/kms.c" -o "$out/bin/kms"
 zig cc -target x86_64-linux-musl $cflags "$here/drmown.c" -o "$out/bin/drmown"
+zig cc -target x86_64-linux-musl $cflags -pthread "$here/gfxlag.c" -o "$out/bin/gfxlag"
 zig cc -target x86_64-linux-musl $cflags "$here/handover.c" -o "$out/bin/handover"
 zig cc -target x86_64-linux-musl $cflags "$here/fwload.c" -o "$out/bin/fwload"
 zig cc -target x86_64-linux-musl $cflags "$here/xetest.c" -o "$out/bin/xetest"
