@@ -1,0 +1,24 @@
+# A memory card by way of OpenBSD's sdmmc, scsi and freetnu/sd.c, as in Realtek's readers (rtsx, which nothing
+# simulates), but behind QEMU's SDHCI and OpenBSD's sdhc: read, written, pulled out while mounted, put in again,
+# and in the reader while the computer sleeps.
+#   dd if=/dev/zero of=card.img bs=1M count=64; mke2fs -t ext4 card.img
+#   QS_PORT=4900 python3 tools/qemu_script.py ISO tests/qemu/sdcard.txt --out LOG --qemu-args "-smp 2 -cpu max -device sdhci-pci -drive if=none,id=card,format=raw,file=card.img -device sd-card,drive=card -fw_cfg name=opt/freetnu.cmdline,string=bsdmmc"
+WAIT login:
+SEND root\n
+WAIT assword
+SEND freetnu\n
+WAIT #
+SEND sleep 4; ls -l /dev/mmcblk0*; mount | grep mmc; M=$(mount | grep mmcblk0 | awk '{print $3}'); dd if=/dev/urandom of=$M/x bs=1M count=20; md5sum $M/x; sync; echo 3 > /proc/sys/vm/drop_caches; md5sum $M/x; echo A"ONE"\n
+WAIT AONE
+MON eject -f card
+SEND sleep 3; ls /dev/mmcblk0; mount | grep -c mmc; ls $M; dmesg | grep -i "sdmmc\|sd0\|mmcblk\|sdhc" | tail; echo B"ONE"\n
+WAIT BONE
+MON change card @CARD@ raw
+SEND sleep 4; mount | grep mmc; md5sum $M/x; echo C"ONE"\n
+WAIT CONE
+SEND dd if=/dev/urandom of=$M/y bs=1M count=9; Y=$(md5sum < $M/y); echo mem > /sys/power/state; sleep 5; mount | grep mmc; [ "$Y" = "$(md5sum < $M/y)" ] && echo "same after s"leep; dmesg | tail -20; echo D"ONE"\n
+SLEEP 6
+MON system_wakeup
+WAIT DONE
+SEND poweroff\n
+SLEEP 5

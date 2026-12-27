@@ -91,6 +91,9 @@ an address for the first 1300 ms, as the firmware of some laptops does.
 `screen=1` (and `ssdt.py ssdt.bin 40 screen`) puts a touch screen beside it on
 the same controller: `tests/qemu/touchscreen.txt`, with a sleep in the middle.
 
+Realtek's card readers (`rtsx`) are not simulated; everything above that driver is tried with
+`tests/qemu/sdcard.txt`: `bsdmmc` on the command line gives QEMU's SDHCI to OpenBSD's `sdhc`.
+
 USB serial adapters: `tests/qemu/serial/run.sh ISO` has QEMU's (an FTDI) with an
 echo at its other end; `tests/progs/serial.c` sends 400 KB both ways at once,
 does not read for a while, tries the requests of Linux, and has it pulled out.

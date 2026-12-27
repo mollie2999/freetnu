@@ -174,13 +174,13 @@
   (`laststop.rs`): the next start leaves out what is most likely at fault
 - [x] Disks: Intel VMD, Intel's RAID mode, IDE, UFS, RAID/SAS/SCSI adapters
 - [x] CD, DVD and Blu-ray drives, ISO 9660, UDF, `eject`
+- [x] Realtek's card readers (rtsx)
 - [x] USB controllers from before xHCI: EHCI, OHCI, UHCI
 - [x] Game controllers, touch screens, pens, `/dev/uinput`
 - [x] USB serial adapters and modems, `stty` for them
 - [x] 64-bit ARM: a kernel stack that runs out is told on a stack kept for that
 
-Next: Wi-Fi for recent Realtek, Qualcomm and MediaTek chips, card readers on PCI,
-PS/2 touchpads, drivers of virtual machines (Hyper-V).
+Next: Wi-Fi for recent Realtek, Qualcomm and MediaTek chips, PS/2 touchpads, drivers of virtual machines (Hyper-V).
 
 ## Done (0.5.23, a failing driver no longer stops the computer)
 

@@ -549,6 +549,7 @@ const EMMC: [u16; 17] = [0x0F14, 0x0F50, 0x2294, 0x5ACC, 0x1ACC, 0x0ACC, 0x31CC,
 static SLOTS: Mutex<Vec<(Arc<Mutex<Host>>, Option<usize>)>> = Mutex::new(Vec::new());
 
 pub fn probe() {
+    if crate::cmdline_arg("bsdmmc").is_some() { return; } // (OpenBSD's sdhc drives them, for tests of what lies above rtsx too)
     let want = crate::cmdline_arg("mmc").unwrap_or("");
     if want == "off" { return; }
     let devs: Vec<PciDevice> = pci::DEVICES.lock().iter().filter(|d| d.class == 0x08 && d.subclass == 0x05).cloned().collect();
