@@ -114,14 +114,14 @@ pub(super) fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u64, fd: i64, off:
                     // sound: the PCM's DMA buffer
                     7 => {
                         let d = match node.inner.lock().kind { Kind::Dev(Device::Snd(d)) => d, _ => 0 };
-                        match crate::drivers::sound::mmap_obj(d, off) {
+                        match crate::drivers::sound::mmap_obj(d, crate::drivers::drm::key_of(&g), off) {
                             Some(obj) => Backing::Shm { obj, offset: 0, shared: true },
                             None => return -6,
                         }
                     }
                     8 => {
                         let n = match node.inner.lock().kind { Kind::Dev(Device::Video(n)) => n, _ => 0 };
-                        match crate::drivers::uvc::mmap_obj(n, off) { Some(obj) => Backing::Shm { obj, offset: 0, shared: true }, None => return EINVAL }
+                        match crate::drivers::uvc::mmap_obj(n, crate::drivers::drm::key_of(&g), off) { Some(obj) => Backing::Shm { obj, offset: 0, shared: true }, None => return EINVAL }
                     }
                     _ => return -19,
                 }

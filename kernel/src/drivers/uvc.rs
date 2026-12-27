@@ -24,7 +24,11 @@ use alloc::vec::Vec;
 use spin::Mutex;
 
 /// A picture size of a format, and the intervals (100 ns units) it comes in
+/// (a range: lowest, highest, step)
 struct Frame { index: u8, w: u32, h: u32, size: u32, default: u32, intervals: Vec<u32>, range: bool }
+/// The largest picture believed, and what the buffers of a program may take together
+const PICTURE: u64 = 128 << 20;
+const BUFFERS: u64 = 512 << 20;
 struct Format { index: u8, fourcc: u32, bpp: u32, compressed: bool, name: &'static str, frames: Vec<Frame> }
 /// An alternate setting: bytes in a packet, more packets per interval, bInterval
 struct Alt { alt: u8, mps: u32, burst: u8, int: u8 }
@@ -148,11 +152,15 @@ fn found(uid: u32, bus: u8, dev: u8, desc: &[u8]) {
                         let Some(f) = c.formats.last_mut() else { continue };
                         // the frame-based descriptor has no buffer size, but a line length in its place
                         let (size, default, count, first) = if k == 0x11 { (0, u32at(d, 17), d[21], 26) } else { (u32at(d, 17), u32at(d, 21), d[25], 26) };
-                        let v: Vec<u32> = (0..if count == 0 { 3 } else { count as usize }).map(|i| u32at(d, first + 4 * i)).filter(|&i| i > 0).collect();
+                        let mut v: Vec<u32> = (0..if count == 0 { 3 } else { count as usize }).map(|i| u32at(d, first + 4 * i)).collect();
+                        // (a range that is none: what the camera calls its default has to do)
+                        let range = count == 0 && v[0] > 0 && v[0] <= v[1];
+                        if count == 0 && !range { v = alloc::vec![default]; }
+                        if !range { v.retain(|&i| i > 0); }
                         let (w, h) = (u16at(d, 5) as u32, u16at(d, 7) as u32);
-                        if v.is_empty() || w == 0 || h == 0 { continue; }
-                        let size = if f.compressed { size.max(w * h) } else { w * h * f.bpp / 8 };
-                        f.frames.push(Frame { index: d[3], w, h, size, default: if default == 0 { v[0] } else { default }, intervals: v, range: count == 0 });
+                        let bytes = if f.compressed { size.max(w * h) as u64 } else { w as u64 * h as u64 * f.bpp as u64 / 8 };
+                        if v.is_empty() || w == 0 || h == 0 || bytes == 0 || bytes > PICTURE { continue; }
+                        f.frames.push(Frame { index: d[3], w, h, size: bytes as u32, default: if default == 0 { v[0] } else { default }, intervals: v, range });
                     }
                     _ => {}
                 }
@@ -161,9 +169,9 @@ fn found(uid: u32, bus: u8, dev: u8, desc: &[u8]) {
                 if d[2] != c.ep { continue; }
                 let m = u16at(d, 4) as u32;
                 if d[3] & 3 == 2 { c.bulk = true; }
-                c.alts.push(Alt { alt, mps: m & 0x7FF, burst: (m >> 11 & 3) as u8, int: d[6] });
+                if m & 0x7FF != 0 { c.alts.push(Alt { alt, mps: m & 0x7FF, burst: (m >> 11 & 3) as u8, int: d[6] }); }
             },
-            0x30 if class == (0x0E, 2) && d.len() >= 6 => if let Some(a) = cams.last_mut().and_then(|c| c.alts.last_mut()) { a.burst = d[2]; },
+            0x30 if class == (0x0E, 2) && d.len() >= 6 => if let Some(a) = cams.last_mut().and_then(|c| c.alts.last_mut()) { a.burst = d[2].min(15); },
             _ => {}
         }
         let _ = iface;
@@ -175,7 +183,8 @@ fn found(uid: u32, bus: u8, dev: u8, desc: &[u8]) {
         if k == 0 { c.ctrls = core::mem::take(&mut ctrls); c.ctrls.sort_by_key(|c| c.id); }
         c.interval = c.formats[0].frames[0].default; c.size = c.formats[0].frames[0].size;
         let mut all = CAMS.lock();
-        c.n = (0..64).find(|n| !all.iter().any(|c| c.n == *n)).unwrap_or(63);
+        let Some(n) = (0..64).find(|n| !all.iter().any(|c| c.n == *n)) else { crate::klog!("uvc: {}: too many cameras", c.name); return };
+        c.n = n;
         crate::klog!("uvc: {} is /dev/video{}: {}", c.name, c.n, c.formats.iter().map(|f| format!("{} up to {}x{}", f.name, f.frames.iter().map(|x| x.w).max().unwrap_or(0), f.frames.iter().map(|x| x.h).max().unwrap_or(0))).collect::<Vec<_>>().join(", "));
         files(&c, k);
         all.push(c);
@@ -370,9 +379,10 @@ pub fn close(n: u8, key: usize) {
 
 fn span(size: u32) -> u64 { (size as u64).next_multiple_of(4096) }
 
-pub fn mmap_obj(n: u8, off: u64) -> Option<Arc<ShmObj>> {
+/// Only for the file that has asked for the buffers: nobody else sees the pictures.
+pub fn mmap_obj(n: u8, key: usize, off: u64) -> Option<Arc<ShmObj>> {
     let g = CAMS.lock();
-    let c = g.iter().find(|c| c.n == n)?;
+    let c = g.iter().find(|c| c.n == n && c.owner == key)?;
     let first = c.bufs.first()?.obj.size();
     if off % first != 0 { return None; }
     c.bufs.get((off / first) as usize).map(|b| b.obj.clone())
@@ -413,7 +423,7 @@ impl Cam {
     fn nearest_interval(&self, fmt: usize, frame: usize, want: u32) -> u32 {
         let r = &self.formats[fmt].frames[frame];
         if want == 0 { return r.default; }
-        if r.range && r.intervals.len() == 3 { return want.clamp(r.intervals[0], r.intervals[1]); }
+        if r.range { return want.max(r.intervals[0]).min(r.intervals[1]); }
         r.intervals.iter().copied().min_by_key(|i| i.abs_diff(want)).unwrap_or(r.default)
     }
 
@@ -480,7 +490,7 @@ fn call(n: u8, key: usize, req: u32, arg: u64, nonblock: bool) -> Result<Option<
     let video = |b: &[u8], o: usize| if u32at(b, o) == 1 { Ok(()) } else { Err(-22i64) };
     let mut block = false;
     match nr {
-        8 | 5 | 18 | 19 => {
+        8 | 5 | 18 | 19 | 22 => {
             // these change what another program may be using
             video(&b, if nr == 8 { 4 } else { 0 })?;
             let g = CAMS.lock(); let c = g.iter().find(|c| c.n == n).ok_or(-19i64)?;
@@ -523,7 +533,7 @@ fn call(n: u8, key: usize, req: u32, arg: u64, nonblock: bool) -> Result<Option<
             let (count, p) = (u32at(&b, 4) as usize, u64::from_le_bytes(b[24..32].try_into().unwrap()));
             if count > 64 { return Err(-22); }
             for k in 0..count {
-                let at = p + 20 * k as u64;
+                let at = p.wrapping_add(20 * k as u64);
                 let e = crate::syscall::uslice(at, 20)?.to_vec();
                 let v = u32at(&e, 12) as i32;
                 let r = match nr { 71 => ctrl(n, u32at(&e, 0), None), 72 => ctrl(n, u32at(&e, 0), Some(v)), _ => range(n, u32at(&e, 0)).map(|r| v.clamp(r[0], r[1].max(r[0]))) };
@@ -548,7 +558,8 @@ fn call(n: u8, key: usize, req: u32, arg: u64, nonblock: bool) -> Result<Option<
             if let Some((size, _, got)) = said {
                 let f = &mut c.formats[fmt];
                 if f.compressed && size > 0 && size < 1 << 26 { f.frames[frame].size = size; }
-                c.size = f.frames[frame].size;
+                // (buffers that exist are as large as they are)
+                if c.bufs.is_empty() { c.size = f.frames[frame].size; }
                 (c.fmt, c.frame, c.interval) = (fmt, frame, if got > 0 { got } else { iv });
             }
             if nr == 22 { c.put_parm(&mut b) } else { c.put_format(&mut b, fmt, frame) }
@@ -574,7 +585,8 @@ fn call(n: u8, key: usize, req: u32, arg: u64, nonblock: bool) -> Result<Option<
                     if c.on { return Err(-16); }
                     c.drop_buffers(); c.owner = if want == 0 { 0 } else { key };
                     let size = span(c.size);
-                    for _ in 0..want.min(32) {
+                    for k in 0..want.min(32) as u64 {
+                        if k > 0 && (k + 1) * size > BUFFERS { break; }
                         let o = ShmObj::new(size);
                         if !(0..size / 4096).all(|p| o.frame(p as usize).is_some()) { break; }
                         c.bufs.push(Buf { obj: Arc::new(o), queued: false, done: false, used: 0, error: false, us: 0, seq: 0 });
@@ -615,7 +627,7 @@ fn call(n: u8, key: usize, req: u32, arg: u64, nonblock: bool) -> Result<Option<
                     if r.range && i > 0 { return Err(-22); }
                     let first = *r.intervals.get(i).ok_or(-22i64)?;
                     b[16..].fill(0);
-                    if r.range && r.intervals.len() == 3 { w(&mut b, 16, 3); for k in 0..3 { w(&mut b, 20 + 8 * k, r.intervals[k]); w(&mut b, 24 + 8 * k, 10_000_000); } }
+                    if r.range { w(&mut b, 16, 3); for k in 0..3 { w(&mut b, 20 + 8 * k, r.intervals[k]); w(&mut b, 24 + 8 * k, 10_000_000); } }
                     else { w(&mut b, 16, 1); w(&mut b, 20, first); w(&mut b, 24, 10_000_000); }
                 }
                 _ => return Err(-25),

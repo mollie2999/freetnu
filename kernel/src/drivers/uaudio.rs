@@ -167,7 +167,7 @@ fn parse(cfg: &[u8]) -> Parsed {
                 (a.ep, a.attr, a.mps, a.burst, a.int) = (d[2], d[3], mps, burst, d[6].max(1));
                 ss = true;
             }
-            0x30 if ss && d.len() >= 6 => if let Some((a, ..)) = cur.as_mut() { a.burst = d[2]; },
+            0x30 if ss && d.len() >= 6 => if let Some((a, ..)) = cur.as_mut() { a.burst = d[2].min(15); },
             0x25 if d.len() >= 4 && d[2] == 1 => if let Some((a, ..)) = cur.as_mut() { if !p.two && a.feedback.is_none() { a.rate_ctl = d[3] & 1 != 0; } },
             _ => {}
         }
@@ -544,8 +544,8 @@ pub fn tick() {
 fn with<R>(n: u8, f: impl FnOnce(&mut Card) -> R) -> Option<R> { CARDS.lock().iter_mut().find(|c| c.n == n).map(f) }
 fn way(sub: u8) -> usize { if sub == 3 { 1 } else { 0 } }
 
-pub fn pcm(n: u8, sub: u8, key: usize, nr: u32, b: &mut [u8], nonblock: bool, append: bool) -> Ioctl {
-    with(n, |c| sound::pcm_on(&mut c.dev, &mut c.pcm[way(sub)], key, nr, b, nonblock, append)).unwrap_or(Ioctl::Done(-19))
+pub fn pcm(n: u8, sub: u8, key: usize, nr: u32, b: &mut [u8], data: &mut sound::Data, nonblock: bool, append: bool) -> Ioctl {
+    with(n, |c| sound::pcm_on(&mut c.dev, &mut c.pcm[way(sub)], key, nr, b, data, nonblock, append)).unwrap_or(Ioctl::Done(-19))
 }
 
 pub fn poll(n: u8, sub: u8) -> u16 {
@@ -561,7 +561,7 @@ pub fn close(n: u8, sub: u8, key: usize) {
     with(n, |c| if sound::left(&mut c.pcm[way(sub)], key) { c.dev.run(way(sub), false); c.dev.release(way(sub)); });
 }
 
-pub fn ring(n: u8, sub: u8) -> Option<Arc<ShmObj>> { with(n, |c| c.dev.ring[way(sub)].as_ref().map(|r| r.0.clone())).flatten() }
+pub fn ring(n: u8, sub: u8, key: usize) -> Option<Arc<ShmObj>> { with(n, |c| if !c.pcm[way(sub)].used_by(key) { None } else { c.dev.ring[way(sub)].as_ref().map(|r| r.0.clone()) }).flatten() }
 
 /// /dev/snd/controlCn
 pub fn control(n: u8, key: usize, nr: u32, b: &mut [u8], arg: u64) -> i64 {
@@ -579,7 +579,7 @@ pub fn control(n: u8, key: usize, nr: u32, b: &mut [u8], arg: u64) -> i64 {
             sound::wr_str(b, 248, 128, &format!("USB{:04x}:{:04x}", c.dev.ids.0, c.dev.ids.1));
             0
         }
-        0x30 => { let cur = i32::from_le_bytes([b[0], b[1], b[2], b[3]]); sound::wr_u32(b, 0, if cur < 0 { 0 } else { u32::MAX }); 0 }
+        0x30 => { let cur = u32at(b, 0) as i32; sound::wr_u32(b, 0, if cur < 0 { 0 } else { u32::MAX }); 0 }
         0x31 => {
             let (dev, stream) = (u32at(b, 0), u32at(b, 8));
             if dev != 0 || stream > 1 || c.dev.line[stream as usize].is_none() { return -2; }

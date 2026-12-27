@@ -100,7 +100,10 @@ int main(int c, char **v) {
     int n = begin(fd, 4); check("buffers, mapping, start", n == 4);
     struct pollfd p = { fd, POLLIN, 0 };
     int two = open(dev, O_RDWR); struct v4l2_requestbuffers r = { .count = 2, .type = 1, .memory = 1 };
-    check("a second program: may look, may not take it", two >= 0 && !ioctl(two, VIDIOC_QUERYCAP, &q) && ioctl(two, VIDIOC_REQBUFS, &r) == -1 && errno == EBUSY); close(two);
+    check("a second program: may look, may not take it", two >= 0 && !ioctl(two, VIDIOC_QUERYCAP, &q) && ioctl(two, VIDIOC_REQBUFS, &r) == -1 && errno == EBUSY);
+    check("nor see its pictures", mmap(0, 4096, PROT_READ, MAP_SHARED, two, 0) == MAP_FAILED && errno == EINVAL);
+    struct v4l2_streamparm rate = { .type = 1 }; rate.parm.capture.timeperframe.numerator = 1; rate.parm.capture.timeperframe.denominator = 5;
+    check("nor change their rate", ioctl(two, VIDIOC_S_PARM, &rate) == -1 && errno == EBUSY); close(two);
     e = take(fd, 30, 320, 240, &fps, &lost, &used); printf("320x240: %.2f/s, %d left out\n", fps, lost);
     check("30 whole pictures of 320x240", e == 0); check("in their rate", fps > 8 && fps < 12);
     end(fd, n);
