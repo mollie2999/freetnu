@@ -66,7 +66,12 @@ pub(super) struct Uas { alt: u8, lines: Vec<Line>, streams: bool,
     sense: [u8; 18] }
 
 #[derive(Clone, Copy, PartialEq)]
-enum State { Free, Going, Over(u8) }
+enum State { Free, Going,
+    /// It went well, said the disk (when), but the end of its data has not been seen: on the older controllers
+    /// that can come later. If it does not come, there was less data.
+    Told(u64),
+    Over(u8) }
+impl State { fn busy(self) -> bool { matches!(self, State::Going | State::Told(_)) } }
 /// One command: what it is, its buffer, and how far it is. `open`: its data is on a ring; `td`: where.
 pub(super) struct Lane { data: u64, state: State, lun: u8, cdb: ([u8; 16], usize), read: bool, len: usize, moved: usize, open: bool, td: (usize, usize), since: u64, waited: bool, sense: [u8; 18] }
 impl Lane {
@@ -216,9 +221,9 @@ impl Hc {
         let Some(k) = u.lines[line].rings.iter().position(|r| at & !0xFFF == r.phys) else { if !good { u.sick = Some("a pipe has failed"); } return };
         if !good { u.sick = Some(["the pipe for commands has failed", "the pipe for statuses has failed", "the pipe for data that comes has failed", "the pipe for data that goes has failed"][line & 3]); return; }
         let Some(l) = m.lanes.get_mut(k) else { return };
-        if l.state != State::Going { return; }
+        if !l.state.busy() { return; }
         match line {
-            1 => {
+            1 if l.state == State::Going => {
                 let iu = unsafe { core::slice::from_raw_parts(phys_to_virt(u.page + STATUS + (k * ROOM) as u64) as *const u8, ROOM) };
                 let n = ROOM - left.min(ROOM);
                 if n < 4 || u16::from_be_bytes([iu[2], iu[3]]) as usize != k + 1 { u.sick = Some("a status is for no command"); return; }
@@ -230,7 +235,8 @@ impl Hc {
                         // (there are two forms: here it is the older one)
                         if s.len() >= 4 && s[0] & 0x7F >= 0x72 { (l.sense[0], l.sense[2], l.sense[7], l.sense[12], l.sense[13]) = (0x70, s[1] & 15, 10, s[2], s[3]); }
                         else { let n = s.len().min(18); l.sense[..n].copy_from_slice(&s[..n]); }
-                        l.state = State::Over(iu[6]);
+                        if iu[6] == 0 { u.tries = 0; }
+                        l.state = if iu[6] == 0 && l.open { State::Told(pit::uptime_us()) } else { State::Over(iu[6]) };
                     }
                     // it wants the data (without streams)
                     6 | 7 if !u.streams && l.len > 0 && !l.open && l.moved == 0 && (iu[0] == 6) == l.read => { self.uas_ask(mi, k); self.uas_data(mi, k); return; }
@@ -245,10 +251,19 @@ impl Hc {
                 let page = (i + RING_TRBS - 1 - l.td.0) % (RING_TRBS - 1);
                 if i >= RING_TRBS - 1 || page >= l.td.1 { return; }
                 l.moved = ((page + 1) * 4096).min(l.len).saturating_sub(left);
-                if code == 13 || page + 1 == l.td.1 { l.open = false; }
+                if code == 13 || page + 1 == l.td.1 {
+                    l.open = false;
+                    if l.state != State::Going { l.state = State::Over(0); if l.waited { crate::kthread::kwakeup(chan(m.id as u64)); } }
+                }
             }
             _ => {}
         }
+    }
+
+    /// The end of the data that has not come is not waited for any longer.
+    fn uas_settle(&mut self, mi: usize) {
+        let now = pit::uptime_us();
+        for l in &mut self.mscs[mi].lanes { if matches!(l.state, State::Told(t) if now.saturating_sub(t) > 10_000) { l.state = State::Over(0); } }
     }
 
     /// What is wrong with it, if this does not work any more: also when a command takes too long.
@@ -256,27 +271,38 @@ impl Hc {
         let m = &self.mscs[mi];
         let now = pit::uptime_us();
         let late = |us: u64| m.lanes.iter().any(|l| l.state == State::Going && now.saturating_sub(l.since) > if l.len == 0 { us * 4 } else { us });
-        m.uas.as_ref()?.sick.or_else(|| late(15_000_000).then_some("a command takes too long")).or_else(|| (late(50_000) && self.unplugged(m.slot)).then_some("it was pulled out"))
+        m.uas.as_ref()?.sick.or_else(|| late(10_000_000).then_some("a command takes too long")).or_else(|| (late(50_000) && self.unplugged(m.slot)).then_some("it was pulled out"))
     }
 
     /// A command is over, but not its data: that is taken from the ring. (The others on the pipe go on.)
     fn uas_clear(&mut self, mi: usize) {
-        for k in 0..self.mscs[mi].lanes.len() {
-            let m = &mut self.mscs[mi];
-            let (Some(u), slot, l) = (&mut m.uas, m.slot, &mut m.lanes[k]) else { return };
-            if !l.open || l.state == State::Going { continue; }
-            l.open = false;
-            let (line, read) = (if l.read { 2 } else { 3 }, l.read);
+        if !self.mscs[mi].lanes.iter().any(|l| l.open && !l.state.busy()) { return; }
+        // (the word of it may still be on its way)
+        while let Some(t) = self.next_event() { self.handle_async(t); }
+        for read in [true, false] {
+            let m = &self.mscs[mi];
+            if !m.lanes.iter().any(|l| l.open && l.read == read && !l.state.busy()) { continue; }
+            let (Some(u), slot) = (&m.uas, m.slot) else { return };
+            let (line, streams) = (if read { 2 } else { 3 }, u.streams);
             let dci = u.lines[line].dci;
-            let (ring, stream) = u.ring(line, k);
-            let deq = ring.next() | if stream != 0 { 1 << 1 } else { 0 };
             let ep = (dci as u32) << 16 | (slot as u32) << 24;
-            let ok = self.command([0, 0, 0, 15 << 10 | ep]).is_some() // Stop Endpoint
-                && self.command([deq as u32, (deq >> 32) as u32, stream << 16, TRB_SET_TR_DEQ << 10 | ep]).is_some();
+            let mut ok = self.command([0, 0, 0, 15 << 10 | ep]).is_some(); // Stop Endpoint
+            // Those that go on do so where they were. For all others the controller hears where their next data
+            // will be: it may have forgotten that it has done the last.
+            let on = |l: &Lane| l.open && l.read == read && l.state.busy();
+            for k in 0..self.mscs[mi].lanes.len() {
+                let m = &mut self.mscs[mi];
+                if on(&m.lanes[k]) { continue; }
+                let Some(u) = &mut m.uas else { return };
+                let (ring, stream) = u.ring(line, k);
+                let deq = ring.next() | if stream != 0 { 1 << 1 } else { 0 };
+                ok = ok && self.command([deq as u32, (deq >> 32) as u32, stream << 16, TRB_SET_TR_DEQ << 10 | ep]).is_some();
+                let l = &mut self.mscs[mi].lanes[k];
+                if l.read == read { l.open = false; }
+            }
             if !ok { if let Some(u) = &mut self.mscs[mi].uas { u.sick = Some("a pipe does not stop"); } return; }
-            for j in 0..self.mscs[mi].lanes.len() {
-                let l = &self.mscs[mi].lanes[j];
-                if l.open && l.read == read && l.state == State::Going { self.ring_bell(slot, dci, if stream != 0 { j as u32 + 1 } else { 0 }); }
+            for k in 0..self.mscs[mi].lanes.len() {
+                if on(&self.mscs[mi].lanes[k]) { self.ring_bell(slot, dci, if streams { k as u32 + 1 } else { 0 }); }
             }
         }
     }
@@ -286,10 +312,11 @@ impl Hc {
         let id = self.mscs[mi].id as u64;
         if let Some(l) = self.mscs[mi].lanes.get_mut(k) { l.waited = self.naps; }
         loop {
-            match self.mscs[mi].lanes.get(k).map(|l| l.state) { Some(State::Over(s)) => return s, Some(State::Going) => {} _ => return LOST }
+            self.uas_settle(mi);
+            let told = match self.mscs[mi].lanes.get(k).map(|l| l.state) { Some(State::Over(s)) => return s, Some(State::Going) => false, Some(State::Told(_)) => true, _ => return LOST };
             if self.uas_ill(mi).is_some() { return LOST; }
             if let Some(t) = self.next_event() { self.handle_async(t); continue; }
-            if !self.nap(chan(id), 100) { core::hint::spin_loop(); }
+            if !self.nap(chan(id), if told { 5 } else { 100 }) { core::hint::spin_loop(); }
         }
     }
 
@@ -307,7 +334,7 @@ impl Hc {
             self.uas_clear(mi);
             match &self.mscs[mi].uas { None => return self.scsi(mi, lun, cdb, read, len), Some(u) if u.tries > 3 => return Err(()), _ => {} }
             // (with one lane only, a write may be in it)
-            if self.mscs[mi].lanes.first().is_none_or(|l| l.state == State::Going) { self.uas_wait(mi, 0); continue; }
+            if self.mscs[mi].lanes.first().is_none_or(|l| l.state.busy()) { self.uas_wait(mi, 0); continue; }
             self.uas_begin(mi, 0, lun, cdb, read, len);
             let status = self.uas_wait(mi, 0);
             if status == LOST { continue; }
@@ -332,7 +359,7 @@ impl Hc {
         if u.tries >= 99 || self.unplugged(slot) {
             (u.sick, u.tries) = (Some("it was pulled out"), 99);
             self.mscs[mi].uas = Some(u);
-            for l in &mut self.mscs[mi].lanes { if l.state == State::Going { l.state = State::Over(LOST); } l.open = false; }
+            for l in &mut self.mscs[mi].lanes { if l.state.busy() { l.state = State::Over(LOST); } l.open = false; }
             return;
         }
         crate::klog!("usb: disk {}: {}: {}", id, why, if u.plain.is_some() { "from now on it gets one command at a time" } else { "it begins anew" });
@@ -360,21 +387,39 @@ impl Hc {
         for k in 0..self.mscs[mi].lanes.len() {
             let l = &mut self.mscs[mi].lanes[k];
             l.open = false;
-            if l.state != State::Going { continue; }
+            if !l.state.busy() { continue; }
             l.state = State::Over(LOST);
             // (what is read, and what somebody waits for, is asked for again by whoever wants it)
             if !l.read && !l.waited { let ok = self.uas_again(mi, k); self.mscs[mi].lanes[k].state = State::Over(if ok { 0 } else { LOST }); }
         }
     }
 
+    /// The command of lane `k` once more, also if the disk has to begin anew, or go on in the other way, for it.
+    fn uas_rescue(&mut self, mi: usize, k: usize) -> bool {
+        for _ in 0..3 {
+            if self.uas_again(mi, k) { return true; }
+            let Some(why) = self.uas_ill(mi) else { return false };
+            (self.mscs[mi].lanes[k].state, self.mscs[mi].lanes[k].open) = (State::Over(LOST), false);
+            self.uas_down(mi, why);
+        }
+        false
+    }
     /// The command of lane `k` once more, with patience.
     fn uas_again(&mut self, mi: usize, k: usize) -> bool {
-        for _ in 0..3 {
+        let (mut left, mut busy) = (3, 0);
+        while left > 0 {
+            left -= 1;
             if self.mscs[mi].uas.is_some() {
                 if self.uas_ill(mi).is_some() { return false; }
                 self.uas_clear(mi);
                 self.uas_go(mi, k);
-                match self.uas_wait(mi, k) { 0 => return self.mscs[mi].lanes[k].moved == self.mscs[mi].lanes[k].len, LOST => return false, _ => {} }
+                match self.uas_wait(mi, k) {
+                    0 if self.mscs[mi].lanes[k].moved == self.mscs[mi].lanes[k].len => return true,
+                    LOST => return false,
+                    // BUSY, TASK SET FULL: it says to come later
+                    8 | 0x28 if busy < 40 => { (left, busy) = (left + 1, busy + 1); self.rest(50); }
+                    _ => {}
+                }
                 continue;
             }
             // (the transport has one buffer: for now it is this one)
@@ -394,9 +439,9 @@ impl Hc {
 impl UsbDisk {
     /// Does it take several commands? (Not without waiting for the controllers: with the kernel lock.)
     pub(super) fn tagged(&mut self) -> bool {
-        let on = HCS.lock().get(self.hc).is_some_and(|h| h.mscs.iter().any(|m| m.id == self.id && m.uas.as_ref().is_some_and(|u| u.streams)));
-        self.most = if on { MOST } else { MSC_BUF };
-        on || HCS.lock().get(self.hc).is_some_and(|h| h.mscs.iter().any(|m| m.id == self.id && m.uas.is_some()))
+        let streams = HCS.lock().get(self.hc).and_then(|h| h.mscs.iter().find(|m| m.id == self.id)).and_then(|m| m.uas.as_ref()).map(|u| u.streams);
+        self.most = if streams == Some(true) { MOST } else { MSC_BUF };
+        streams.is_some()
     }
 
     /// Take note of the writes and flushes that have ended. True: some go on.
@@ -407,13 +452,14 @@ impl UsbDisk {
         let found = h.and_then(|h| h.mscs.iter().position(|m| m.id == self.id).map(|mi| (h, mi)));
         let Some((h, mi)) = found else { self.tags.clear(); self.failed = true; return false };
         if let Some(why) = h.uas_ill(mi) { h.uas_down(mi, why); }
+        h.uas_settle(mi);
         for i in (0..self.tags.len()).rev() {
             let (k, lba, n) = self.tags[i];
             let Some(l) = h.mscs[mi].lanes.get(k) else { self.tags.swap_remove(i); self.failed = true; continue };
-            let mut ok = match l.state { State::Going => continue, State::Over(s) => s == 0 && l.moved == l.len || s == 0 && h.mscs[mi].uas.is_none(), State::Free => false };
+            let mut ok = match l.state { State::Going | State::Told(_) => continue, State::Over(s) => s == 0 && l.moved == l.len || s == 0 && h.mscs[mi].uas.is_none(), State::Free => false };
             // ILLEGAL REQUEST: it does not know the command that empties the cache
             if !ok && n == 0 && l.sense[2] & 15 == 5 { self.no_cache = true; ok = true; }
-            if !ok && h.mscs[mi].uas.is_some() { ok = h.uas_again(mi, k); }
+            if !ok && h.mscs[mi].uas.is_some() { ok = h.uas_rescue(mi, k); }
             if !ok { crate::klog!("usb: {} of block {} (+{}) failed", if n == 0 { "emptying the cache" } else { "writing" }, lba, n); self.failed = true; }
             h.mscs[mi].lanes[k].state = State::Free;
             self.tags.swap_remove(i);
@@ -486,8 +532,9 @@ impl UsbDisk {
                 let mi = h.mscs.iter().position(|m| m.id == self.id)?;
                 if h.mscs[mi].uas.is_none() { return if next == 0 { None } else { Some(false) }; }
                 while h.own_event(mi) {}
+                h.uas_settle(mi);
                 // (`read` clears up, and tries again)
-                if h.uas_ill(mi).is_some() || next == 0 && h.mscs[mi].lanes.iter().any(|l| l.open && l.state != State::Going) { return Some(false); }
+                if h.uas_ill(mi).is_some() || next == 0 && h.mscs[mi].lanes.iter().any(|l| l.open && !l.state.busy()) { return Some(false); }
                 for k in 0..h.mscs[mi].lanes.len().min(LANES) {
                     let l = &mut h.mscs[mi].lanes[k];
                     match l.state {

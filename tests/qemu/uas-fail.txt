@@ -1,0 +1,20 @@
+# Disks with which something goes wrong while they have several commands (devices/dev-testuas.c): nothing
+# that was written may be lost, and nothing that is read may be wrong.
+#   -device qemu-xhci,id=x,p3=8 -device usb-testuas,bus=x.0,how=1,fail=150 -device usb-testuas,bus=x.0,how=2,fail=... ...
+WAIT login:
+SEND root\n
+WAIT assword
+SEND freetnu\n
+WAIT #
+SEND dd if=/dev/urandom of=/tmp/f bs=1M count=40 2>/dev/null; dmesg | grep "mass storage"; lsblk; echo A"ONE"\n
+WAIT AONE
+SEND for d in /dev/sd?; do dd if=/tmp/f of=$d bs=1M conv=fsync 2>&1 | grep -i error; echo 3 > /proc/sys/vm/drop_caches; dd if=$d bs=1M count=40 2>/dev/null | cmp - /tmp/f && echo $d SA"ME"; done; echo A"TWO"\n
+LIMIT 200
+WAIT ATWO
+# and once more all at a time, over what the page cache has
+SEND for d in /dev/sd?; do (dd if=/tmp/f of=$d bs=1M seek=20 conv=fsync 2>&1 | grep -i error; dd if=$d bs=1M skip=20 count=40 2>/dev/null | cmp - /tmp/f && echo $d AG"AIN") & done; wait; echo A"THREE"\n
+WAIT ATHREE
+SEND dmesg | grep -E "usb: |guard|panic|lockup"; echo A"FOUR"\n
+WAIT AFOUR
+SEND poweroff\n
+SLEEP 3

@@ -32,16 +32,26 @@ def disks_ok(log): return [("both keep what is written", "sda SAME" in log and "
 
 def uas(t):
     a = drive(t, "d1", 128) + drive(t, "d2", 128); m = shutil.which("mke2fs") or "/opt/homebrew/opt/e2fsprogs/sbin/mke2fs"
-    for d in ("d1", "d2"): subprocess.run([m, "-q", "-t", "ext4", f"{t}/{d}.img"], check=True)
-    return X + a + "-device usb-uas,id=u,bus=x.0 -device scsi-hd,bus=u.0,drive=d1 " + drive(t, "d3", 128).replace("raw,", "raw,throttling.bps-total=20000000,") + "-device usb-uas,id=w,bus=x.0 -device scsi-hd,bus=w.0,drive=d3 -device qemu-xhci,id=y,p3=0 -device usb-uas,id=v,bus=y.0 -device scsi-hd,bus=v.0,drive=d2 "
+    for d in ("d1", "d2"): subprocess.run([m, "-q", "-t", "ext4", "-b", "4096", f"{t}/{d}.img"], check=True)
+    return X + a + "-device usb-uas,id=u,bus=x.0 -device scsi-hd,bus=u.0,drive=d1,logical_block_size=4096,physical_block_size=4096 " + drive(t, "d3", 128).replace("raw,", "raw,throttling.bps-total=20000000,") + "-device usb-uas,id=w,bus=x.0 -device scsi-hd,bus=w.0,drive=d3 -device qemu-xhci,id=y,p3=0 -device usb-uas,id=v,bus=y.0 -device scsi-hd,bus=v.0,drive=d2 "
 def uas_ok(log):
     b, c = after(log.split("ATHREE")[0], "ATWO"), after(log, "AFIVE")
     return [("several commands at a time", "with several commands at a time" in log), ("both keep what is written", "a SAME" in log and "c SAME" in log), ("reading and writing side by side", len(set(re.findall(r"^([0-9a-f]{32})  -", b, re.M))) == 1 and re.search(r"^300$", b, re.M) is not None),
             ("nothing had to be done again", "begins anew" not in log and "failed" not in log.split("AFIVE")[0].split("AONE")[-1]), ("one is gone, the other stays", "WRITTEN 1" in c and "sdc" in c.split("NAME")[-1] and "sdb" not in c.split("NAME")[-1].split("AFIVE")[0].split("[ ")[0])]
 
-def slept(t):
+def bridges(plain, *hows, bus="qemu-xhci,id=x,p2=8,p3=8", more=""):  # (how, at which transfer): some while they are written, some while they are read
+    return lambda t: f"-device {bus} " + "".join(f"-device usb-testuas,bus=x.0,port={i + 1},how={h},fail={n},plain={plain}{more} " for i, (h, n) in enumerate(hows))
+def bridges_ok(n, words):
+    def f(log):
+        d = after(log, "ATHREE")
+        return [("nothing is lost", len(set(re.findall(r"/dev/sd(.) SAME", log))) == n), ("nor a second time", len(set(re.findall(r"/dev/sd(.) AGAIN", log))) == n),
+                ("it is said what went wrong", all(w in d for w in words)), ("no command was wrong", not re.search("BAD C|TWO PACKETS", log)), ("no fault", not re.search(r"^\[.*(guard:|panic)", d, re.M))]
+    return f
+
+def slept(t, many=False):
     a = drive(t, "d1", 64) + drive(t, "d2", 64); m = shutil.which("mke2fs") or "/opt/homebrew/opt/e2fsprogs/sbin/mke2fs"
     for d in ("d1", "d2"): subprocess.run([m, "-q", "-t", "ext4", f"{t}/{d}.img"], check=True)
+    if many: return X + a + "-device usb-uas,id=u,bus=x.0,port=1 -device scsi-hd,bus=u.0,drive=d1,serial=ONE -device usb-uas,id=v,bus=x.0,port=2 -device scsi-hd,bus=v.0,drive=d2,serial=TWO -device usb-kbd,bus=x.0,port=3 "
     return X + a + "-device usb-hub,bus=x.0,port=1 -device usb-storage,bus=x.0,port=1.1,drive=d1,serial=ONE -device usb-storage,bus=x.0,port=2,drive=d2,serial=TWO -device usb-kbd,bus=x.0,port=3 "
 def slept_ok(log):
     sums = re.findall(r"^([0-9a-f]{32})  -", log, re.M)
@@ -135,8 +145,14 @@ CASES = {
     "usb": ("usb", usb, usb_ok),
     "usb-disk": ("usb-disk", disks, disks_ok),
     "uas": ("uas", uas, uas_ok),
+    "uas-fail": ("uas-fail", bridges("on", (0, 0), (1, 150), (2, 170), (3, 190), (4, 210), (5, 900), (6, 0), (7, 200)), bridges_ok(8, ("statuses has failed", "takes too long", "refuses a command", "data that comes has failed", "one command at a time"))),
+    "uas-again": ("uas-fail", bridges("off", (0, 0), (1, 150), (2, 900), (3, 190), (4, 210), (5, 170)), bridges_ok(6, ("statuses has failed", "takes too long", "refuses a command", "data that goes has failed", "begins anew"))),
+    "uas-slow": ("uas-fail", bridges("off", (0, 0), (1, 150), (2, 170), (3, 190), (4, 210), (5, 900), bus="qemu-xhci,id=x,p2=8,p3=0"), bridges_ok(6, ("statuses has failed", "takes too long", "refuses a command", "data that comes has failed", "begins anew"))),
+    "uas-often": ("uas-fail", bridges("off", (4, 17), (4, 40), (1, 60), (3, 70), (5, 50), more=",often=on"), bridges_ok(5, ("statuses has failed", "refuses a command", "data that ", "begins anew"))),
+    "uas-ehci": ("uas-fail", bridges("off", (0, 0), (1, 150), (4, 210), bus="usb-ehci,id=x"), bridges_ok(3, ("statuses has failed", "begins anew"))),
     "hidraw": ("hidraw", lambda t: PROGS + X + "-device usb-testhid,bus=x.0,port=1,id=key -device usb-kbd,bus=x.0,port=2 ", ok("HIDRAW-OK", "report 00 00 04 00", "ended: I/O error")),
     "usb-sleep": ("usb-sleep", slept, slept_ok),
+    "uas-sleep": ("usb-sleep", lambda t: slept(t, True), slept_ok),
     "mouse": ("mouse", lambda t: X + "-device usb-testmouse,bus=x.0 ", mouse_ok),
     **{f"mousedown{i}": ("mousedown", lambda t, a=a: X + f"-device usb-testmouse,bus=x.0,down=1{a} ", ok("PASS")) for i, a in enumerate(("", ",boot=1", ",boot=2", ",full=1"))},
     "phone": ("phone", lambda t: X, phone_ok),
@@ -163,7 +179,8 @@ def run(iso, name, port, keep):
         text = open(log, "rb").read().decode(errors="replace").replace("\r", "") if os.path.exists(log) else ""
         text = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", text)
         bad = [w for w, good in verdict(text + "\n" + r.stderr) if not good]
-        bad += re.findall(r"KERNEL PANIC.*|SELF-TEST FAILED.*|lockup:.*" + ("" if name.startswith("fail-") else r"|guard: .*"), text)[:3]
+        # (while a disk does not answer to a read, everything waits, up to ten seconds)
+        bad += re.findall(r"KERNEL PANIC.*|SELF-TEST FAILED.*" + ("" if name in ("uas-again", "uas-slow") else "|lockup:.*") + ("" if name.startswith("fail-") else r"|guard: .*"), text)[:3]
         if "TIMEOUT" in r.stdout: bad.append(re.search(".*TIMEOUT.*", r.stdout)[0])
         # what a simulated device says that a real one would not accept
         bad += re.findall(r".*\bERROR\b.*", r.stderr)[:3]
