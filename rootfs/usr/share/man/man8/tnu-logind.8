@@ -165,6 +165,12 @@ signal
 with the reason
 .Ql gone
 for each of its devices.
+While it has control, the user it runs as may open the graphics cards
+.Pq Pa /dev/dri/card Ns Ar N ,
+which otherwise only root and the group
+.Li video
+can: an entry in the access list of the node, see
+.Xr getfacl 1 .
 Control also ends when the controller leaves the bus.
 .It Li ReleaseControl
 Give control and the display back.

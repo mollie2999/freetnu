@@ -7,6 +7,7 @@
 #include <drm/drm_mode.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <grp.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -112,6 +113,12 @@ static struct msg call(const char *from, const char *member, const char *types, 
     for (;;) {
         next(&m);
         if (m.reply_to == id) return m;
+        if (strcmp(m.member, "GetConnectionUnixUser") == 0) {   // ":1.1" is user 1001, ...
+            struct buf b = { .n = 0 };
+            u32(&b, 1000 + m.body[7] - '0');
+            send_msg(2, "org.freedesktop.DBus", NULL, NULL, NULL, m.serial, "u", &b);
+            continue;
+        }
         if (m.kind == 4 && s) *s = m;
     }
 }
@@ -141,6 +148,20 @@ static int show(int fd, struct screen *s)
     return ioctl(fd, DRM_IOCTL_MODE_SETCRTC, &c);
 }
 static uint32_t shown(int fd, struct screen *s) { struct drm_mode_crtc c = { .crtc_id = s->crtc }; return ioctl(fd, DRM_IOCTL_MODE_GETCRTC, &c) < 0 ? 0 : c.fb_id; }
+
+/* may a user who is in no group open the card itself? KWin does, beside TakeDevice */
+static int may_open(uid_t uid)
+{
+    int st;
+    pid_t p = fork();
+    if (p == 0) {
+        if (setgroups(0, NULL) || setgid(uid) || setuid(uid)) _exit(2);
+        int f = open("/dev/dri/card0", O_RDWR);
+        _exit(f >= 0 ? 0 : errno == EACCES ? 1 : 2);
+    }
+    waitpid(p, &st, 0);
+    return WIFEXITED(st) && WEXITSTATUS(st) < 2 ? !WEXITSTATUS(st) : -1;
+}
 
 static void talk(void)
 {
@@ -180,8 +201,10 @@ int main(void)
 
     // the greeter
     struct screen g, u, v;
+    CHECK(may_open(1001) == 0);
     struct msg s, m = control(":1.1", &s);
     CHECK(m.kind == 2);
+    CHECK(may_open(1001) == 1 && may_open(1002) == 0);
     m = device(":1.1", "TakeDevice", 226, 0);
     int greeter = m.fd;
     CHECK(m.kind == 2 && greeter >= 0);
@@ -192,6 +215,7 @@ int main(void)
     // the user's compositor, while the greeter still has its picture up
     m = control(":1.2", &s);
     CHECK(m.kind == 2);
+    CHECK(may_open(1001) == 0 && may_open(1002) == 1);
     uint32_t dev[2]; memcpy(dev, s.body, sizeof dev);
     CHECK(strcmp(s.member, "PauseDevice") == 0 && strcmp(s.to, ":1.1") == 0 && dev[0] == 226 && dev[1] == 0 && strcmp(s.body + 12, "gone") == 0);
     FAILS(show(greeter, &g), EACCES);
@@ -218,9 +242,14 @@ int main(void)
     send_msg(4, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "NameOwnerChanged", 0, "sss", &b);
     m = control(":1.3", &s);
     CHECK(m.kind == 2 && s.member[0] == 0);
+    CHECK(may_open(1002) == 0 && may_open(1003) == 1);
     FAILS(show(again, &v), EACCES);
     m = device(":1.3", "TakeDevice", 226, 0);
     CHECK(m.kind == 2 && m.fd >= 0 && prepare(m.fd, &g) == 0 && show(m.fd, &g) == 0);
+    m = call(":1.3", "ReleaseControl", "", NULL, NULL);
+    CHECK(m.kind == 2 && may_open(1003) == 0);
+    struct stat t;
+    CHECK(stat("/dev/dri/card0", &t) == 0 && (t.st_mode & 07777) == 0660 && t.st_uid == 0 && t.st_gid == 27);
 
     kill(p, SIGKILL); waitpid(p, NULL, 0);
     unlink(SOCK);
