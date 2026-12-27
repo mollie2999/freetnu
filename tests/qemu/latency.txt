@@ -1,0 +1,26 @@
+# How late sleeps, wake-ups, pictures and input are (tests/progs/latency.c): idle, beside programs that compute, beside a disk
+#   tests/progs/build.sh; QS_PORT=4690 python3 tools/qemu_script.py build/freetnu.iso tests/qemu/latency.txt --out build/test/latency.log --qemu-args "-smp 4 -cpu max -drive file=build/test/progs/progs.img,format=raw,if=ide,index=1"
+# The numbers only compare with those of another kernel on the same machine; what must hold everywhere is that nothing ends early (LATENCY-OK)
+WAIT login:
+SEND root\n
+WAIT assword
+SEND freetnu\n
+WAIT #
+SEND mkdir -p /mnt/p; mount /dev/sda /mnt/p; cp /mnt/p/latency /tmp; cd /tmp; sleep 3; echo M"NT"\n
+WAIT MNT
+SEND ./latency -n 100 quiet calls sleep; echo A"ONE" $?\n
+WAIT AONE
+SEND ./latency -L clock ping flip input; echo B"ONE" $?\n
+WAIT BONE 0
+SEND ./latency -L -h 4 clock ping flip input; echo C"ONE" $?\n
+WAIT CONE 0
+SEND ./latency -L -h 16 clock ping flip input; echo D"ONE" $?\n
+WAIT DONE 0
+SEND ./latency -L -h 16 -r 10 clock ping flip input; echo E"ONE" $?\n
+WAIT EONE 0
+SEND ./latency -L -b 300 clock ping flip input; echo F"ONE" $?\n
+WAIT FONE 0
+SEND ./latency -L -d /mnt/p/latency -d /dev/sda clock flip input; echo G"ONE" $?\n
+WAIT GONE 0
+SEND poweroff\n
+SLEEP 3
