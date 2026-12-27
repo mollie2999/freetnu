@@ -13,9 +13,9 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-/// Who a device is: its name, where it is, and bus, vendor, product, version
+/// Who a device is: its name, where it is, bus, vendor, product, version, and its serial number
 #[derive(Clone, Default)]
-pub struct Who { pub name: String, pub phys: String, pub id: [u16; 4] }
+pub struct Who { pub name: String, pub phys: String, pub id: [u16; 4], pub uniq: String }
 
 const JOYSTICK: (u16, u16) = (1, 4); const GAMEPAD: (u16, u16) = (1, 5);
 const HAT0X: u16 = 0x10; const PRESSURE: u16 = 0x18; const TILT_X: u16 = 0x1A; const TILT_Y: u16 = 0x1B;

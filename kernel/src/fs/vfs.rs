@@ -32,6 +32,8 @@ pub enum Device {
     Snd(u8),
     /// usbfs /dev/bus/usb/BBB/DDD: bus << 8 | device number (drivers::xhci)
     Usb(u16, u32),
+    /// the reports of a HID device, /dev/hidrawN (drivers::hidraw)
+    Hidraw(u8),
     /// cameras, /dev/videoN (drivers::uvc)
     Video(u8),
     /// /dev/tty: the terminal of whoever opens it

@@ -190,6 +190,14 @@ pub fn dir_of(bus: u8, num: u8) -> Option<String> {
     Some(format!("/sys{}", to.trim_start_matches("../..")))
 }
 
+/// The directory of interface `iface` of a device, by the number that is never used again
+pub fn iface_of(uid: u32, iface: u8) -> Option<String> {
+    let d = super::xhci::place_of(uid).and_then(|(bus, num)| dir_of(bus, num))?;
+    let end = format!(".{}", iface);
+    let n = vfs::lookup(&d, true).ok()?;
+    vfs::entries(&n).into_iter().map(|e| e.0).find(|e| e.contains(':') && e.ends_with(&end)).map(|e| format!("{}/{}", d, e))
+}
+
 /// Everything about device `num` of bus `bus` goes again.
 pub fn remove(bus: u8, num: u8) {
     let _ = vfs::unlink(&node(bus, num), false);

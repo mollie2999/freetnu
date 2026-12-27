@@ -121,6 +121,7 @@ CASES = {
         f"-fw_cfg name=opt/freetnu.cmdline,string=fail={w} ", fail_ok(w)) for w in ("usbfs", "snd")},
     "usb": ("usb", usb, usb_ok),
     "usb-disk": ("usb-disk", disks, disks_ok),
+    "hidraw": ("hidraw", lambda t: PROGS + X + "-device usb-testhid,bus=x.0,port=1,id=key -device usb-kbd,bus=x.0,port=2 ", ok("HIDRAW-OK", "report 00 00 04 00", "ended: I/O error")),
     "usb-sleep": ("usb-sleep", slept, slept_ok),
     "mouse": ("mouse", lambda t: X + "-device usb-testmouse,bus=x.0 ", mouse_ok),
     **{f"mousedown{i}": ("mousedown", lambda t, a=a: X + f"-device usb-testmouse,bus=x.0,down=1{a} ", ok("PASS")) for i, a in enumerate(("", ",boot=1", ",boot=2", ",full=1"))},

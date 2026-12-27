@@ -1,0 +1,25 @@
+# /dev/hidrawN (tests/progs/hidraw.c; QEMU: one built with tests/qemu/devices/dev-testhid.c):
+#  -device qemu-xhci,id=x -device usb-testhid,bus=x.0,port=1,id=key -device usb-kbd,bus=x.0,port=2
+WAIT login:
+SEND root\n
+WAIT assword
+SEND freetnu\n
+WAIT #
+SEND mkdir -p /mnt/d; mount /dev/sda /mnt/d; cp /mnt/d/hidraw /tmp; dmesg | grep "usb 1"; ls -l /dev/hidraw*; /tmp/hidraw check; echo A"ONE"\n
+WAIT AONE
+# a keyboard types, and its reports can be read
+SEND K=$(grep -l "QEMU USB Keyboard" /sys/class/hidraw/*/device/uevent | sed "s/.*hidraw\\([0-9]*\\)\\/device.*/\\1/"); clear; /tmp/hidraw read $K 5 & sleep 1; echo A"TWO"\n
+WAIT ATWO
+MON sendkey a
+SLEEP 6
+MON sendkey ret
+SLEEP 1
+# a device is pulled out while somebody reads
+SEND /tmp/hidraw read $(grep -l "Test Key" /sys/class/hidraw/*/device/uevent | head -1 | sed "s/.*hidraw\\([0-9]*\\)\\/device.*/\\1/") 8 & sleep 1; echo A"THREE"\n
+WAIT ATHREE
+MON device_del key
+SLEEP 3
+SEND ls /dev/hidraw* /sys/class/hidraw /sys/bus/hid/devices; dmesg | grep -E "guard|panic|FAILED"; echo A"FOUR"\n
+WAIT AFOUR
+SEND poweroff\n
+SLEEP 3

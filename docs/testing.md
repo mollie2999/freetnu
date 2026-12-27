@@ -105,6 +105,14 @@ own: `dev-testxpad.c` is one, `-device usb-testxpad,kind=N` with 0 for a wired
 Xbox 360 controller, 1 for the receiver of the wireless ones and 2 for an Xbox
 One; `tests/qemu/xpad.txt` prints what the system gets of it.
 
+The reports of HID devices as they are (`/dev/hidrawN`) are checked by
+`tests/progs/hidraw.c` (`tests/qemu/hidraw.txt`) with `dev-testhid.c`, which is
+something like a security key: `-device usb-testhid`.
+
+`python3 tests/qemu/usb_test.py ISO [CASE...]` runs all of these that hang on
+USB, two at a time, and says of each whether it was right (`-l` lists them;
+`QEMU=` one with the simulated devices, `KEEP=DIR` keeps the logs).
+
 A whole laptop, to look at Plasma's power pages, is `dev-testlaptop.c`: battery,
 mains, lid and what an ASUS switches by WMI. Its table comes from
 `python3 tests/qemu/ssdt-laptop.py laptop.bin`; then

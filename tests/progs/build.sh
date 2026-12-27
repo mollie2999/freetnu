@@ -23,6 +23,7 @@ zig cc -target x86_64-linux-musl $cflags "$here/inputdev.c" -o "$out/bin/inputde
 zig cc -target x86_64-linux-musl $cflags "$here/serial.c" -o "$out/bin/serial"
 zig cc -target x86_64-linux-musl $cflags "$here/devcheck.c" -o "$out/bin/devcheck"
 zig cc -target x86-linux-musl $cflags "$here/devcheck.c" -o "$out/bin/devcheck32"
+zig cc -target x86_64-linux-musl $cflags "$here/hidraw.c" -o "$out/bin/hidraw"
 zig cc -target x86_64-linux-musl $cflags "$here/regress.c" -o "$out/bin/regress64"
 zig cc -target x86-linux-musl $cflags "$here/regress.c" -o "$out/bin/regress32"
 zig cc -target x86_64-linux-musl $cflags -pthread "$here/posix.c" -o "$out/bin/posix64"
