@@ -65,7 +65,12 @@ class Machine:
     def wheel(self, up=False): self.ask("input-send-event", events=[{"type": "btn", "data": {"button": "wheel-up" if up else "wheel-down", "down": d}} for d in (True, False)])
     # ---- eyes
     def shot(self, png):
-        f = os.path.join(self.out, "s.ppm"); self.ask("screendump", filename=f); time.sleep(.3); b = open(f, "rb").read(); m = re.match(rb"P6\s+(\d+)\s+(\d+)\s+\d+\s", b); w, h, px = int(m[1]), int(m[2]), b[m.end():]; os.remove(f)
+        f = os.path.join(self.out, "s.ppm"); r = self.ask("screendump", filename=f); time.sleep(.3)
+        for _ in range(20):
+            if os.path.exists(f): break
+            time.sleep(.2)
+        else: print("no picture of the screen:", r, flush=True); return
+        b = open(f, "rb").read(); m = re.match(rb"P6\s+(\d+)\s+(\d+)\s+\d+\s", b); w, h, px = int(m[1]), int(m[2]), b[m.end():]; os.remove(f)
         raw = b"".join(b"\0" + px[y * w * 3:(y + 1) * w * 3] for y in range(h)); part = lambda t, d: struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d))
         open(png, "wb").write(b"\x89PNG\r\n\x1a\n" + part(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) + part(b"IDAT", zlib.compress(raw, 6)) + part(b"IEND", b""))
     def stop(self):

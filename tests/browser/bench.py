@@ -271,6 +271,9 @@ def main():
         b.start()
         for p in a.only.split(","): getattr(b, p)()
         b.table["mem"] = b.sh("free -m; cat /proc/loadavg", 20); b.table["locks"] = b.locks()
+    except (Exception, SystemExit) as e:
+        print("stopped:", repr(e), flush=True)
+        if not a.stay: raise
     finally:
         json.dump(b.table, open(a.out + "/result.json", "w"), indent=1)
         if a.stay: open(a.out + "/dmesg.txt", "w").write(b.sh("dmesg", 60)); print("the machine stays on: pid", b.m.p.pid, flush=True); b.m.p.wait()
