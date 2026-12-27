@@ -613,7 +613,8 @@ static void t_signals(void) {
 
 static void t_prctl(void) {
     FAILS(prctl(40, 1, 0, 0, 0), EINVAL);
-    WORKS(prctl(PR_SET_TIMERSLACK, 1, 0, 0, 0)); CHECK(prctl(PR_GET_TIMERSLACK, 0, 0, 0, 0) == 50000, "timerslack");
+    WORKS(prctl(PR_SET_TIMERSLACK, 1, 0, 0, 0)); CHECK(prctl(PR_GET_TIMERSLACK, 0, 0, 0, 0) == 1, "timerslack");
+    WORKS(prctl(PR_SET_TIMERSLACK, 0, 0, 0, 0)); CHECK(prctl(PR_GET_TIMERSLACK, 0, 0, 0, 0) == 50000, "timerslack, back to the usual");
     WORKS(prctl(PR_SET_DUMPABLE, 0, 0, 0, 0)); CHECK(prctl(PR_GET_DUMPABLE, 0, 0, 0, 0) == 0, "dumpable");
     int v = 0; WORKS(prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)); WORKS(prctl(PR_GET_CHILD_SUBREAPER, &v)); CHECK(v == 1, "subreaper");
     int p[2]; (void)!pipe(p);
