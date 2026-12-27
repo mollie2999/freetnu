@@ -1,6 +1,7 @@
 /* OpenGL ES through Mesa on the GPU's driver, with the results looked at: a
  * lit cube in a texture, a shader that calculates, and with `-s N` the cube
- * turning on the screen for N seconds. Mesa is loaded when it runs, so nothing
+ * turning on the screen for N seconds, under a red pointer that OpenGL drew,
+ * too (tests/qemu/vncsee.py tells what the host has of it). Mesa is loaded when it runs, so nothing
  * of it is needed to build this (tests/progs/build.sh); it runs where Mesa is
  * (the disk of tests/qemu/gldisk.py).
  *
@@ -140,6 +141,17 @@ static uint32_t frame(P bo, int w, int h)
     struct drm_mode_fb_cmd f = { .width = w, .height = h, .pitch = gbm_bo_get_stride(bo), .bpp = 32, .depth = 24, .handle = (uint32_t)gbm_bo_get_handle(bo) };
     return ioctl(fd, DRM_IOCTL_MODE_ADDFB, &f) ? 0 : f.fb_id;
 }
+/* a pointer drawn with OpenGL, as compositors do it */
+static void pointer(P d, P dev, P conf, const I *ca, uint32_t crtc)
+{
+    P surf = gbm_surface_create(dev, 64, 64, 0x34325241, 5), win = surf ? eglCreateWindowSurface(d, conf, surf, NULL) : NULL, ctx = eglCreateContext(d, conf, NULL, ca);
+    if (!check(win && ctx && eglMakeCurrent(d, win, win, ctx), "a surface for the pointer")) return;
+    glClearColor(1, 0, 0, 1); glClear(0x4000);
+    eglSwapBuffers(d, win);
+    P bo = gbm_surface_lock_front_buffer(surf);
+    struct drm_mode_cursor2 c = { .flags = DRM_MODE_CURSOR_BO | DRM_MODE_CURSOR_MOVE, .crtc_id = crtc, .x = 100, .y = 100, .width = 64, .height = 64, .handle = bo ? (uint32_t)gbm_bo_get_handle(bo) : 0, .hot_x = 5, .hot_y = 6 };
+    check(bo && ioctl(fd, DRM_IOCTL_MODE_CURSOR2, &c) == 0, "the pointer on the screen");
+}
 int main(int argc, char **argv)
 {
     int seconds = 0; const char *want = NULL;
@@ -153,9 +165,9 @@ int main(int argc, char **argv)
     if (!check(eglInitialize(d, &a, &b), "EGL")) return 1;
     eglBindAPI(0x30A0);
     static const I attr[] = { 0x3033, 4, 0x3024, 8, 0x3023, 8, 0x3022, 8, 0x3025, 16, 0x3040, 4, 0x3038 }, ca[] = { 0x3098, 2, 0x3038 };
-    P cfg[256], conf = NULL; I n = 0;
+    P cfg[256], conf = NULL, confp = NULL; I n = 0;
     eglChooseConfig(d, attr, cfg, 256, &n);
-    for (int i = 0; i < n && !conf; i++) { I v; if (eglGetConfigAttrib(d, cfg[i], 0x302E, &v) && v == 0x34325258) conf = cfg[i]; }
+    for (int i = 0; i < n; i++) { I v = 0; eglGetConfigAttrib(d, cfg[i], 0x302E, &v); if (v == 0x34325258 && !conf) conf = cfg[i]; if (v == 0x34325241 && !confp) confp = cfg[i]; }
     if (!check(conf != NULL, "a configuration for the screen")) return 1;
     P ctx = eglCreateContext(d, conf, NULL, ca);
     if (!check(ctx != NULL, "a context")) return 1;
@@ -201,7 +213,7 @@ int main(int argc, char **argv)
                 gbm_surface_release_buffer(surf, old);
             }
             old = bo;
-            if (!frames++) { printf("on the screen\n"); fflush(stdout); }
+            if (!frames++) { pointer(d, dev, confp, ca, crtc); eglMakeCurrent(d, win, win, ctx); printf("on the screen\n"); fflush(stdout); }
         }
         printf("%d pictures of %dx%d in %.1f s\n", frames, mode.hdisplay, mode.vdisplay, now() - t0);
         check(!bad && frames > 2, "the cube on the screen");

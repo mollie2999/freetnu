@@ -53,7 +53,7 @@ def main():
                 for m in t:
                     if not m.name.startswith("files/"): continue
                     m.name = m.name[6:]
-                    if not m.name or m.name.startswith(("usr/share/doc", "usr/share/man", "usr/share/locale")): continue
+                    if not m.name or m.name.startswith(("usr/share/doc", "usr/share/man", "usr/share/locale", "usr/share/terminfo")): continue  # (terminfo has names a Mac takes for the same)
                     if m.islnk() and m.linkname.startswith("files/"): m.linkname = m.linkname[6:]
                     m.mode |= 0o600
                     t.extract(m, stage, filter="tar")
