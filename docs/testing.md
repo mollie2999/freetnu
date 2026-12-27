@@ -166,7 +166,8 @@ fails 4 s after each association. `dev-testbrcm.c` is the same for Broadcom's BC
 BCM43224 with `chip=43224`, and the driver `brcmsmac` (`tests/qemu/brcmsmac.txt`; `brcmsmac-load.txt`
 moves 60 MB each way): the cores of the chip, its SPROM or fuses (`otp=1`), microcode, shared
 memory and rings, the PHY as registers. `loss=9` loses every 9th frame, `air=30` makes the air
-slow enough for aggregates, `irq=0` is without interrupts, `runts=1` sends what is no frame.
+slow enough for aggregates (`brcmsmac-many.txt`), `irq=0` is without interrupts, `runts=1` sends
+what is no frame, `gone=6000` takes the card away while it is in use (`brcmsmac-gone.txt`).
 `devices/ps2-pad.patch` makes QEMU's PS/2 mouse a touchpad of Synaptics or Elantech
 (`tests/qemu/ps2pad.txt`).
 
