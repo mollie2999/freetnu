@@ -399,12 +399,19 @@ pub fn deliver(tf: &mut TrapFrame) -> bool {
             return false;
         }
         if interrupted {
+            // (a wait for a time that was given from its start on would begin
+            // anew: futex, sockets with a timeout)
+            let timed = p.deadline != 0 && !(if p.c32.on { matches!(tf.nr(), 279 | 280 | 418 | 419) } else { matches!(tf.nr(), 242 | 243) });
             p.deadline = 0;
+            p.rem = 0;
+            p.by_clock = 0;
+            p.waited = false;
             p.opening = None;
             let in_suspend = p.sig.saved_mask.is_some();
             // signal(7): waits that never restart, whatever the handler asks for
             // (poll, select, nanosleep, epoll, sigtimedwait, semop, msgrcv, msgsnd)
-            let never = !p.c32.on && matches!(tf.nr(), 7 | 23 | 35 | 65 | 69 | 70 | 128 | 220 | 230 | 232 | 270 | 271 | 281 | 441);
+            let never = timed || if p.c32.on { matches!(tf.nr(), 142 | 162 | 168 | 177 | 256 | 267 | 308 | 309 | 319 | 407 | 413 | 414 | 421) }
+                else { matches!(tf.nr(), 7 | 23 | 35 | 65 | 69 | 70 | 128 | 220 | 230 | 232 | 270 | 271 | 281 | 441) };
             // (io_uring_enter: what it submitted counts, not that it could not wait)
             let sent = p.uring.entered.take().filter(|_| tf.nr() == 426).map(|n| n as u64);
             if sent.is_some() || act.flags & SA_RESTART == 0 || in_suspend || never { tf.go_on(); tf.set_ret(sent.filter(|n| *n != 0).unwrap_or((-4i64) as u64)); } // EINTR

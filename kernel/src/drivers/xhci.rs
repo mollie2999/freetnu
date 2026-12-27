@@ -2066,7 +2066,7 @@ pub fn usbfs_ioctl(id: u16, key: usize, req: u64, arg: u64, nonblock: bool) -> U
         12 | 13 => { // REAPURB, REAPURBNDELAY
             if let Some(r) = hc.reap(key, arg) { return Done(r); }
             if nr == 13 || nonblock { return Done(-11); }
-            UIoctl::Block(pit::uptime_ms() + 20)
+            UIoctl::Block(crate::proc::soon(20))
         }
         15 => { // CLAIMINTERFACE
             let iface = rd32(&inb, 0) as u8;

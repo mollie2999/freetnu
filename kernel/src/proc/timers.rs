@@ -2,7 +2,7 @@
 use super::{signal, Process, State, PROCS};
 use crate::arch::pit;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use spin::Mutex;
 
 /// What a timer measures.
@@ -23,8 +23,11 @@ pub struct Timer {
     /// the thread that gets it, 0: the process
     pub tid: u32,
     pub value: u64,
-    /// µs of its clock; 0 = not running
+    /// ns of `by`; 0 = not running
     pub next: u64,
+    /// the clock it counts by: its own, or the uptime when it was started for
+    /// a time from then on (that the wall clock is set does not concern it)
+    pub by: Clock,
     pub interval: u64,
     /// ran out this often while its signal was still pending; of the last one
     pub missed: u64,
@@ -32,16 +35,19 @@ pub struct Timer {
 }
 
 static TIMERS: Mutex<Vec<Timer>> = Mutex::new(Vec::new());
-/// Uptime (µs) before which no timer runs out.
+/// Uptime (ns) before which no timer runs out, and the processor whose own
+/// timer is set for that (alarm.rs).
 static NEXT: AtomicU64 = AtomicU64::new(u64::MAX);
+static OWNER: AtomicUsize = AtomicUsize::new(0);
 const MAX: usize = 1024;
 
 pub fn now(clock: Clock, tgid: u32) -> u64 {
-    match clock { Clock::Uptime => pit::uptime_us(), Clock::Wall => crate::time::now_us(), Clock::Cpu => super::cpu_time(tgid).0 }
+    match clock { Clock::Uptime => pit::uptime_ns(), Clock::Wall => crate::time::now_ns(), Clock::Cpu => super::cpu_ns(tgid) }
 }
 
-/// A timer of the current process changed: look at the next tick.
-fn changed() { NEXT.store(0, Ordering::Relaxed); }
+/// A timer changed, or the wall clock did: look at them all, now or with the
+/// next tick.
+pub fn changed() { NEXT.store(0, Ordering::Relaxed); tick(); }
 
 pub fn create(mut t: Timer) -> i64 {
     let mut g = TIMERS.lock();
@@ -74,39 +80,42 @@ pub fn with<R>(tgid: u32, id: i32, f: impl FnOnce(&mut Timer) -> R) -> Option<R>
     r
 }
 
-/// (left, interval) in µs; (0, _) not running.
+/// (left, interval) in ns; (0, _) not running.
 pub fn get(tgid: u32, id: i32) -> Option<(u64, u64)> {
-    let (clock, next, interval) = TIMERS.lock().iter().find(|t| t.tgid == tgid && t.id == id).map(|t| (t.clock, t.next, t.interval))?;
+    let (clock, next, interval) = TIMERS.lock().iter().find(|t| t.tgid == tgid && t.id == id).map(|t| (t.by, t.next, t.interval))?;
     Some((if next == 0 { 0 } else { next.saturating_sub(now(clock, tgid)).max(1) }, interval))
 }
 
-/// Start (`first` µs from now, 0: stop).
-pub fn set(tgid: u32, id: i32, first: u64, interval: u64) -> bool {
+/// Start: `first` ns from now, or at that time of its clock (`abs`; one that is
+/// over runs out at once). 0: stop.
+pub fn set(tgid: u32, id: i32, first: u64, interval: u64, abs: bool) -> bool {
     let Some(clock) = TIMERS.lock().iter().find(|t| t.tgid == tgid && t.id == id).map(|t| t.clock) else { return false };
-    let at = if first == 0 { 0 } else { now(clock, tgid) + first };
-    with(tgid, id, |t| { t.next = at; t.interval = interval; t.missed = 0; });
+    let by = if !abs && clock == Clock::Wall { Clock::Uptime } else { clock };
+    let at = if first == 0 { 0 } else if abs { first } else { now(by, tgid) + first };
+    with(tgid, id, |t| { t.next = at; t.by = by; t.interval = interval; t.missed = 0; });
     true
 }
 
 /// The signal of a timer is delivered: how often it ran out since it was sent.
 fn told(p: &Process, t: &Timer) -> bool { p.sig.queue.iter().any(|q| q.code == signal::SI_TIMER && q.f[0] as u32 as i32 == t.id && q.sig == t.sig) }
 
-/// Uptime (ms) of the next one.
-pub fn due() -> u64 { NEXT.load(Ordering::Relaxed) / 1000 }
+/// When this processor's timer has to interrupt for one of them (uptime).
+pub fn due_here() -> u64 { if OWNER.load(Ordering::Relaxed) == crate::arch::smp::id() { NEXT.load(Ordering::Relaxed) } else { u64::MAX } }
 
-/// Every clock tick of the first CPU.
+/// From the interrupts of the timers: does one run out?
 pub fn tick() {
-    let up = pit::uptime_us();
+    let up = pit::uptime_ns();
     if up < NEXT.load(Ordering::Relaxed) { return; }
     let (Some(mut g), Some(mut procs)) = (TIMERS.try_lock(), PROCS.try_lock()) else { return };
-    let wall = crate::time::now_us();
+    let wall = crate::time::now_ns();
+    let cpus = crate::arch::smp::count() as u64;
     let mut next = u64::MAX;
     for t in g.iter_mut() {
         if t.next == 0 { continue; }
-        let now = match t.clock {
+        let now = match t.by {
             Clock::Uptime => up,
             Clock::Wall => wall,
-            Clock::Cpu => procs.values().filter(|p| p.tgid == t.tgid).map(|p| p.cpu_us + p.dead_us).sum(),
+            Clock::Cpu => super::cpu_of(&procs, t.tgid),
         };
         if now >= t.next {
             let times = if t.interval == 0 { t.next = 0; 1 } else { let n = 1 + (now - t.next) / t.interval; t.next += n * t.interval; n };
@@ -122,9 +131,15 @@ pub fn tick() {
             }
         }
         if t.next != 0 {
-            // (processor time and the wall clock do not run like the uptime)
-            next = next.min(match t.clock { Clock::Uptime => t.next, Clock::Wall => up + (t.next - now).min(100_000), Clock::Cpu => up + 4_000 });
+            // (the wall clock may run a little faster than the uptime: a while
+            // before it a second look. Processor time passes as fast as there
+            // are processors, or not at all)
+            let left = t.next - now;
+            next = next.min(match t.by { Clock::Uptime => t.next, Clock::Wall => up + if left > 10_000_000 { left - left / 1000 } else { left }, Clock::Cpu => up + (left / cpus).max(1_000_000) });
         }
     }
+    OWNER.store(crate::arch::smp::id(), Ordering::Relaxed);
     NEXT.store(next, Ordering::Relaxed);
+    drop((g, procs));
+    super::alarm::rearm(false);
 }

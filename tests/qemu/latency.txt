@@ -9,7 +9,7 @@ WAIT #
 SEND mkdir -p /mnt/p; mount /dev/sda /mnt/p; cp /mnt/p/latency /tmp; cd /tmp; sleep 3; echo M"NT"\n
 WAIT MNT
 SEND ./latency -n 100 quiet calls sleep; echo A"ONE" $?\n
-WAIT AONE
+WAIT AONE 0
 SEND ./latency -L clock ping flip input; echo B"ONE" $?\n
 WAIT BONE 0
 SEND ./latency -L -h 4 clock ping flip input; echo C"ONE" $?\n

@@ -306,7 +306,7 @@ static NEXT: AtomicU64 = AtomicU64::new(0);
 /// An event came in: the next tick is soon, and looks.
 pub fn look_now() {
     NEXT.store(0, Relaxed);
-    if waiting() { crate::arch::lapic::tick_every(1); }
+    if waiting() { crate::proc::alarm::tick_every(1); }
 }
 
 /// s2idle: every device is asleep, the timer tick only calls `tick` below.
@@ -327,7 +327,7 @@ pub fn wait_for_wakeup() {
     LOOKS.store(0, Relaxed);
     NEXT.store(0, Relaxed);
     WAITING.store(true, Relaxed);
-    crate::arch::lapic::tick_every(LOOK_MS);
+    crate::proc::alarm::tick_every(LOOK_MS);
 }
 
 /// Boot CPU timer tick in s2idle: look for a wake-up event.
@@ -337,7 +337,7 @@ pub fn tick() {
     if !keys && now < NEXT.load(Relaxed) { return; }
     NEXT.store(now + LOOK_MS - 1, Relaxed);
     LOOKS.fetch_add(1, Relaxed);
-    crate::arch::lapic::tick_every(LOOK_MS);
+    crate::proc::alarm::tick_every(LOOK_MS);
     let shut = super::input::lid_closed();
     super::acpi::events_came();
     super::laptop::poll();
@@ -348,7 +348,7 @@ pub fn tick() {
         else if alarm != 0 && alarm <= super::rtc::unix_time() { 4 }
         else { super::acpi::heard(); return };
     REASON.store(why, Relaxed);
-    crate::arch::lapic::tick_every(1);
+    crate::proc::alarm::tick_every(1);
     WAITING.store(false, Relaxed);
     crate::kthread::kwakeup(wakeup_chan());
 }
@@ -407,7 +407,9 @@ pub fn rest() {
     let id = crate::arch::smp::id();
     let n = &NAPS[id];
     let hint = if waiting() { deepest() } else {
-        let usual = n.usual.load(Relaxed).min(if id == 0 { STEP.load(Relaxed) * 1000 } else { u32::MAX });
+        // (its timer is set for the next sleep that ends here: no longer than that)
+        let sure = (crate::proc::alarm::next().saturating_sub(crate::arch::pit::uptime_ns()) / 1000).min(u32::MAX as u64) as u32;
+        let usual = n.usual.load(Relaxed).min(sure).min(if id == 0 { STEP.load(Relaxed) * 1000 } else { u32::MAX });
         states().iter().rev().find(|s| usual >= s.0).map(|s| s.1)
     };
     n.since.store(crate::arch::pit::uptime_us().max(1), Relaxed);
@@ -432,7 +434,7 @@ pub fn hurry() {
     if crate::arch::smp::id() != 0 { crate::arch::lapic::send_ipi(crate::arch::smp::cpu(0).lapic_id, 0xF1); return; }
     STEP.store(1, Relaxed);
     QUIET.store(0, Relaxed);
-    if !waiting() { crate::arch::lapic::tick_every(1); }
+    if !waiting() { crate::proc::alarm::tick_every(1); }
 }
 
 /// At the end of the boot processor's tick: how soon is the next one needed?
@@ -451,9 +453,9 @@ pub fn pace() {
     if q < 10 { return; }
     let now = pit::uptime_ms();
     let soon = crate::proc::next_due(now) <= now + SLOW as u64;
-    if soon { if step != 1 { STEP.store(1, Relaxed); crate::arch::lapic::tick_every(1); } return; }
+    if soon { if step != 1 { STEP.store(1, Relaxed); crate::proc::alarm::tick_every(1); } return; }
     // (what is done every ten ticks counts on seeing every tenth)
-    if step == 1 && pit::ticks() % SLOW as u64 == 0 { STEP.store(SLOW, Relaxed); crate::arch::lapic::tick_every(SLOW as u64); }
+    if step == 1 && pit::ticks() % SLOW as u64 == 0 { STEP.store(SLOW, Relaxed); crate::proc::alarm::tick_every(SLOW as u64); }
 }
 
 /// An application processor while the machine sleeps: until it is started

@@ -607,8 +607,8 @@ fn call(tf: &mut TrapFrame, saved: &TrapFrame, nr: u32, a: [u32; 6]) -> Result<R
             if r >= 0 { tvs_out(o, a[1], 2)?; }
             v(r)
         }
-        162 => { let t = tv_in(&mut sc, a[0])?; Ok(native(tf, saved, 35, [t, 0, 0, 0, 0, 0])) }
-        267 => { let t = tv_in(&mut sc, a[2])?; Ok(native(tf, saved, 230, [z(0), z(1), t, 0, 0, 0])) }
+        162 => { let t = tv_in(&mut sc, a[0])?; Ok(native(tf, saved, 35, [t, if a[1] != 0 { 1 << 63 | z(1) } else { 0 }, 0, 0, 0, 0])) }
+        267 => { let t = tv_in(&mut sc, a[2])?; Ok(native(tf, saved, 230, [z(0), z(1), t, if a[3] != 0 { 1 << 63 | z(3) } else { 0 }, 0, 0])) }
         264 => { let t = tv_in(&mut sc, a[1])?; Ok(native(tf, saved, 227, [z(0), t, 0, 0, 0, 0])) }
         265 | 266 => {
             let t = sc.alloc(16)?;

@@ -148,7 +148,7 @@ fn switch_away() {
 /// takes it away: one that always finds more to do has to ask (OpenBSD's
 /// sched_pause()).
 pub fn should_yield() -> bool {
-    can_sleep() && crate::arch::pit::uptime_us().saturating_sub(crate::arch::smp::this().slice_us) > 4000
+    can_sleep() && crate::arch::pit::uptime_ns().saturating_sub(crate::arch::smp::this().ran_from) > 4_000_000
 }
 
 /// Does something wait for `p` that ends a sleep with `intr`?
@@ -163,7 +163,7 @@ pub fn signal_pending() -> bool { can_sleep() && proc::with_current(|p| has_sign
 pub fn ksleep(chan: usize, timeout_ms: u64, intr: bool) -> Wake {
     if !can_sleep() { panic!("ksleep({:#x}) where the kernel cannot sleep (interrupt, boot or idle context)", chan); }
     let pid = proc::current_pid();
-    let deadline = if timeout_ms == 0 { 0 } else { crate::arch::pit::uptime_ms() + timeout_ms };
+    let deadline = if timeout_ms == 0 { 0 } else { proc::soon(timeout_ms) };
     {
         let mut procs = PROCS.lock();
         let p = procs.get_mut(&pid).expect("no current process");
@@ -182,7 +182,7 @@ pub fn ksleep(chan: usize, timeout_ms: u64, intr: bool) -> Wake {
     });
     match s {
         Some(s) if s.woken => Wake::Woken,
-        _ if deadline != 0 && crate::arch::pit::uptime_ms() >= deadline => Wake::Timeout,
+        _ if deadline != 0 && crate::arch::pit::uptime_ns() >= deadline => Wake::Timeout,
         Some(_) if intr => Wake::Interrupted,
         // an uninterruptible sleep that ended early cannot happen (the
         // scheduler only picks it when woken or due); say "woken" so that

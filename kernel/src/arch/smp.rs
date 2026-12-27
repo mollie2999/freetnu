@@ -13,6 +13,7 @@
 //! IPIs: TLB shootdown (0xF0, handled without the lock), reschedule (0xF1),
 //! halt (0xF2, panic).
 use super::cpu;
+use crate::proc::alarm;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 pub const MAX_CPUS: usize = 64;
@@ -55,8 +56,12 @@ pub struct PerCpu {
     pub flushed: AtomicU32,   // the count this CPU has served
     pub empty: AtomicBool,    // with the next one, write back the caches too
     pub park: AtomicBool,     // with the next one, stop: suspend to RAM
-    /// `slice_start` in µs of uptime, for the accounts (under the kernel lock)
-    pub slice_us: u64,
+    /// since when the task here runs (uptime in ns), for the accounts (under
+    /// the kernel lock)
+    pub ran_from: u64,
+    /// a signal ended a nanosleep of the task here, that wants to know how
+    /// much was left
+    pub rem: bool,
     /// how long the task here may run while others wait (ms)
     pub slice_len: u32,
     /// how often this CPU has taken the kernel lock (lockup.rs)
@@ -80,7 +85,7 @@ const _: () = assert!(core::mem::offset_of!(PerCpu, bsd_curproc) == 120);
 
 const fn blank() -> PerCpu {
     PerCpu {
-        kstack_top: 0, user_rsp: 0, id: 0, self_ptr: 0, current: AtomicU32::new(0), slice_start: AtomicU32::new(0), slice_us: 0, slice_len: 10,
+        kstack_top: 0, user_rsp: 0, id: 0, self_ptr: 0, current: AtomicU32::new(0), slice_start: AtomicU32::new(0), ran_from: 0, rem: false, slice_len: 10,
         cr3: AtomicU64::new(0), flush: AtomicU32::new(0), flushed: AtomicU32::new(0), empty: AtomicBool::new(false), park: AtomicBool::new(false), online: AtomicBool::new(false), lapic_id: 0, bkl_depth: 0,
         idle_frame: 0, idle_stack_top: 0, busy_ticks: AtomicU64::new(0), idle_ticks: AtomicU64::new(0), timer_irqs: AtomicU64::new(0), calls: AtomicU64::new(0), why: 0, since: 0, lazy: false, wants: false, hurry: false, group: 0,
         tickless_since: AtomicU64::new(0), ldt_want: AtomicU64::new(0), in_irq: 0, bsd_curproc: 0, bkl_turn: AtomicU32::new(0),
@@ -339,7 +344,7 @@ fn flush_local() {
     unsafe { cpu::write_cr3(cpu::read_cr3()); }
     if c.empty.swap(false, Ordering::AcqRel) { cpu::flush_caches(); }
     if c.park.load(Ordering::Acquire) {
-        super::lapic::ap_timer_stop();
+        super::lapic::alarm(alarm::NEVER);
         unsafe {
             // not on page tables that may go away
             cpu::write_cr3(crate::mm::paging::kernel_pml4());
@@ -455,6 +460,9 @@ fn wait_flushed(sent: &[bool; MAX_CPUS]) {
         }
     }
 }
+
+/// Processor `i` looks for work, or whether the task there may go on.
+pub fn call(i: usize) { let c = cpu(i); if started() && c.online.load(Ordering::Acquire) { super::lapic::send_ipi(c.lapic_id, IPI_RESCHED); } }
 
 /// Wake an idle CPU (other than this one) to pick up runnable work.
 pub fn kick_idle() {
@@ -580,8 +588,10 @@ fn put_away() {
 /// Start the application processors (after init is running).
 pub fn start_aps() { start_them(); put_away(); }
 fn start_them() {
+    // (its timer ends the sleeps, also of a single processor)
+    let apic = super::lapic::setup_for_smp(super::pit::HZ);
     if crate::cmdline_arg("nosmp").is_some() { crate::klog!("smp: disabled (nosmp)"); return; }
-    if !super::lapic::setup_for_smp(super::pit::HZ) { crate::klog!("smp: no usable local APIC, staying on one CPU"); return; }
+    if !apic { crate::klog!("smp: no usable local APIC, staying on one CPU"); return; }
     let Some(r) = crate::limine::MP.response() else { crate::klog!("smp: the bootloader started no other CPUs"); return };
     let max = cpu_limit();
     save_modes();
@@ -645,6 +655,7 @@ fn ap_run(idx: usize, first: bool) -> ! {
     super::tsc::align(idx);
     super::syscall_entry::init();
     super::lapic::ap_init();
+    alarm::reset();
     c.cr3.store(cpu::read_cr3(), Ordering::SeqCst);
     c.current.store(0, Ordering::SeqCst);
     c.tickless_since.store(super::pit::uptime_us().max(1), Ordering::SeqCst);
@@ -715,7 +726,7 @@ pub fn bsp_back() {
 pub fn go_idle() {
     let c = this();
     if c.id == 0 || c.tickless_since.load(Ordering::Relaxed) != 0 { return; }
-    super::lapic::ap_timer_stop();
+    alarm::stop();
     c.tickless_since.store(super::pit::uptime_us().max(1), Ordering::Release);
 }
 
@@ -729,7 +740,7 @@ pub fn go_busy() {
     if c.id == 0 || since == 0 { return; }
     let slept_ms = super::pit::uptime_us().saturating_sub(since) * super::pit::HZ / 1_000_000;
     c.idle_ticks.fetch_add(slept_ms, Ordering::Relaxed);
-    super::lapic::ap_timer_arm();
+    alarm::start();
 }
 
 /// Idle time of CPU `i` in ticks, including a tickless sleep in progress.

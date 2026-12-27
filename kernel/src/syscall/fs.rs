@@ -25,7 +25,7 @@ pub fn dispatch(tf: &mut TrapFrame, n: u64, a: u64, b: u64, c: u64, d: u64, e: u
         4 => sys_fstatat(AT_FDCWD, a, b, 0),
         5 => sys_fstat(a, b),
         6 => sys_fstatat(AT_FDCWD, a, b, AT_SYMLINK_NOFOLLOW),
-        7 => sys_poll(tf, a, b, c as i32 as i64),
+        7 => sys_poll(tf, a, b, ms_ns(c as i32 as i64)),
         8 => sys_lseek(a, b as i64, c as u32),
         16 => sys_ioctl(tf, a, b as u32, c),
         17 => sys_pread(tf, a, b, c, d as i64, false),
@@ -92,7 +92,7 @@ pub fn dispatch(tf: &mut TrapFrame, n: u64, a: u64, b: u64, c: u64, d: u64, e: u
         }
         213 => sys_epoll_create(0),
         217 => sys_getdents(a, b, c, true),
-        232 => sys_epoll_wait(tf, a, b, c as i32, d as i32 as i64),
+        232 => sys_epoll_wait(tf, a, b, c as i32, ms_ns(d as i32 as i64)),
         233 => sys_epoll_ctl(a, b as u32, c, d),
         235 => sys_utime(AT_FDCWD, a, b, 2),
         257 => sys_openat(tf, a as i64, b, c as u32, d as u32),
@@ -113,10 +113,10 @@ pub fn dispatch(tf: &mut TrapFrame, n: u64, a: u64, b: u64, c: u64, d: u64, e: u
             if let Err(e) = wait_mask(mask, size) { return e; }
             sys_select(tf, a as i32, b, c, d, e, true)
         }
-        271 => match timespec_ms(c).and_then(|ms| wait_mask(d, e).map(|_| ms)) { Ok(ms) => sys_poll(tf, a, b, ms), Err(e) => e },
+        271 => match timespec_ns(c).and_then(|ns| wait_mask(d, e).map(|_| ns)) { Ok(ns) => sys_poll(tf, a, b, ns), Err(e) => e },
         280 => sys_utimensat(a as i64, b, c, d),
-        281 => match wait_mask(e, f) { Ok(()) => sys_epoll_wait(tf, a, b, c as i32, d as i32 as i64), Err(e) => e },
-        441 => match timespec_ms(d).and_then(|ms| wait_mask(e, f).map(|_| ms)) { Ok(ms) => sys_epoll_wait(tf, a, b, c as i32, ms), Err(e) => e }, // epoll_pwait2
+        281 => match wait_mask(e, f) { Ok(()) => sys_epoll_wait(tf, a, b, c as i32, ms_ns(d as i32 as i64)), Err(e) => e },
+        441 => match timespec_ns(d).and_then(|ns| wait_mask(e, f).map(|_| ns)) { Ok(ns) => sys_epoll_wait(tf, a, b, c as i32, ns), Err(e) => e }, // epoll_pwait2
         284 => sys_eventfd(a, 0),
         285 => sys_fallocate(a, b as u32, c as i64, d as i64),
         290 => sys_eventfd(a, b as u32),
@@ -836,7 +836,7 @@ fn save(tf: &mut TrapFrame, n: Option<&alloc::sync::Arc<vfs::Node>>) -> Option<i
         if wait && crate::arch::pit::uptime_us() - t0 < 300 { crate::arch::smp::away(20); continue; }
         // (after a piece this program stands back for a moment: it would have
         // the kernel again before the others)
-        proc::block_current(tf, proc::Block::Until(crate::arch::pit::uptime_ms() + 1));
+        proc::block_current(tf, proc::Block::Until(crate::arch::pit::uptime_ns() + 500_000));
         return None;
     };
     proc::with_current(|p| p.saving = (0, 0, 0));
@@ -1664,7 +1664,8 @@ fn sys_utimensat(dirfd: i64, p: u64, times: u64, flags: u64) -> i64 {
 
 // ------------------------------------------------------------ poll / select / epoll / eventfd
 
-fn sys_poll(tf: &mut TrapFrame, fds: u64, nfds: u64, timeout_ms: i64) -> i64 {
+/// (`timeout`, here and below: in ns, < 0 for none)
+fn sys_poll(tf: &mut TrapFrame, fds: u64, nfds: u64, timeout: i64) -> i64 {
     if nfds > proc::MAX_FDS as u64 { return EINVAL; }
     let raw = match uslice_mut(fds, nfds as usize * 8) { Ok(s) => s, Err(e) => return e };
     let mut ready = 0;
@@ -1683,7 +1684,7 @@ fn sys_poll(tf: &mut TrapFrame, fds: u64, nfds: u64, timeout_ms: i64) -> i64 {
         if rev != 0 { ready += 1; }
     }
     if ready > 0 { return ready; }
-    match wait_deadline(timeout_ms) {
+    match wait_deadline(timeout) {
         Err(()) => 0,
         Ok(dl) => { proc::block_current(tf, Block::Files(watch, dl)); 0 }
     }
@@ -1691,6 +1692,15 @@ fn sys_poll(tf: &mut TrapFrame, fds: u64, nfds: u64, timeout_ms: i64) -> i64 {
 
 fn sys_select(tf: &mut TrapFrame, nfds: i32, r: u64, w: u64, x: u64, tv: u64, pselect: bool) -> i64 {
     if nfds < 0 || nfds > 1024 { return EINVAL; }
+    let ns = if tv == 0 { -1 } else if pselect { match timespec_ns(tv) { Ok(n) => n, Err(e) => return e } } else {
+        match get::<[i64; 2]>(tv) { Ok(t) if t[0] < 0 || t[1] < 0 => return EINVAL, Ok(t) => t[0].saturating_mul(1_000_000_000).saturating_add(t[1].saturating_mul(1000)), Err(e) => return e }
+    };
+    // (select tells how much of the time is left: programs that wait in rounds use that)
+    let left = || if tv != 0 && !pselect {
+        let dl = proc::with_current(|p| p.deadline);
+        let n = if dl == 0 { ns } else { dl.saturating_sub(crate::arch::pit::uptime_ns()) as i64 };
+        let _ = put(tv, [n / 1_000_000_000, n % 1_000_000_000 / 1000]);
+    };
     let words = ((nfds as usize) + 63) / 64;
     let rd = |p: u64| -> Result<Vec<u64>, i64> { if p == 0 { Ok(vec![0; words]) } else { (0..words).map(|i| get::<u64>(p + i as u64 * 8)).collect() } };
     let (rs, ws, xs) = match (rd(r), rd(w), rd(x)) { (Ok(a), Ok(b), Ok(c)) => (a, b, c), (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => return e };
@@ -1717,12 +1727,9 @@ fn sys_select(tf: &mut TrapFrame, nfds: i32, r: u64, w: u64, x: u64, tv: u64, ps
             if x != 0 { let _ = put(x + i as u64 * 8, xo[i]); }
         }
     };
-    if ready > 0 { write_back(&ro, &wo, &xo); return ready; }
-    let ms = if tv == 0 { -1 } else if pselect { match timespec_ms(tv) { Ok(m) => m, Err(e) => return e } } else {
-        match get::<[i64; 2]>(tv) { Ok(t) => t[0] * 1000 + (t[1] + 999) / 1000, Err(e) => return e }
-    };
-    match wait_deadline(ms) {
-        Err(()) => { write_back(&ro, &wo, &xo); 0 }
+    if ready > 0 { write_back(&ro, &wo, &xo); left(); return ready; }
+    match wait_deadline(ns) {
+        Err(()) => { write_back(&ro, &wo, &xo); left(); 0 }
         Ok(dl) => { proc::block_current(tf, Block::Files(watch, dl)); 0 }
     }
 }

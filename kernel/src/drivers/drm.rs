@@ -287,8 +287,8 @@ fn queue_flip(s: &mut State, owner: usize, user_data: u64) {
     s.events.push((owner, at, e));
     crate::proc::tell(crate::proc::thing::DISPLAY);
 }
-/// When (uptime in ms) the next picture's event is due, 0: none.
-pub fn due() -> u64 { STATE.lock().events.iter().map(|e| e.1.div_ceil(1000)).min().unwrap_or(0) }
+/// When (uptime in ns) the next picture's event is due, 0: none.
+pub fn due() -> u64 { STATE.lock().events.iter().map(|e| e.1 * 1000).min().unwrap_or(0) }
 
 fn show(s: &mut State, fb: u32) {
     s.crtc_fb = fb;
@@ -316,7 +316,7 @@ pub fn read(key: usize, f: &FileRef, buf: &mut [u8], nonblock: bool) -> Io {
     }
     if n > 0 { return Io::Done(n as i64); }
     if nonblock { return Io::Done(-11); }
-    let next = s.events.iter().filter(|e| e.0 == key).map(|e| e.1).min().map(|t| (t + 999) / 1000).unwrap_or(0);
+    let next = s.events.iter().filter(|e| e.0 == key).map(|e| e.1).min().map_or(0, |t| t * 1000);
     drop(s);
     Io::Block(crate::proc::Block::Files(alloc::vec![(f.clone(), POLLIN)], next))
 }

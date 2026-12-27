@@ -1,7 +1,7 @@
 //! Central trap dispatcher: exceptions, IRQs and system calls.
 use crate::arch::idt::TrapFrame;
 use crate::arch::{cpu, pic, pit};
-use crate::{kprintln, proc};
+use crate::{kprintln, proc, proc::alarm};
 use core::sync::atomic::{AtomicU32, Ordering};
 
 const EXC_NAMES: [&str; 32] = [
@@ -14,11 +14,20 @@ const EXC_NAMES: [&str; 32] = [
 
 pub fn dispatch(frame: *mut TrapFrame) -> *mut TrapFrame {
     let tf = unsafe { &mut *frame };
-    let v = tf.vector;
+    let mut v = tf.vector;
     // TLB shootdown and halt IPIs are served without the kernel lock
     if v >= 0xF0 && v <= 0xF2 && crate::arch::smp::ipi(v) { return frame; }
     if v == 2 { nmi(tf); return frame; }
-    if v == 32 { crate::arch::smp::this().timer_irqs.fetch_add(1, Ordering::Relaxed); }
+    if v == 32 || v == alarm::VECTOR {
+        let c = crate::arch::smp::this();
+        c.timer_irqs.fetch_add(1, Ordering::Relaxed);
+        // the processor's own timer: it ends sleeps too, not only ticks
+        if (v != 32 || c.id != 0 || crate::arch::lapic::active()) && !alarm::came() {
+            v = alarm::VECTOR;
+            // (nobody sleeps until now any more)
+            if c.bkl_depth == 0 && !alarm::due() { crate::arch::lapic::eoi(); return frame; }
+        }
+    }
     if v == 0xF1 { crate::arch::smp::this().calls.fetch_add(1, Ordering::Relaxed); }
     // the kernel loaded a selector of the user's that is not (or no longer)
     // valid: it becomes null. Before the lock, because a CPU does this while
@@ -50,6 +59,8 @@ pub fn dispatch(frame: *mut TrapFrame) -> *mut TrapFrame {
     if irq { crate::arch::smp::this().in_irq += 1; }
     match v {
         32 if !bsp => ap_tick(),
+        // (finish() looks for the tasks whose time has come)
+        alarm::VECTOR => { crate::arch::lapic::eoi(); proc::timers::tick(); }
         0xF1 => { crate::arch::lapic::eoi(); if bsp { crate::drivers::power::hurry(); } } // reschedule IPI: finish() picks the work up
         0x90..=0xEF => { crate::drivers::irq::dispatch(v as u8); crate::arch::lapic::eoi(); }
         0..=31 => {
@@ -151,9 +162,6 @@ pub fn dispatch(frame: *mut TrapFrame) -> *mut TrapFrame {
 fn ap_tick() {
     crate::arch::lapic::eoi();
     crate::drivers::power::cpu_tick();
-    if crate::arch::lapic::tsc_deadline() && crate::arch::smp::this().tickless_since.load(core::sync::atomic::Ordering::Relaxed) == 0 {
-        crate::arch::lapic::ap_timer_arm();
-    }
 }
 
 fn finish(frame: *mut TrapFrame) -> *mut TrapFrame {
@@ -169,6 +177,7 @@ fn finish(frame: *mut TrapFrame) -> *mut TrapFrame {
 fn deliver_at(mut f: *mut TrapFrame) -> *mut TrapFrame {
     loop {
         let tf = unsafe { &mut *f };
+        if core::mem::take(&mut crate::arch::smp::this().rem) && tf.from_user() { proc::rest_of_sleep(); }
         if !tf.from_user() || proc::signal::deliver(tf) { return f; }
         // a signal ended or stopped it
         f = proc::schedule(f);

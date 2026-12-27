@@ -70,42 +70,49 @@ fn get_timerfd(fd: u64) -> Result<Arc<spin::Mutex<TimerFd>>, i64> {
 fn timerfd_create(clock: u32, flags: u32) -> i64 {
     // CLOCK_REALTIME 0, MONOTONIC 1, BOOTTIME 7, REALTIME_ALARM 8, BOOTTIME_ALARM 9
     if !matches!(clock, 0 | 1 | 7 | 8 | 9) || flags & !(O_NONBLOCK | O_CLOEXEC) != 0 { return EINVAL; }
-    let t = Arc::new(spin::Mutex::new(TimerFd { next_us: 0, interval_us: 0, realtime: matches!(clock, 0 | 8), boottime: matches!(clock, 7 | 9) }));
+    let t = TimerFd::new(match clock { 0 | 8 => 1, 7 | 9 => 2, _ => 0 });
     let f = file::new_file(FileKind::TimerFd(t), file::O_RDWR | (flags & O_NONBLOCK), "anon_inode:[timerfd]");
     alloc_fd(f, flags & O_CLOEXEC != 0)
 }
 
-fn ts_us(t: [i64; 2]) -> Result<u64, i64> {
+fn ts_ns(t: [i64; 2]) -> Result<u64, i64> {
     if t[0] < 0 || t[1] < 0 || t[1] >= 1_000_000_000 { return Err(EINVAL); }
-    Ok((t[0] as u64).saturating_mul(1_000_000).saturating_add(t[1] as u64 / 1000))
+    // (years are as good as for ever, and can be added)
+    Ok((t[0] as u64).saturating_mul(1_000_000_000).saturating_add(t[1] as u64).min(u64::MAX / 4))
 }
-fn us_ts(us: u64) -> [i64; 2] { [(us / 1_000_000) as i64, ((us % 1_000_000) * 1000) as i64] }
+fn ns_ts(ns: u64) -> [i64; 2] { [(ns / 1_000_000_000) as i64, (ns % 1_000_000_000) as i64] }
 
 fn timerfd_settime(fd: u64, flags: u32, new: u64, old: u64) -> i64 {
+    // TFD_TIMER_ABSTIME, TFD_TIMER_CANCEL_ON_SET
+    if flags & !3 != 0 { return EINVAL; }
     let t = match get_timerfd(fd) { Ok(t) => t, Err(e) => return e };
     let v: [i64; 4] = match get(new) { Ok(v) => v, Err(e) => return e };
-    let interval = match ts_us([v[0], v[1]]) { Ok(x) => x, Err(e) => return e };
-    let value = match ts_us([v[2], v[3]]) { Ok(x) => x, Err(e) => return e };
-    let mut g = t.lock();
+    let interval = match ts_ns([v[0], v[1]]) { Ok(x) => x, Err(e) => return e };
+    let value = match ts_ns([v[2], v[3]]) { Ok(x) => x, Err(e) => return e };
     if old != 0 {
-        let (rem, iv) = g.get();
-        let o = us_ts(iv); let r = us_ts(rem);
+        let (rem, iv) = t.lock().get();
+        let o = ns_ts(iv); let r = ns_ts(rem);
         if let Err(e) = put(old, [o[0], o[1], r[0], r[1]]) { return e; }
     }
-    g.interval_us = interval;
-    let now = crate::arch::pit::uptime_us();
-    g.next_us = if value == 0 { 0 } else if flags & 1 != 0 {
-        // TFD_TIMER_ABSTIME: value is on the timer's clock
-        let clock_now = if g.realtime { crate::time::now_us() } else if g.boottime { now + crate::time::slept_us() } else { now };
-        now + value.saturating_sub(clock_now).max(1)
-    } else { now + value.max(1) };
+    let mut g = t.lock();
+    g.interval = interval;
+    let now = crate::arch::pit::uptime_ns();
+    g.abs = flags & 1 != 0;
+    g.cancel = flags == 3 && g.clock == 1;
+    g.cancelled = false;
+    g.next = if value == 0 { 0 } else if g.abs {
+        // the value is on the timer's clock
+        let clock_now = match g.clock { 1 => crate::time::now_ns(), 2 => now + crate::time::slept_us() * 1000, _ => now };
+        // (a time that is over: how often it has run out since counts)
+        if value >= clock_now { now + (value - clock_now) } else { now.saturating_sub(clock_now - value).max(1) }
+    } else { now + value };
     0
 }
 
 fn timerfd_gettime(fd: u64, out: u64) -> i64 {
     let t = match get_timerfd(fd) { Ok(t) => t, Err(e) => return e };
     let (rem, iv) = t.lock().get();
-    let o = us_ts(iv); let r = us_ts(rem);
+    let o = ns_ts(iv); let r = ns_ts(rem);
     match put(out, [o[0], o[1], r[0], r[1]]) { Ok(()) => 0, Err(e) => e }
 }
 

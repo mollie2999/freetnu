@@ -54,14 +54,29 @@ pub fn set_freq(f: i64) {
     crate::vdso::update();
 }
 /// Correct the wall clock by a little (NTP).
-pub fn shift_us(d: i64) { BOOT_US.store(BOOT_US.load(Ordering::Relaxed).saturating_add_signed(d), Ordering::Relaxed); crate::vdso::update(); }
+pub fn shift_us(d: i64) {
+    BOOT_US.store(BOOT_US.load(Ordering::Relaxed).saturating_add_signed(d), Ordering::Relaxed);
+    crate::vdso::update();
+    moved(d * 1000, false, false);
+}
+/// The wall clock was moved by `d` ns (`set`: to another time, not by a
+/// correction; `slept`: the machine did not count so many): who waits for a
+/// time of it wakes up sooner or later.
+fn moved(d: i64, set: bool, slept: bool) {
+    if d == 0 { return; }
+    crate::proc::clock_moved(d, slept);
+    crate::fs::anonfd::clock_moved(d, set, slept);
+    crate::proc::timers::changed();
+}
 /// settimeofday / clock_settime: move the wall clock and keep the CMOS clock
 /// in step, so the next boot starts from the right time.
 pub fn set_us(t: u64) {
     KNOWN.store(true, Ordering::Relaxed);
+    let was = now_us();
     BOOT_US.store(t.saturating_sub(crate::arch::pit::uptime_us()), Ordering::Relaxed);
     FREQ_AT.store(crate::arch::pit::uptime_us(), Ordering::Relaxed);
     crate::vdso::update();
+    moved((t as i64 - was as i64).saturating_mul(1000), true, false);
     crate::drivers::rtc::set_unix_time(t / 1_000_000);
     crate::klog!("time: clock set to epoch {} (CMOS clock now reads {})", t / 1_000_000, crate::drivers::rtc::unix_time());
 }
@@ -86,4 +101,5 @@ pub fn slept(us: u64) {
     BOOT_US.fetch_add(us, Ordering::Relaxed);
     SLEPT_US.fetch_add(us, Ordering::Relaxed);
     crate::vdso::update();
+    moved(us as i64 * 1000, true, true);
 }

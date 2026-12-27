@@ -52,16 +52,9 @@ fn waiters(key: Key) -> usize {
     PROCS.lock().values().filter(|p| p.pid != me && matches!(&p.state, State::Blocked(Block::Futex(on, _)) if on.iter().any(|(k, _)| *k == key))).count()
 }
 
-/// Milliseconds until an absolute time.
-fn until(ts: u64, realtime: bool) -> Result<i64, i64> {
-    let at = timespec_ms(ts)?;
-    if at < 0 { return Ok(-1); }
-    let now = if realtime { (crate::time::now_us() / 1000) as i64 } else { crate::arch::pit::uptime_ms() as i64 };
-    Ok((at - now).max(0))
-}
-
-fn sleep(tf: &mut TrapFrame, on: Vec<(Key, u32)>, ms: i64) -> i64 {
-    let dl = match wait_deadline(ms) { Ok(d) => d, Err(()) => return ETIMEDOUT };
+/// Sleep on these words, at most `ns` (< 0: for ever).
+fn sleep(tf: &mut TrapFrame, on: Vec<(Key, u32)>, ns: i64) -> i64 {
+    let dl = match wait_deadline(ns) { Ok(d) => d, Err(()) => return ETIMEDOUT };
     proc::block_current(tf, Block::Futex(on, dl));
     0
 }
@@ -79,13 +72,13 @@ pub fn sys_futex(tf: &mut TrapFrame, uaddr: u64, op: u32, val: u32, timeout: u64
             if woken() != 0 { return 0; }
             let bits = if cmd == 9 { val3 } else { u32::MAX };
             if bits == 0 { return EINVAL; }
-            let mut ms = -1;
+            let mut ns = -1;
             if proc::with_current(|p| p.deadline == 0) {
                 let cur: u32 = match get(uaddr) { Ok(v) => v, Err(e) => return e };
                 if cur != val { return EAGAIN; }
-                ms = match if cmd == 9 { until(timeout, op & 256 != 0) } else { timespec_ms(timeout) } { Ok(ms) => ms, Err(e) => return e };
+                ns = match if cmd == 9 { until_ns(timeout, op & 256 != 0) } else { timespec_ns(timeout) } { Ok(ns) => ns, Err(e) => return e };
             }
-            sleep(tf, vec![(my_key(uaddr, private), bits)], ms)
+            sleep(tf, vec![(my_key(uaddr, private), bits)], ns)
         }
         1 => wake(my_key(uaddr, private), val, u32::MAX),
         10 => if val3 == 0 { EINVAL } else { wake(my_key(uaddr, private), val, val3) },
@@ -169,9 +162,9 @@ fn lock_pi(tf: &mut TrapFrame, uaddr: u64, private: bool, timeout: u64, cmd: u32
         break;
     }
     // absolute timeout: CLOCK_REALTIME for LOCK_PI, CLOCK_MONOTONIC for LOCK_PI2 (unless asked)
-    let mut ms = -1;
-    if proc::with_current(|p| p.deadline == 0) { ms = match until(timeout, cmd == 6 || clock_rt) { Ok(ms) => ms, Err(e) => return e }; }
-    sleep(tf, vec![(k, u32::MAX)], ms)
+    let mut ns = -1;
+    if proc::with_current(|p| p.deadline == 0) { ns = match until_ns(timeout, cmd == 6 || clock_rt) { Ok(ns) => ns, Err(e) => return e }; }
+    sleep(tf, vec![(k, u32::MAX)], ns)
 }
 
 /// futex_waitv: the first of up to 128 words that somebody wakes.
@@ -189,8 +182,8 @@ pub fn sys_futex_waitv(tf: &mut TrapFrame, list: u64, n: u64, flags: u32, timeou
         if first && cur != val as u32 { return EAGAIN; }
         on.push((my_key(addr, how & 0x80 != 0), u32::MAX));
     }
-    let ms = if first { match until(timeout, clock == 0) { Ok(ms) => ms, Err(e) => return e } } else { -1 };
-    sleep(tf, on, ms)
+    let ns = if first { match until_ns(timeout, clock == 0) { Ok(ns) => ns, Err(e) => return e } } else { -1 };
+    sleep(tf, on, ns)
 }
 
 /// A thread died with locks (set_robust_list): mark them, and let one of

@@ -121,7 +121,11 @@ pub fn dispatch(tf: &mut TrapFrame, n: u64, a: u64, b: u64, c: u64, d: u64, e: u
 
 // ------------------------------------------------------------------ messages
 
-fn moved() { MOVED.fetch_add(1, core::sync::atomic::Ordering::Relaxed); proc::event(); }
+/// No such queue or set: EIDRM for one that waited at it when it was removed.
+fn gone() -> i64 { if proc::with_current(|p| p.waited) { -43 } else { EINVAL } }
+fn moved() { proc::bump(&MOVED); }
+/// The value of some semaphore changed, or one is gone.
+static SEMS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 /// Sleep until messages move, then do the call again.
 fn msg_wait(tf: &mut TrapFrame) -> i64 { proc::block_current(tf, proc::Block::Seq(&MOVED, MOVED.load(core::sync::atomic::Ordering::Relaxed), 0)); 0 }
 
@@ -152,7 +156,7 @@ fn msgsnd(tf: &mut TrapFrame, id: i32, at: u64, len: u64, flags: u64) -> i64 {
     let w = who();
     let mut all = IPC.lock();
     let g = own(&mut all);
-    let Some(q) = g.msgs.get_mut(&id) else { return EINVAL };
+    let Some(q) = g.msgs.get_mut(&id) else { return gone() };
     if !allowed(&q.perm, &w, 2) { return EACCES; }
     if q.bytes + len > q.max || q.list.len() as u64 >= q.max {
         drop(g);
@@ -171,7 +175,7 @@ fn msgrcv(tf: &mut TrapFrame, id: i32, at: u64, len: u64, want: i64, flags: u64)
     let w = who();
     let mut all = IPC.lock();
     let g = own(&mut all);
-    let Some(q) = g.msgs.get_mut(&id) else { return EINVAL };
+    let Some(q) = g.msgs.get_mut(&id) else { return gone() };
     if !allowed(&q.perm, &w, 4) { return EACCES; }
     let i = match want {
         0 => (!q.list.is_empty()).then_some(0),
@@ -417,17 +421,12 @@ fn semop(tf: &mut TrapFrame, id: i32, sops: u64, nsops: usize, timeout: u64) -> 
     if nsops == 0 || nsops > SEMOPM { return if nsops == 0 { EINVAL } else { E2BIG }; }
     let raw = match uslice(sops, nsops * 6) { Ok(b) => b.to_vec(), Err(e) => return e };
     let ops: Vec<(u16, i16, i16)> = raw.chunks(6).map(|c| (u16::from_le_bytes([c[0], c[1]]), i16::from_le_bytes([c[2], c[3]]), i16::from_le_bytes([c[4], c[5]]))).collect();
-    let tmo_ms = if timeout != 0 {
-        let t = match uslice(timeout, 16) { Ok(b) => b.to_vec(), Err(e) => return e };
-        let (s, ns) = (i64::from_le_bytes(t[0..8].try_into().unwrap()), i64::from_le_bytes(t[8..16].try_into().unwrap()));
-        if s < 0 || !(0..1_000_000_000).contains(&ns) { return EINVAL; }
-        s * 1000 + ns / 1_000_000
-    } else { -1 };
+    let limit = match timespec_ns(timeout) { Ok(ns) => ns, Err(e) => return e };
     let w = who();
     {
         let mut all = IPC.lock();
         let g = own(&mut all);
-        let Some(set) = g.sets.get_mut(&id) else { return EINVAL };
+        let Some(set) = g.sets.get_mut(&id) else { return gone() };
         let write = ops.iter().any(|o| o.1 != 0);
         if !allowed(&set.perm, &w, if write { 2 } else { 4 }) { return EACCES; }
         if ops.iter().any(|o| o.0 as usize >= set.sems.len()) { return EFBIG; }
@@ -446,7 +445,9 @@ fn semop(tf: &mut TrapFrame, id: i32, sops: u64, nsops: usize, timeout: u64) -> 
         }
         match block {
             None => {
-                for (i, s) in set.sems.iter_mut().enumerate() { if s.val != vals[i] { s.val = vals[i]; s.pid = w.tgid; } }
+                let mut changed = false;
+                for (i, s) in set.sems.iter_mut().enumerate() { if s.val != vals[i] { s.val = vals[i]; s.pid = w.tgid; changed = true; } }
+                if changed { proc::bump(&SEMS); }
                 for &(num, op, _) in &ops { set.sems[num as usize].pid = w.tgid; let _ = op; }
                 set.otime = now();
                 for &(num, op, flg) in &ops {
@@ -462,10 +463,9 @@ fn semop(tf: &mut TrapFrame, id: i32, sops: u64, nsops: usize, timeout: u64) -> 
         }
     }
     // wait, then try again (the syscall restarts); semtimedop gives up at its timeout
-    let deadline = match wait_deadline(tmo_ms) { Ok(d) => d, Err(()) => return EAGAIN };
+    let deadline = match wait_deadline(limit) { Ok(d) => d, Err(()) => return EAGAIN };
     if proc::with_current(|p| p.sig.deliverable() != 0) { return EINTR; }
-    let next = crate::arch::pit::uptime_ms() + 2;
-    proc::block_current(tf, proc::Block::Until(if deadline != 0 { next.min(deadline) } else { next }));
+    proc::block_current(tf, proc::Block::Seq(&SEMS, SEMS.load(core::sync::atomic::Ordering::Relaxed), deadline));
     0
 }
 
@@ -511,6 +511,7 @@ fn semctl(id: i32, num: usize, cmd: u64, arg: u64) -> i64 {
             if !owner(&set.perm, &w) { return EPERM; }
             g.sets.remove(&id);
             g.undo.retain(|k, _| k.1 != id);
+            proc::bump(&SEMS);
             0
         }
         GETVAL | GETPID | GETNCNT | GETZCNT => {
@@ -532,6 +533,7 @@ fn semctl(id: i32, num: usize, cmd: u64, arg: u64) -> i64 {
             set.sems[num].pid = w.tgid;
             set.ctime = now();
             g.undo.retain(|k, _| !(k.1 == id && k.2 as usize == num));
+            proc::bump(&SEMS);
             0
         }
         SETALL => {
@@ -542,6 +544,7 @@ fn semctl(id: i32, num: usize, cmd: u64, arg: u64) -> i64 {
             for (i, v) in vals.into_iter().enumerate() { set.sems[i].val = v; set.sems[i].pid = w.tgid; }
             set.ctime = now();
             g.undo.retain(|k, _| k.1 != id);
+            proc::bump(&SEMS);
             0
         }
         _ => EINVAL,
@@ -575,7 +578,7 @@ pub fn exit(tgid: u32) {
     for ((_, id, num), adj) in undo {
         g.undo.remove(&(tgid, id, num));
         if let Some(set) = g.sets.get_mut(&id) {
-            if let Some(s) = set.sems.get_mut(num as usize) { s.val = (s.val + adj).clamp(0, SEMVMX); }
+            if let Some(s) = set.sems.get_mut(num as usize) { s.val = (s.val + adj).clamp(0, SEMVMX); proc::bump(&SEMS); }
         }
     }
     }

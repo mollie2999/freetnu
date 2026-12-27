@@ -76,7 +76,7 @@ static void w_clock_wall(ns_t d) { struct timespec t; clock_gettime(CLOCK_REALTI
 static void w_poll(ns_t d) { poll(0, 0, d / 1000000); }
 static void w_ppoll(ns_t d) { struct timespec t = ts(d); syscall(SYS_ppoll, 0, 0, &t, 0, 8); }
 static void w_select(ns_t d) { struct timeval t = { 0, d / 1000 }; select(0, 0, 0, 0, &t); }
-static void w_pselect(ns_t d) { struct timespec t = ts(d); syscall(SYS_pselect6, 0, 0, 0, 0, &t, 0); }
+static void w_pselect(ns_t d) { struct timespec t = ts(d); syscall(SYS_pselect6, 0L, 0L, 0L, 0L, &t, 0L); }
 static void w_epoll(ns_t d) { struct epoll_event e; epoll_wait(ep, &e, 1, d / 1000000); }
 static void w_epoll2(ns_t d) { struct epoll_event e; struct timespec t = ts(d); syscall(441, ep, &e, 1, &t, 0, 8); }
 static void w_futex(ns_t d) { struct timespec t = ts(d); fut(FUTEX_WAIT_PRIVATE, &t, 0); }

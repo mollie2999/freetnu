@@ -237,10 +237,10 @@ fn stacks(pid: u32, s: &mut String) {
     use crate::proc::{Block, State};
     let procs = crate::proc::PROCS.lock();
     let Some(tgid) = procs.get(&pid).map(|p| p.tgid) else { return };
-    let now = crate::arch::pit::uptime_ms();
+    let now = crate::arch::pit::uptime_ns();
     for (tid, p) in procs.iter().filter(|(_, p)| p.tgid == tgid) {
         let _ = write!(s, "{} {} ", tid, p.name);
-        let left = |dl: u64| if dl == 0 { String::from("no timeout") } else { format!("{} ms left", dl as i64 - now as i64) };
+        let left = |dl: u64| if dl == 0 { String::from("no timeout") } else { format!("{} ms left", (dl as i64 - now as i64) / 1_000_000) };
         let b = match &p.state {
             State::Blocked(b) => b,
             State::Zombie(_) => { s.push_str("zombie\n"); continue }
@@ -262,6 +262,7 @@ fn stacks(pid: u32, s: &mut String) {
             Block::Vfork(c) => { let _ = writeln!(s, "waits for vfork child {}", c); }
             Block::Seq(_, _, dl) => { let _ = writeln!(s, "waits for a lock or a message, {}", left(*dl)); }
             Block::Forever => s.push_str("waits for a signal\n"),
+            Block::Signal(set, dl) => { let _ = writeln!(s, "waits for the signals {:x}, {}", set, left(*dl)); }
             Block::Sleep(dl, intr) => { let _ = writeln!(s, "sleeps in the kernel{}, {}", if *intr { " (a signal ends it)" } else { "" }, left(*dl)); }
         }
         let Some(sp) = p.space.as_ref() else { continue };

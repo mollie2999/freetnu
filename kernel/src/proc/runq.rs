@@ -11,7 +11,8 @@
 //! None of that is needed for correctness: every task is looked at ten times a
 //! second. What that look finds and nobody announced is a mistake here, and
 //! costs a tenth of a second at worst; /proc/sched_debug counts it.
-use super::{gone, Block, Process, State, EVENTS, STAMPS, TICKS};
+use super::{alarm, gone, Block, Process, State, EVENTS, STAMPS, TICKS};
+use crate::arch::smp;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -31,7 +32,9 @@ pub struct Runq {
     waiters: Vec<Vec<u32>>,
     timed: Vec<u32>,
     asleep: Vec<u32>,
-    until: BTreeSet<(u64, u32)>,
+    /// by processor: whose deadline its timer is set for (alarm.rs), as (the
+    /// latest moment, the task, the deadline)
+    until: Vec<BTreeSet<(u64, u32, u64)>>,
     events: u64,
     ticks: u64,
     full: u64,
@@ -39,10 +42,12 @@ pub struct Runq {
     /// wake-ups only the look at everybody found, the last of them
     late: u64,
     last_late: String,
+    /// sleeps another processor's timer should have ended
+    missed: u64,
 }
 
 /// Taken after PROCS.
-pub static RUNQ: Mutex<Runq> = Mutex::new(Runq { on: Vec::new(), ready: Vec::new(), first: Vec::new(), waiters: Vec::new(), timed: Vec::new(), asleep: Vec::new(), until: BTreeSet::new(), events: 0, ticks: 0, full: 0, swept: 0, late: 0, last_late: String::new() });
+pub static RUNQ: Mutex<Runq> = Mutex::new(Runq { on: Vec::new(), ready: Vec::new(), first: Vec::new(), waiters: Vec::new(), timed: Vec::new(), asleep: Vec::new(), until: Vec::new(), events: 0, ticks: 0, full: 0, swept: 0, late: 0, last_late: String::new(), missed: 0 });
 static MARKS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 static DIRTY: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
 static FULL: AtomicBool = AtomicBool::new(false);
@@ -66,19 +71,47 @@ pub fn pending() -> bool { MOVED.load(Relaxed) }
 
 /// Where a parked task is listed (in its gate).
 #[derive(Default)]
-pub struct Listed { until: u64, timed: bool, asleep: bool }
+pub struct Listed { /// in `until`: there, and of which processor
+    until: Option<(u64, u64, u8)>, timed: bool, asleep: bool }
 
 impl Runq {
-    /// The next deadline (uptime in ms). None: somebody has to be looked at
-    /// with every tick.
-    pub fn due(&self) -> Option<u64> {
-        if !self.timed.is_empty() || !self.ready.is_empty() || pending() { return None; }
-        Some(self.until.first().map_or(u64::MAX, |u| u.0))
+    /// Does somebody have to be looked at with every tick?
+    pub fn busy(&self) -> bool { !self.timed.is_empty() || !self.ready.is_empty() || pending() }
+
+    /// Task `p` no longer waits for a deadline / waits for `at`, or up to
+    /// `last` if more ends then. This processor's timer will tell.
+    fn deadline(&mut self, pid: u32, l: &mut Listed, at: Option<(u64, u64)>) {
+        if at.is_some_and(|at| l.until.is_some_and(|u| (u.0, u.1) == at)) { return; }
+        if let Some((last, dl, c)) = l.until.take() { if self.until[c as usize].remove(&(last, pid, dl)) { self.first_of(c as usize); } }
+        if let Some((last, dl)) = at {
+            let c = smp::id();
+            self.until[c].insert((last, pid, dl));
+            self.first_of(c);
+            l.until = Some((last, dl, c as u8));
+        }
+    }
+    fn first_of(&self, c: usize) { alarm::first(c, self.until[c].first().map_or(alarm::NEVER, |u| u.0)); }
+    /// Those whose time has come. (Not the ones another processor's timer is
+    /// set for, unless it is late: it is about to wake up for them.)
+    fn over(&mut self, now: u64, procs: &Procs) {
+        let me = smp::id();
+        for c in 0..self.until.len() {
+            let limit = if c == me { now } else { now.saturating_sub(alarm::MS) };
+            let mut any = false;
+            while let Some(&(last, pid, dl)) = self.until[c].first() {
+                if dl > limit { break; }
+                self.until[c].pop_first();
+                any = true;
+                if c != me { self.missed += 1; }
+                if let Some(p) = procs.get(&pid) { let mut g = p.gate.lock(); if g.listed.until == Some((last, dl, c as u8)) { g.listed.until = None; } self.on.push(pid); }
+            }
+            if any { self.first_of(c); }
+        }
     }
     /// Look at everybody something was announced for; `ready` is right after.
     pub fn refresh(&mut self, procs: &Procs) {
-        let now = crate::arch::pit::uptime_ms();
-        if self.waiters.is_empty() { self.waiters.resize_with(1024, Vec::new); }
+        let now = crate::arch::pit::uptime_ns();
+        if self.waiters.is_empty() { self.waiters.resize_with(1024, Vec::new); self.until.resize_with(smp::MAX_CPUS, BTreeSet::new); }
         if MOVED.swap(false, AcqRel) {
             self.on.append(&mut MARKS.lock());
             for (w, d) in DIRTY.iter().enumerate() {
@@ -97,19 +130,16 @@ impl Runq {
                 self.asleep.retain(|pid| procs.get(pid).is_some_and(|p| { let mut g = p.gate.lock(); g.listed.asleep = matches!(p.state, State::Blocked(_)); if g.listed.asleep { on.push(*pid); } g.listed.asleep }));
             }
         }
-        while let Some(&(t, pid)) = self.until.first() {
-            if t > now { break; }
-            self.until.pop_first();
-            if let Some(p) = procs.get(&pid) { let mut g = p.gate.lock(); if g.listed.until == t { g.listed.until = 0; } self.on.push(pid); }
-        }
+        self.over(now, procs);
         self.on.sort_unstable();
         self.on.dedup();
         let asked = FULL.swap(false, AcqRel);
         let mut others = Vec::new();
         if asked || now >= self.full {
-            self.full = now + 100;
+            self.full = now + 100 * alarm::MS;
             // the ones that ended are in the lists still
-            if now >= self.swept { self.swept = now + 5000; self.waiters.iter_mut().for_each(|w| w.retain(|p| procs.contains_key(p))); self.until.retain(|(_, p)| procs.contains_key(p)); }
+            if now >= self.swept { self.swept = now + 5000 * alarm::MS; self.waiters.iter_mut().for_each(|w| w.retain(|p| procs.contains_key(p))); self.until.iter_mut().for_each(|u| u.retain(|(_, p, _)| procs.contains_key(p))); }
+            if asked { alarm::repair(); }
             others = procs.keys().copied().filter(|p| *p != 0 && self.on.binary_search(p).is_err()).collect();
         }
         // asleep until the machine wakes up (which marks everybody)
@@ -125,29 +155,34 @@ impl Runq {
         for pid in on { if self.look(pid, procs) { self.on.push(pid); } }
         let known = self.ready.len();
         // (nothing it knows of moved: ask its files all the same)
-        for pid in others { if let Some(p) = procs.get(&pid) { p.gate.lock().events = 0; } if self.look(pid, procs) { self.on.push(pid); } }
-        if self.ready.len() > known {
-            // (a deadline that came during this look is no mistake)
-            let now = crate::arch::pit::uptime_ms();
-            let late = |p: &&u32| procs.get(p).is_some_and(|p| { let t = p.gate.lock().listed.until; t == 0 || t > now + 1 });
-            let n = self.ready[known..].iter().filter(late).count();
-            if !asked && n != 0 {
-                self.late += n as u64;
-                self.last_late = self.ready[known..].iter().filter(late).filter_map(|p| procs.get(p)).map(|p| alloc::format!(" {}({}) {}", p.name, p.pid, what(p))).collect();
+        let mut late = String::new();
+        for pid in others {
+            // (one whose deadline has just come is no mistake)
+            let due = procs.get(&pid).and_then(|p| { let mut g = p.gate.lock(); g.events = 0; g.listed.until }).map_or(alarm::NEVER, |u| u.1);
+            if self.look(pid, procs) { self.on.push(pid); }
+            if !asked && self.ready.last() == Some(&pid) && due > crate::arch::pit::uptime_ns() {
+                self.late += 1;
+                if let Some(p) = procs.get(&pid) { late += &alloc::format!(" {}({}) {}", p.name, pid, what(p)); }
             }
-            self.ready.sort_unstable();
         }
+        if !late.is_empty() { self.last_late = late; }
+        if self.ready.len() > known { self.ready.sort_unstable(); }
         if self.on.len() > 1 { self.on.sort_unstable(); }
     }
 
     /// Is `pid` still a candidate? One that can run goes to `ready`.
     fn look(&mut self, pid: u32, procs: &Procs) -> bool {
         let Some(p) = procs.get(&pid) else { return false };
-        if super::ready(p, procs) { self.ready.push(pid); if super::level(p) > 0 { self.first.push(pid); } return true; }
+        if super::ready(p, procs) {
+            { let mut g = p.gate.lock(); if g.listed.until.is_some() { self.deadline(pid, &mut g.listed, None); } }
+            self.ready.push(pid);
+            if super::level(p) > 0 { self.first.push(pid); }
+            return true;
+        }
         // its control group has used up its time (a frozen one is marked when
         // it goes on): look again then, at what it waits for too
         if crate::cgroup::held(p) {
-            if let Some(t) = crate::cgroup::until(p) { p.gate.lock().listed.until = t; self.until.insert((t, pid)); }
+            if let Some(t) = crate::cgroup::until(p) { self.deadline(pid, &mut p.gate.lock().listed, Some((t, t))); }
             return false;
         }
         // (a stopped one is marked when it goes on; one that runs comes back
@@ -161,26 +196,30 @@ impl Runq {
         let mut g = p.gate.lock();
         let g = &mut *g;
         let until = match b {
-            Block::Until(t) => *t,
-            Block::Futex(_, dl) | Block::Sleep(dl, _) => *dl,
-            Block::Forever => 0,
+            Block::Until(t) => (*t, 0),
+            Block::Futex(_, dl) | Block::Sleep(dl, _) | Block::Signal(_, dl) => (*dl, 0),
+            Block::Seq(s, _, dl) => { let w = &mut self.waiters[super::stamp_of(*s as *const _ as u64) as usize & 1023]; if !w.contains(&p.pid) { w.push(p.pid); } (*dl, 0) }
+            Block::Forever => (0, 0),
             // rare, and nobody tells: these are asked every time
-            Block::Fifo(..) | Block::Seq(..) => return true,
+            Block::Fifo(..) => return true,
             _ => {
                 if !g.listed.asleep { g.listed.asleep = true; self.asleep.push(p.pid); }
                 let dl = match b { Block::Files(_, dl) | Block::Epoll(_, dl) => *dl, _ => 0 };
-                if matches!(b, Block::Child(..) | Block::Vfork(_)) { 0 } else {
+                if matches!(b, Block::Child(..) | Block::Vfork(_)) { (0, 0) } else {
                     for i in &g.on { let w = &mut self.waiters[*i as usize & 1023]; if !w.contains(&p.pid) { w.push(p.pid); } }
                     if g.timed && !g.listed.timed { g.listed.timed = true; self.timed.push(p.pid); }
-                    match (dl, g.until) { (0, u) => u, (d, 0) => d, (d, u) => d.min(u) }
+                    (dl, g.until)
                 }
             }
         };
-        if g.listed.until != until {
-            if g.listed.until != 0 { self.until.remove(&(g.listed.until, p.pid)); }
-            if until != 0 { self.until.insert((until, p.pid)); }
-            g.listed.until = until;
-        }
+        // (its own deadline may be stretched a little, the time of a timer it
+        // waits for not)
+        let at = match until {
+            (0, 0) => None,
+            (0, u) => Some((u, u)),
+            (dl, u) => { let last = dl + alarm::slack(p, dl, crate::arch::pit::uptime_ns(), matches!(b, Block::Files(..) | Block::Epoll(..))); Some(if u == 0 { (last, dl) } else { (last.min(u), dl.min(u)) }) }
+        };
+        self.deadline(p.pid, &mut g.listed, at);
         false
     }
 
@@ -194,7 +233,7 @@ impl Runq {
     }
 
     pub fn debug(&self) -> String {
-        alloc::format!("candidates {}\nready {}\nin_timed {}\nin_asleep {}\nin_until {}\nlate {}:{}\n", self.on.len(), self.ready.len(), self.timed.len(), self.asleep.len(), self.until.len(), self.late, self.last_late)
+        alloc::format!("candidates {}\nready {}\nin_timed {}\nin_asleep {}\nin_until {}\nmissed {}\nlate {}:{}\n", self.on.len(), self.ready.len(), self.timed.len(), self.asleep.len(), self.until.iter().map(|u| u.len()).sum::<usize>(), self.missed, self.late, self.last_late)
     }
 }
 
@@ -204,7 +243,7 @@ fn what(p: &Process) -> String {
         State::Blocked(b) => match b {
             Block::Tty(_) => "tty".into(), Block::PipeRead(_) | Block::PipeWrite(_) => "pipe".into(), Block::Fifo(..) => "fifo".into(), Block::Child(..) => "child".into(),
             Block::Until(_) => "until".into(), Block::Epoll(..) => "epoll".into(), Block::Futex(..) => "futex".into(), Block::Seq(..) => "seq".into(), Block::Vfork(_) => "vfork".into(),
-            Block::Forever => "forever".into(), Block::Sleep(..) => "sleep".into(),
+            Block::Forever => "forever".into(), Block::Signal(..) => "signal".into(), Block::Sleep(..) => "sleep".into(),
             // (with an exclamation mark: what is ready)
             Block::Files(f, _) => f.iter().map(|(f, ev)| alloc::format!("[{}{}]", crate::fs::file::describe(f), if crate::fs::file::poll(f) & (*ev | 0x18) != 0 { "!" } else { "" })).collect(),
         },

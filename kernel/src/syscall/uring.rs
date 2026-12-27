@@ -357,13 +357,13 @@ impl Op {
 /// Which entries there are.
 fn known(code: u8) -> bool { matches!(code, 0..=49 | 54..=57 | 59..=62) }
 
-fn time_ms(b: [i64; 2]) -> Result<u64, i64> { if b[0] < 0 || b[1] < 0 { return Err(EINVAL); } Ok((b[0] as u64).saturating_mul(1000).saturating_add((b[1] as u64).div_ceil(1_000_000))) }
-/// When a time given with these flags (IORING_TIMEOUT_ABS, REALTIME) is, in ms of uptime.
+fn time_ns(b: [i64; 2]) -> Result<u64, i64> { if b[0] < 0 || b[1] < 0 { return Err(EINVAL); } Ok((b[0] as u64).saturating_mul(1_000_000_000).saturating_add(b[1] as u64).min(u64::MAX / 4)) }
+/// When a time given with these flags (IORING_TIMEOUT_ABS, REALTIME) is, in ns of uptime.
 fn moment(b: [i64; 2], flags: u32) -> Result<u64, i64> {
-    let t = time_ms(b)?;
-    let now = crate::arch::pit::uptime_ms();
+    let t = time_ns(b)?;
+    let now = crate::arch::pit::uptime_ns();
     if flags & 1 == 0 { return Ok(now.saturating_add(t)); }
-    let clock = if flags & 8 != 0 { crate::time::now_ns() / 1_000_000 } else if flags & 4 != 0 { now + crate::time::slept_us() / 1000 } else { now };
+    let clock = if flags & 8 != 0 { crate::time::now_ns() } else if flags & 4 != 0 { now + crate::time::slept_us() * 1000 } else { now };
     Ok(now.saturating_add(t.saturating_sub(clock)))
 }
 
@@ -410,7 +410,7 @@ fn prep(op: &mut Op) -> Result<(), i64> {
             let f = op.rw();
             if op.len() != 1 || f & 0xc == 0xc || f & !0x6d != 0 { return Err(EINVAL); }
             op.mem = bytes(op.addr(), 16)?;
-            time_ms(op.time())?;
+            time_ns(op.time())?;
             if f & 0x40 != 0 { if f & 1 != 0 { return Err(EINVAL); } op.again = if op.off() == 0 { !0 } else { op.off() as u32 }; }
         }
         12 if op.rw() & 2 != 0 || op.rw() & 16 != 0 => { op.at = moment(get(op.off())?, op.rw())?; }
@@ -592,7 +592,7 @@ fn exec(ring: &Arc<Ring>, op: &mut Op) -> Out {
         }
         // (its time has come, or the results it counts)
         11 => {
-            let now = crate::arch::pit::uptime_ms();
+            let now = crate::arch::pit::uptime_ns();
             if !op.started {
                 op.started = true;
                 op.at = moment(op.time(), op.rw()).unwrap_or(now);
@@ -602,7 +602,7 @@ fn exec(ring: &Arc<Ring>, op: &mut Op) -> Out {
             if now < op.at { return Wait(Block::Until(op.at)); }
             if op.again > 1 {
                 if op.again != !0 { op.again -= 1; }
-                op.at = now.max(op.at + time_ms(op.time()).unwrap_or(1).max(1));
+                op.at = now.max(op.at + time_ns(op.time()).unwrap_or(1).max(1));
                 return More(ETIME, 0);
             }
             Done(ETIME, 0)
@@ -878,7 +878,7 @@ fn start(ring: &Arc<Ring>, mut chain: VecDeque<Op>) -> Option<Op> {
     Some(op)
 }
 fn go(ring: &Arc<Ring>, mut op: Op) {
-    let now = crate::arch::pit::uptime_ms();
+    let now = crate::arch::pit::uptime_ns();
     if let Some((t, data, f)) = op.limit {
         // out of time, and still nothing there
         if now >= t && op.wait.as_ref().is_some_and(|b| !proc::block_over(b)) {
@@ -955,7 +955,7 @@ pub fn work() {
         let Some(ring) = w.upgrade() else { continue };
         if !moved(&ring, pid) { continue; }
         for _ in 0..4 {
-            let now = crate::arch::pit::uptime_ms();
+            let now = crate::arch::pit::uptime_ns();
             let ids: Vec<u64> = ring.st.lock().pend.values().filter(|o| (o.pid == pid || o.pid == 0) && ready(&ring, o, now)).map(|o| o.id).collect();
             if ids.is_empty() { break; }
             for id in ids { if let Some(op) = pull(&ring, id) { if op.pid == 0 && op.code() != 11 { cancel(&ring, op); } else { go(&ring, op); } } }
@@ -986,7 +986,7 @@ pub fn due(p: &proc::Process) -> bool { p.uring.rings.iter().filter_map(|w| w.up
 /// they depend on has moved.)
 fn moved(ring: &Arc<Ring>, pid: u32) -> bool {
     let g = ring.st.lock();
-    let now = crate::arch::pit::uptime_ms();
+    let now = crate::arch::pit::uptime_ns();
     let mine = || g.pend.values().filter(|o| o.pid == pid || o.pid == 0);
     let mut gate = ring.gate.lock();
     if gate.0 != pid { gate.0 = pid; gate.1.forget(); }
@@ -1090,7 +1090,7 @@ pub fn enter(tf: &mut TrapFrame, fd: u64, n: u32, min: u32, flags: u32, arg: u64
     release(&ring);
     if flags & GETEVENTS == 0 { return sent; }
     ring.flush();
-    let mut ms = -1;
+    let mut ns = -1;
     let (mut mask, mut size) = (arg, argsz);
     if flags & EXT_ARG != 0 {
         // struct io_uring_getevents_arg: sigmask, its size, min_wait_usec, ts
@@ -1098,8 +1098,8 @@ pub fn enter(tf: &mut TrapFrame, fd: u64, n: u32, min: u32, flags: u32, arg: u64
         let a: [u64; 3] = match get(arg) { Ok(a) => a, Err(e) => return if sent > 0 { sent } else { e } };
         (mask, size) = (a[0], a[1] as u32 as u64);
         if a[2] != 0 {
-            let t = get::<[i64; 2]>(a[2]).and_then(time_ms);
-            ms = match t { Ok(t) => if flags & ABS_TIMER != 0 { t.saturating_sub(crate::arch::pit::uptime_ms()) } else { t }.min(i64::MAX as u64) as i64, Err(e) => return if sent > 0 { sent } else { e } };
+            let t = get::<[i64; 2]>(a[2]).and_then(time_ns);
+            ns = match t { Ok(t) => (if flags & ABS_TIMER != 0 { t.saturating_sub(crate::arch::pit::uptime_ns()) } else { t }) as i64, Err(e) => return if sent > 0 { sent } else { e } };
         }
     }
     let min = min.min(ring.cq_n);
@@ -1110,7 +1110,7 @@ pub fn enter(tf: &mut TrapFrame, fd: u64, n: u32, min: u32, flags: u32, arg: u64
         let m: u64 = match get(mask) { Ok(m) => m, Err(e) => return if sent > 0 { sent } else { e } };
         proc::with_current(|p| if p.sig.saved_mask.is_none() { p.sig.saved_mask = Some(p.sig.mask); p.sig.mask = m & !(1 << 8 | 1 << 18); });
     }
-    let dl = match wait_deadline(ms) { Ok(d) => d, Err(()) => return if sent > 0 { sent } else { ETIME } };
+    let dl = match wait_deadline(ns) { Ok(d) => d, Err(()) => return if sent > 0 { sent } else { ETIME } };
     ring.want.store(min, Relaxed);
     proc::with_current(|p| p.uring.entered = Some(sent as u32));
     proc::block_current(tf, Block::Files(alloc::vec![(f, POLL_EXACT | POLL_ALL)], dl));
