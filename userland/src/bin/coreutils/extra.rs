@@ -377,8 +377,8 @@ pub fn renice(a: &[String]) -> i32 {
     st
 }
 
-/// taskset, ionice, chrt, stdbuf: `prefix` commands. Only taskset changes
-/// something here; the others run the command as it is.
+/// taskset, chrt, ionice, stdbuf: `prefix` commands. The last two run the
+/// command as it is.
 pub fn taskset(a: &[String]) -> i32 {
     let o_pid = a.iter().any(|x| x == "-p" || x == "-cp" || x == "-pc"); let list = a.iter().any(|x| x == "-c" || x == "-cp" || x == "-pc" || x == "--cpu-list");
     let rest: Vec<&String> = a[1..].iter().skip_while(|x| x.starts_with('-')).collect();
@@ -397,6 +397,48 @@ pub fn taskset(a: &[String]) -> i32 {
     let Some(m) = parse(rest[0]) else { eprintln!("taskset: bad mask '{}'", rest[0]); return 1 };
     let b = m.to_le_bytes(); let r = sc(203, 0, 8, b.as_ptr() as u64); if r < 0 { return err("taskset", "failed to set the affinity", r); }
     exec("taskset", &rest[1..].iter().map(|s| s.to_string()).collect::<Vec<_>>())
+}
+
+/// Who goes first: the policy and the priority of a program, or of a process that runs.
+pub fn chrt(a: &[String]) -> i32 {
+    const NAMES: [(&str, char, &str, i32); 5] = [("SCHED_OTHER", 'o', "other", 0), ("SCHED_FIFO", 'f', "fifo", 1), ("SCHED_RR", 'r', "rr", 2), ("SCHED_BATCH", 'b', "batch", 3), ("SCHED_IDLE", 'i', "idle", 5)];
+    let usage = || { eprintln!("usage: chrt [-bfior] [-R] priority command [argument...]\n       chrt [-bfior] [-R] [-a] -p [priority] pid\n       chrt -m"); 1 };
+    let (mut policy, mut heirs, mut pid, mut all, mut i) = (None, false, false, false, 1);
+    while i < a.len() && a[i].len() > 1 && a[i].starts_with('-') {
+        if a[i] == "--" { i += 1; break; }
+        let word = a[i].strip_prefix("--").map(|w| match w { "reset-on-fork" => 'R', "pid" => 'p', "all-tasks" => 'a', "max" => 'm', "verbose" => 'v', w => NAMES.iter().find(|n| n.2 == w).map_or('?', |n| n.1) });
+        for c in word.map_or(a[i][1..].chars().collect::<Vec<_>>(), |c| vec![c]) {
+            match c {
+                'R' => heirs = true, 'p' => pid = true, 'a' => all = true, 'v' => {}
+                'm' => { for n in NAMES { println!("{:<11} min/max priority\t: {}/{}", n.0, sc(147, n.3 as u64, 0, 0), sc(146, n.3 as u64, 0, 0)); } return 0; }
+                c => match NAMES.iter().find(|n| n.1 == c) { Some(n) => policy = Some(n.3), None => return usage() },
+            }
+        }
+        i += 1;
+    }
+    let rest = &a[i..];
+    let set = |pid: u64, prio: &str| -> i64 {
+        // (without a policy: SCHED_RR, as everywhere)
+        let (Ok(v), how) = (prio.parse::<i32>(), policy.unwrap_or(2)) else { return -22 };
+        sc(144, pid, (how | if heirs { 0x4000_0000 } else { 0 }) as u64, &v as *const i32 as u64)
+    };
+    if !pid {
+        if rest.len() < 2 { return usage(); }
+        let r = set(0, &rest[0]);
+        if r < 0 { return err("chrt", "failed to set the policy", r); }
+        return exec("chrt", &rest[1..]);
+    }
+    let Some(who) = rest.last().and_then(|p| p.parse::<u64>().ok()).filter(|_| rest.len() <= 2) else { return usage() };
+    let mut st = 0;
+    for t in if all { fs::read_dir(&format!("/proc/{}/task", who)).unwrap_or_default().iter().filter_map(|e| e.name.parse().ok()).collect() } else { vec![who] } {
+        if rest.len() == 2 { let r = set(t, &rest[0]); if r < 0 { st = err("chrt", &format!("failed to set pid {}'s policy", t), r); } continue; }
+        let (how, mut prio) = (sc(145, t, 0, 0), 0i32);
+        let r = if how < 0 { how } else { sc(143, t, &mut prio as *mut i32 as u64, 0) };
+        if r < 0 { st = err("chrt", &format!("failed to get pid {}'s policy", t), r); continue; }
+        println!("pid {}'s current scheduling policy: {}{}", t, NAMES.iter().find(|n| n.3 as i64 == how & 0xff).map_or("unknown", |n| n.0), if how & 0x4000_0000 != 0 { "|SCHED_RESET_ON_FORK" } else { "" });
+        println!("pid {}'s current scheduling priority: {}", t, prio);
+    }
+    st
 }
 
 pub fn ionice(a: &[String]) -> i32 {

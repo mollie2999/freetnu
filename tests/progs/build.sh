@@ -69,6 +69,7 @@ zig cc -target x86_64-linux-musl $cflags "$here/eatmem.c" -o "$out/bin/eatmem"
 zig cc -target x86_64-linux-musl $cflags "$here/clocks.c" -o "$out/bin/clocks"
 zig cc -target x86_64-linux-musl $cflags "$here/unixend.c" -o "$out/bin/unixend"
 # driver images for tests/qemu/kmod.txt, linked for the kernel built last
+cp "$here/rtlimit.sh" "$out/bin/"
 sh "$here/../kmod/build.sh" "$out" > /dev/null
 rm -f "$out/progs.img"
 "$mke2fs" -q -t ext2 -d "$out/bin" "$out/progs.img" 128M

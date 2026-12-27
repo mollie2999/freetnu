@@ -1,1 +1,80 @@
-.so man1/ionice.1
+.\" FreeTNU manual page. BSD 2-Clause license, see LICENSE in the source tree.
+.Dd December 27, 2026
+.Dt CHRT 1
+.Os
+.Sh NAME
+.Nm chrt
+.Nd run a program in real time, or show who goes first
+.Sh SYNOPSIS
+.Nm
+.Op Fl b | f | i | o | r
+.Op Fl R
+.Ar priority
+.Ar command Op Ar argument ...
+.Nm
+.Op Fl b | f | i | o | r
+.Op Fl R
+.Op Fl a
+.Fl p
+.Op Ar priority
+.Ar pid
+.Nm
+.Fl m
+.Sh DESCRIPTION
+Runs a command with a policy and a priority for the processor, or shows or
+changes those of a process.
+.Pp
+What runs in real time
+.Pq Fl f , Fl r
+goes before every other program as soon as it has something to do, the higher
+.Ar priority
+.Pq 1 to 99
+first.
+All such programs together get 95 % of the time.
+The other policies take the priority 0.
+.Bl -tag -width Ds
+.It Fl b , -batch
+.Dv SCHED_BATCH :
+as usual.
+.It Fl f , -fifo
+.Dv SCHED_FIFO :
+real time, until it waits for something.
+.It Fl i , -idle
+.Dv SCHED_IDLE :
+only what nobody else wants.
+.It Fl o , -other
+.Dv SCHED_OTHER :
+as usual.
+.It Fl r , -rr
+.Dv SCHED_RR :
+real time, in turn with others of the same priority.
+This is the default.
+.It Fl R , -reset-on-fork
+What the program starts is ordinary again.
+.It Fl p , -pid
+Work on a running process.
+Without
+.Ar priority
+its policy is shown.
+.It Fl a , -all-tasks
+With
+.Fl p :
+all its threads.
+.It Fl m , -max
+Show which priorities each policy takes.
+.El
+.Pp
+Real time takes root, or a limit: in the desktop session every program may ask
+for priorities up to 20
+.Po
+.Ic ulimit -r
+shows it
+.Pc .
+.Sh EXIT STATUS
+That of the command, or 1 if the policy cannot be set or shown.
+.Sh EXAMPLES
+.Dl chrt -r 10 jackd
+.Dl chrt -p 1
+.Sh SEE ALSO
+.Xr taskset 1 ,
+.Xr renice 8

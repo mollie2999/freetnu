@@ -13,6 +13,12 @@ if [ -n "$pad" ]; then
 fi
 # the greeter speaks the language of the system
 if [ -r /etc/locale.conf ]; then . /etc/locale.conf; export LANG; fi
+# What draws the desktop (KWin) and plays the sound (PipeWire) ask to go before
+# programs that compute, and stutter beside those when it is refused. The login
+# screen and the sessions inherit this limit; the kernel keeps 5 % of the time
+# for the others whatever they do
+ulimit -r 20
+ulimit -e 31
 # wait for tnu-logind on the system bus
 sleep 2
 exec /usr/bin/sddm
