@@ -17,7 +17,8 @@ usage: tools/wlan_sync.py COMMAND
   pull      copy again the files that have no blocks
   changes   the files with blocks and how many lines are in them
 
-SYNC: `from NAME DIR` says where a tree is (below third_party), then
+SYNC: `from NAME DIR [TAG]` says where a tree is (below third_party); with a TAG
+the files are those of that tag of the git repository, whatever is checked out.  Then
 `dir HERE NAME THERE [-FILE...]`: all .c and .h of a directory but those, and
 `file HERE NAME THERE [WHY]`: a file, and why it may be used where it does not
 say so itself.
@@ -40,10 +41,21 @@ def free(text):
     m = TAG.search(text)
     return any(w in m.group(1) for w in ("BSD", "ISC", "MIT")) if m else any(w in text for w in TEXT)
 
-def original(path):
-    text = d.read(path)
+def git(tree, *args):
+    r = subprocess.run(["git", "-C", tree[0], *args], capture_output=True)
+    if r.returncode: sys.exit(f"{tree[0]}: {r.stderr.decode()}")
+    return r.stdout.decode("utf-8", "replace")
+
+# where a file or a directory is: (tree, path in it); a tree is (directory, tag or None)
+def names(there):
+    tree, path = there
+    return git(tree, "ls-tree", "--name-only", f"{tree[1]}:{path}").split() if tree[1] else os.listdir(os.path.join(tree[0], path))
+
+def original(there):
+    tree, path = there
+    text = git(tree, "show", f"{tree[1]}:{path}") if tree[1] else d.read(os.path.join(tree[0], path))
     if "__FreeBSD" in text or "__linux__" in text:
-        r = subprocess.run(["unifdef", "-B", "-D__linux__", "-U__FreeBSD__", "-U__FreeBSD_version", path], capture_output=True)
+        r = subprocess.run(["unifdef", "-B", "-D__linux__", "-U__FreeBSD__", "-U__FreeBSD_version"], input=text.encode(), capture_output=True)
         if r.returncode > 1: sys.exit(f"{path}: {r.stderr.decode()}")
         text = r.stdout.decode()
     for a, b in REWRITE: text = re.sub(a, b, text)
@@ -54,12 +66,11 @@ def files():
     for line in d.read(os.path.join(ROOT, "SYNC")).splitlines():
         p = line.split()
         if not p or p[0].startswith("#"): continue
-        if p[0] == "from": trees[p[1]] = os.path.join(MAIN, p[2])
-        elif p[0] == "file": out.append((p[1], os.path.join(trees[p[2]], p[3]), p[4:]))
+        if p[0] == "from": trees[p[1]] = (os.path.join(MAIN, p[2]), p[3] if len(p) > 3 else None)
+        elif p[0] == "file": out.append((p[1], (trees[p[2]], p[3]), p[4:]))
         elif p[0] == "dir":
-            src = os.path.join(trees[p[2]], p[3])
-            for f in sorted(os.listdir(src)):
-                if f.endswith((".c", ".h")) and "-" + f not in p[4:]: out.append((f"{p[1]}/{f}", os.path.join(src, f), []))
+            for f in sorted(names((trees[p[2]], p[3]))):
+                if f.endswith((".c", ".h")) and "-" + f not in p[4:]: out.append((f"{p[1]}/{f}", (trees[p[2]], f"{p[3]}/{f}"), []))
     return out
 
 def main():
