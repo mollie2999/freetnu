@@ -31,6 +31,10 @@ zig cc -target x86_64-linux-musl $cflags "$here/devmap.c" -o "$out/bin/devmap"
 zig cc -target x86_64-linux-musl $cflags "$here/kms.c" -o "$out/bin/kms"
 zig cc -target x86_64-linux-musl $cflags "$here/fwload.c" -o "$out/bin/fwload"
 zig cc -target x86_64-linux-musl $cflags "$here/xetest.c" -o "$out/bin/xetest"
+zig cc -target x86_64-linux-musl $cflags "$here/virgltest.c" -o "$out/bin/virgltest"
+# (loads Mesa when it runs: for the disk of tests/qemu/gldisk.py, --with OUTDIR/gl)
+mkdir -p "$out/gl"
+zig cc -target x86_64-linux-musl -dynamic -O2 -Wall "$here/glcube.c" -o "$out/gl/glcube" -lm
 zig cc -target x86-linux-musl $cflags "$here/xetest.c" -o "$out/bin/xetest32"
 zig cc -target x86_64-linux-musl $cflags "$here/drmabi.c" -o "$out/bin/drmabi64"
 zig cc -target x86-linux-musl $cflags "$here/drmabi.c" -o "$out/bin/drmabi32"
