@@ -1,0 +1,22 @@
+# gfx=safe: the kernel's own 2D driver keeps virtio-gpu (drivers/virtio/gpu.rs).
+# A program's finished picture goes to the host at once, so the host gets every
+# one of them; the console and /dev/fb0 still work, and so does the blue screen.
+#   tests/progs/build.sh && tests/qemu/run.sh build/freetnu.iso tests/qemu/virtgpu-safe.txt -vga none -device virtio-gpu-pci \
+#     -drive file=build/test/progs/progs.img,format=raw,if=ide,index=1 -fw_cfg name=opt/freetnu.cmdline,string=gfx=safe -trace virtio_gpu_cmd_res_flush
+# KMS-OK says how many pictures there were (180 in 3 s); at least as many lines
+# "virtio_gpu_cmd_res_flush" follow each other without a pause. (0.6.0: 159 to 180.)
+# build/test/vgpu-safe-1.ppm: the text again; -2.ppm: a blue screen
+WAIT login:
+SEND root\n
+WAIT assword
+SEND freetnu\n
+WAIT #
+SEND mkdir -p /mnt/p; mount /dev/sda /mnt/p; grep -o "driver=[a-z]*" /proc/driver/gpu; /mnt/p/kms; echo EN"DED"\n
+WAIT KMS-OK
+WAIT FB-OK
+WAIT ENDED
+SLEEP 1
+MON screendump build/test/vgpu-safe-1.ppm
+SEND echo c > /proc/sysrq-trigger\n
+SLEEP 3
+MON screendump build/test/vgpu-safe-2.ppm

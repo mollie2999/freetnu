@@ -260,6 +260,7 @@ fn scanout(s: &State, id: u32, rows: Option<(u32, u32)>) {
         }
     }
     super::fb::painted(y0, y1);
+    super::virtio::gpu::picture();
 }
 
 fn take_display(s: &mut State) {
@@ -303,7 +304,7 @@ fn show(s: &mut State, fb: u32) {
 // ------------------------------------------------------------ file ops
 
 pub fn read(key: usize, f: &FileRef, buf: &mut [u8], nonblock: bool) -> Io {
-    let now = crate::arch::pit::uptime_us();
+    let now = super::virtio::gpu::shown(crate::arch::pit::uptime_us());
     let mut s = STATE.lock();
     let mut n = 0;
     let mut i = 0;
@@ -316,13 +317,13 @@ pub fn read(key: usize, f: &FileRef, buf: &mut [u8], nonblock: bool) -> Io {
     }
     if n > 0 { return Io::Done(n as i64); }
     if nonblock { return Io::Done(-11); }
-    let next = s.events.iter().filter(|e| e.0 == key).map(|e| e.1).min().map(|t| (t + 999) / 1000).unwrap_or(0);
+    let next = s.events.iter().filter(|e| e.0 == key).map(|e| e.1).min().map(|t| ((t + 999) / 1000).max(crate::arch::pit::uptime_ms() + 1)).unwrap_or(0);
     drop(s);
     Io::Block(crate::proc::Block::Files(alloc::vec![(f.clone(), POLLIN)], next))
 }
 
 pub fn poll(key: usize) -> u16 {
-    let now = crate::arch::pit::uptime_us();
+    let now = super::virtio::gpu::shown(crate::arch::pit::uptime_us());
     let s = STATE.lock();
     POLLOUT | if s.events.iter().any(|e| e.0 == key && e.1 <= now) { POLLIN } else { 0 }
 }

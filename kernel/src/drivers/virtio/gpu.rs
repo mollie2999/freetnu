@@ -2,8 +2,9 @@
 //! the firmware could hand over (QEMU's `virtio-gpu-pci`, what UTM gives a
 //! guest on an ARM Mac). The picture is in ordinary memory; the parts that
 //! were drawn on are sent to the host from the clock, at most 60 times a
-//! second. To everything above it is a linear frame buffer like the
-//! firmware's: the text consoles, /dev/fb0 and drivers/drm.rs draw on it.
+//! second, a program's finished picture at once. To everything above it is a
+//! linear frame buffer like the firmware's: the text consoles, /dev/fb0 and
+//! drivers/drm.rs draw on it.
 //! (virtio 1.2, 5.7)
 //!
 //! Once there is a root file system virtio_gpu.kmod takes the device
@@ -50,6 +51,8 @@ struct Gpu {
     /// commands the host has not answered
     pending: u32,
     last: u64,
+    /// the value of `FLIP` those commands are for
+    carries: u64,
 }
 
 static GPU: Mutex<Option<Gpu>> = Mutex::new(None);
@@ -60,6 +63,11 @@ static SPARE: Mutex<Option<Gpu>> = Mutex::new(None);
 static FLUSH: AtomicUsize = AtomicUsize::new(0);
 static SENDING: AtomicBool = AtomicBool::new(false);
 static SENT: AtomicU64 = AtomicU64::new(0);
+/// A program has finished a picture the host does not have yet: since when
+/// (uptime in us), 0 for none.
+static FLIP: AtomicU64 = AtomicU64::new(0);
+/// A host that does not answer holds nobody up for longer.
+const PATIENCE_US: u64 = 100_000;
 /// The memory of the picture: first byte, length.
 static AT: (AtomicU64, AtomicU64) = (AtomicU64::new(0), AtomicU64::new(0));
 
@@ -105,7 +113,7 @@ fn prepare(d: &PciDevice) -> Result<Gpu, &'static str> {
     dev.negotiate(0, 0)?;
     let vq = match dev.queue(0, 16) { Ok(q) => q, Err(e) => { dev.fail(); return Err(e); } };
     let Some(page) = Dma::new(4096) else { dev.fail(); return Err("out of memory"); };
-    Ok(Gpu { dev, vq, page, phys: 0, w: USUAL.0, h: USUAL.1, pending: 0, last: 0 })
+    Ok(Gpu { dev, vq, page, phys: 0, w: USUAL.0, h: USUAL.1, pending: 0, last: 0, carries: 0 })
 }
 
 fn attach(d: &PciDevice) -> Result<Gpu, &'static str> {
@@ -147,7 +155,7 @@ impl Gpu {
     }
     /// From a device in any state to one that shows the picture.
     fn begin(&mut self) -> Result<(), &'static str> {
-        self.pending = 0;
+        (self.pending, self.carries) = (0, 0);
         super::enable(&self.dev.pci);
         self.dev.restart()?;
         self.dev.negotiate(0, 0)?;
@@ -157,11 +165,18 @@ impl Gpu {
     }
     /// Send the lines that were drawn on. Never waits.
     fn step(&mut self) {
+        let waited = self.pending > 0;
         while self.pending > 0 && self.vq.pop().is_some() { self.pending -= 1; }
-        let now = pit::uptime_ms();
-        if self.pending > 0 || self.vq.broken() || now.saturating_sub(self.last) < FRAME_MS { return; }
-        let Some((y0, y1)) = fb::drawn(self.h as usize) else { return };
-        self.last = now;
+        if self.pending > 0 || self.vq.broken() { return; }
+        if waited && self.carries != 0 {
+            // (unless the next picture is there already)
+            let _ = FLIP.compare_exchange(self.carries, 0, Ordering::AcqRel, Ordering::Relaxed);
+            crate::proc::tell(crate::proc::thing::DISPLAY);
+        }
+        let (now, flip) = (pit::uptime_ms(), FLIP.load(Ordering::Acquire));
+        if flip == 0 && now.saturating_sub(self.last) < FRAME_MS { return; }
+        let Some((y0, y1)) = fb::drawn(self.h as usize) else { let _ = FLIP.compare_exchange(flip, 0, Ordering::AcqRel, Ordering::Relaxed); return };
+        (self.last, self.carries) = (now, flip);
         let (w, y, n) = (self.w, y0 as u32, (y1 - y0) as u32);
         let p = self.page.phys;
         let a = self.write(0, TRANSFER_TO_HOST_2D, &[0, y, w, n, y * w * 4, 0, PICTURE, 0]);
@@ -171,6 +186,21 @@ impl Gpu {
         }
         self.vq.kick();
     }
+}
+
+/// A program's picture is complete (drivers/drm.rs): off it goes, without
+/// waiting for the clock. If the host still has the one before, the next tick
+/// after its answer sends this.
+pub fn picture() {
+    if !active() || FLUSH.load(Ordering::Relaxed) != 0 { return; }
+    FLIP.store(pit::uptime_us().max(1), Ordering::Release);
+    if let Some(mut g) = GPU.try_lock() { if let Some(g) = g.as_mut() { g.step(); } }
+}
+
+/// The time for a program that waits for its picture to be shown: it stands
+/// still while the host does not have the picture.
+pub fn shown(now: u64) -> u64 {
+    match FLIP.load(Ordering::Acquire) { 0 => now, t if now.saturating_sub(t) > PATIENCE_US => now, t => t - 1 }
 }
 
 /// Timer tick (interrupt context: only ever try the lock).
