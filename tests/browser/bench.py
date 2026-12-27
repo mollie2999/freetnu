@@ -145,9 +145,10 @@ class Bench:
         self.host.tell('Services.prefs.setBoolPref("browser.translations.automaticallyPopup", false); return 1', 60 * self.slow); self.table["start"] = {"window_ms": round((next(t for t, p in self.host.log[n:] if p == "/next") - t0) * 1000)}; time.sleep(4 * self.slow)
     def page(self): self.host.tell("win.gBrowser.selectedBrowser.focus(); return 1", 60 * self.slow)
     def calm(self, name="quiet", most=90):
-        """Waits until the browser does nothing of its own accord; how long that took and what it cost."""
+        """Waits until the browser does nothing of its own accord; how long that took and what it cost. (With a new profile it is
+        quiet at first: half a minute after its start it takes in its lists.)"""
         t0 = time.time(); names = self.names(); first = last = self.times(); n = 0
-        while time.time() - t0 < most * self.slow and n < 2:
+        while time.time() - t0 < most * self.slow and (n < 2 or time.time() - t0 < 40 * self.slow):
             time.sleep(2); now = self.times(); w = self.share(last, now, names)["who"]; last = now; n = n + 1 if sum(p["cpu"] for k, p in w.items() if k.startswith("fx")) < 15 else 0
         r = {"after_s": round(time.time() - t0, 1), "work": self.share(first, last, self.names())}; self.table[name] = r; print(f"{name} after {r['after_s']} s", flush=True); self.show(r)
     def why(self, secs=8):
