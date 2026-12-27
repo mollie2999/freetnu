@@ -207,6 +207,10 @@ pub fn global_flags(path: &str) -> u32 {
     best.1
 }
 
+/// Is there a mount in it, but for those made at boot, on which nothing is
+/// executed?
+pub fn any_noexec() -> bool { vfs::MOUNTS.lock().iter().any(|m| m.mnt.flags() & NOEXEC != 0) }
+
 // ------------------------------------------------------------ namespaces
 
 /// How a mount is found from its parent.

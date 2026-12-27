@@ -252,8 +252,8 @@ pub enum Backing {
     Anon,
     /// Private file mapping: page contents come from the node at `offset`.
     File { node: alloc::sync::Arc<crate::fs::vfs::Node>, offset: u64 },
-    /// Physical memory (framebuffer): never freed, write-combining off.
-    Phys { base: u64 },
+    /// Physical memory (framebuffer) up to `end`: never freed, write-combining.
+    Phys { base: u64, end: u64 },
     /// Shared memory object at byte `offset`; `shared` is false for a
     /// MAP_PRIVATE mapping (pages are copied on fault).
     Shm { obj: alloc::sync::Arc<super::shm::ShmObj>, offset: u64, shared: bool },
@@ -520,8 +520,10 @@ impl AddressSpace {
             }
         }
         match &m.backing {
-            Backing::Phys { base } => {
+            Backing::Phys { base, end } => {
                 let phys = base + (page - m.start);
+                // (whatever was done to the mapping: what lies behind belongs to others)
+                if phys >= *end { return false; }
                 // (the picture of a virtual display is ordinary memory)
                 map(self.pml4, page, phys, flags | NOFREE | if crate::drivers::virtio::gpu::owns(phys) { 0 } else { wc_bits() })
             }
@@ -537,7 +539,7 @@ impl AddressSpace {
                     match &g.kind {
                         crate::fs::vfs::Kind::File(d) => {
                             let s = (foff as usize).min(d.len());
-                            let e = (foff as usize + PAGE_SIZE as usize).min(d.len());
+                            let e = (foff as usize).saturating_add(PAGE_SIZE as usize).min(d.len());
                             unsafe { core::ptr::copy_nonoverlapping(d[s..e].as_ptr(), phys_to_virt(f), e - s); }
                         }
                         // the file became a page-cache object after it was mapped

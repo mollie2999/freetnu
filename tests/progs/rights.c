@@ -354,8 +354,249 @@ static void descriptors(void) {
 
 // ------------------------------------------------------------
 
+// ------------------------------------------------------------ mappings
+
+/// The child's end by a signal, 0 if it lived.
+static int dies(void (*f)(void *), void *arg) {
+    int st;
+    fflush(stdout);
+    pid_t c = fork();
+    if (!c) { f(arg); _exit(0); }
+    waitpid(c, &st, 0);
+    return WIFSIGNALED(st) ? WTERMSIG(st) : 0;
+}
+static void touch(void *p) { (void)*(volatile char *)p; }
+
+#define MAP(len, prot, flags, fd, off) syscall(SYS_mmap, 0L, (long)(len), (long)(prot), (long)(flags), (long)(fd), (long)(off))
+
+static void mappings(void) {
+    char *m, *n;
+    // the frame buffer: its own pages, however the mapping is made or changed
+    int f = open("/dev/fb0", O_RDWR), g;
+    if (f >= 0) {
+        char fix[256] = { 0 };
+        YES(ioctl(f, 0x4602, fix));
+        long size = (*(uint32_t *)(fix + 24) + 4095L) & ~4095L;
+        IS(size > 4096);
+        YES(m = (char *)MAP(size, 1, MAP_SHARED, f, 0));
+        if (m != MAP_FAILED) munmap(m, size);
+        NO(MAP(size + (2 << 20), 3, MAP_SHARED, f, 0), EINVAL);
+        NO(MAP(4096, 3, MAP_SHARED, f, size + (2 << 20)), EINVAL);
+        NO(MAP(4096, 3, MAP_SHARED, f, 0x100000000), EINVAL);
+        NO(MAP(4096, 3, MAP_SHARED, f, -4096L), EOVERFLOW);
+        YES(m = (char *)MAP(8192, 1, MAP_SHARED, f, 0));
+        NO(syscall(SYS_mremap, m, 8192, size + (2 << 20), MREMAP_MAYMOVE, 0), EFAULT);
+        NO(syscall(SYS_mremap, m, 8192, 12288, 0, 0), EFAULT);
+        NO(syscall(SYS_mremap, m + 4096, 4096, 8192, MREMAP_MAYMOVE, 0), EFAULT);
+        YES(syscall(SYS_mremap, m, 8192, 4096, 0, 0));
+        munmap(m, 8192);
+        close(f);
+        f = open("/dev/fb0", O_RDONLY);
+        NO(MAP(4096, 3, MAP_SHARED, f, 0), EACCES);
+        NO(MAP(4096, 3, MAP_PRIVATE, f, 0), EACCES);
+        YES(m = (char *)MAP(4096, 1, MAP_SHARED, f, 0));
+        NO(mprotect(m, 4096, 3), EACCES);
+        munmap(m, 4096);
+        YES(m = (char *)MAP(4096, 1, MAP_PRIVATE, f, 0));
+        NO(mprotect(m, 4096, 3), EACCES);
+        munmap(m, 4096);
+        char b[16];
+        IS(pread(f, b, 16, 1L << 62) == 0);
+        close(f);
+    } else printf("  no /dev/fb0 here\n");
+
+    // offsets where the sum goes round, or behind any file
+    put("/tmp/rights.m", "0123456789", 0644);
+    f = open("/tmp/rights.m", O_RDWR);
+    NO(MAP(8192, 1, MAP_PRIVATE, f, 0x7ffffffffffff000), EOVERFLOW);
+    NO(MAP(8192, 1, MAP_SHARED, f, -4096L), EOVERFLOW);
+    NO(MAP(4096, 1, MAP_SHARED, f, 1L << 63), EOVERFLOW);
+    for (int shared = 1; shared < 3; shared++) {
+        YES(m = (char *)MAP(4096, 1, shared, f, 0x7fffffffffffe000));
+        if (m == MAP_FAILED) continue;
+        IS(dies(touch, m) >= 0); // (a signal or zeros, and no more)
+        NO(syscall(SYS_mremap, m, 4096, 1 << 20, MREMAP_MAYMOVE, 0), EINVAL);
+        munmap(m, 4096);
+    }
+    // an ordinary mapping still grows, moves and keeps its place in the file
+    ftruncate(f, 4 * 4096);
+    pwrite(f, "third", 5, 2 * 4096);
+    YES(m = (char *)MAP(3 * 4096, 1, MAP_PRIVATE, f, 0));
+    YES(n = (char *)syscall(SYS_mremap, m + 4096, 8192, 3 * 4096, MREMAP_MAYMOVE, 0));
+    IS(n != MAP_FAILED && !memcmp(n + 4096, "third", 5));
+    munmap(n, 3 * 4096); munmap(m, 4096);
+    close(f);
+
+    // how the file was opened
+    f = open("/tmp/rights.m", O_WRONLY);
+    NO(MAP(4096, 1, MAP_SHARED, f, 0), EACCES);
+    NO(MAP(4096, 1, MAP_PRIVATE, f, 0), EACCES);
+    NO(MAP(4096, 2, MAP_SHARED, f, 0), EACCES);
+    close(f);
+    f = open("/tmp/rights.m", O_RDONLY);
+    NO(MAP(4096, 3, MAP_SHARED, f, 0), EACCES);
+    YES(m = (char *)MAP(4096, 3, MAP_PRIVATE, f, 0));
+    m[0] = 'x';
+    munmap(m, 4096);
+    YES(m = (char *)MAP(4096, 1, MAP_SHARED, f, 0));
+    NO(mprotect(m, 4096, 3), EACCES);
+    munmap(m, 4096);
+    close(f);
+    unlink("/tmp/rights.m");
+    // the memory of io_uring is no object to grow in
+    struct ring r = ring();
+    NO(syscall(SYS_mremap, r.sq, 4096, 1 << 20, MREMAP_MAYMOVE, 0), EFAULT);
+    close(r.fd);
+
+    // a mount where nothing is executed and no device opened, for everybody
+    mkdir(D, 0755);
+    YES(mount("none", D, "tmpfs", MS_NOEXEC | MS_NODEV, "mode=755"));
+    put(D "/prog", "#!/bin/sh\nexit 0\n", 0755);
+    symlink(D, "/tmp/rights.l");
+    f = open("/tmp/rights.l/prog", O_RDONLY);
+    NO(MAP(4096, 5, MAP_PRIVATE, f, 0), EPERM);
+    YES(m = (char *)MAP(4096, 1, MAP_PRIVATE, f, 0));
+    NO(mprotect(m, 4096, 5), EACCES);
+    munmap(m, 4096);
+    close(f);
+    NO(execl("/tmp/rights.l/prog", "prog", (char *)0), EACCES);
+    NO(access("/tmp/rights.l/prog", X_OK), EACCES);
+    YES(mknod(D "/null", S_IFCHR | 0666, 0x103));
+    NO(open(D "/null", O_RDWR), EACCES);
+    NO(open("/tmp/rights.l/null", O_RDWR), EACCES);
+    YES(g = open("/tmp/rights.l/null", O_PATH));
+    close(g);
+    YES(umount(D));
+    unlink("/tmp/rights.l"); rmdir(D);
+}
+
+// ------------------------------------------------------------ paths
+
+static int held, below, inside;       // d/f, d/sub and d, opened by root
+static int reach(const char *path, int type) {
+    struct sockaddr_un a = { .sun_family = AF_UNIX };
+    int s = socket(AF_UNIX, type, 0), r;
+    strcpy(a.sun_path, path);
+    r = type == SOCK_DGRAM ? (int)sendto(s, "x", 1, 0, (void *)&a, sizeof a) : connect(s, (void *)&a, sizeof a);
+    int e = errno; close(s); errno = e;
+    return r;
+}
+static void user_paths(void) {
+    struct stat st; struct statfs sf; char b[64]; int f;
+    // the directory is root's alone, what is in it is open to all
+    NO(open(D "/d/f", O_RDONLY), EACCES);
+    NO(open(D "/d/f", O_PATH), EACCES);
+    NO(open(D "/d/none", O_RDONLY), EACCES);
+    NO(open(D "/d/sub/g", O_RDONLY), EACCES);
+    NO(open(D "/l", O_RDONLY), EACCES);
+    NO(open(D "/dl/f", O_RDONLY), EACCES);
+    NO(open(D "/d/../f", O_RDONLY), EACCES);
+    NO(open(D "/d/sub/../../f", O_RDONLY), EACCES);
+    NO(stat(D "/d/f", &st), EACCES);
+    NO(lstat(D "/d/f", &st), EACCES);
+    NO(statfs(D "/d/sub", &sf), EACCES);
+    NO(access(D "/d/f", F_OK), EACCES);
+    NO(readlink(D "/d/ln", b, sizeof b), EACCES);
+    NO(getxattr(D "/d/f", "user.x", b, sizeof b), EACCES);
+    NO(execl(D "/d/prog", "prog", (char *)0), EACCES);
+    NO(chdir(D "/d"), EACCES);
+    NO(chdir(D "/d/sub"), EACCES);
+    NO(mkdir(D "/d/open/new", 0755), EACCES);
+    NO(unlink(D "/d/open/x"), EACCES);
+    NO(rename(D "/d/open/x", D "/x"), EACCES);
+    NO(link(D "/d/f", D "/open/x"), EACCES);
+    NO(truncate(D "/d/open/x", 0), EACCES);
+    NO(reach(D "/d/stream", SOCK_STREAM), EACCES);
+    NO(reach(D "/d/dgram", SOCK_DGRAM), EACCES);
+    YES(stat(D "/d", &st));
+    NO(openat(inside, "f", O_RDONLY), EACCES);
+    NO(openat(below, "../f", O_RDONLY), EACCES);
+    // but who is in it already goes on from there, and has what it was given
+    YES(f = openat(below, "g", O_RDONLY)); close(f);
+    YES(fstatat(below, "..", &st, 0));
+    YES(f = open("g", O_RDONLY)); close(f);
+    YES(f = open("./deep/h", O_RDONLY)); close(f);
+    YES(f = open("deep/../g", O_RDONLY)); close(f);
+    YES(f = open("/proc/self/cwd/g", O_RDONLY)); close(f);
+    NO(open("../f", O_RDONLY), EACCES);
+    sprintf(b, "/proc/self/fd/%d", held);
+    YES(f = open(b, O_RDONLY)); close(f);
+    YES(stat(b, &st));
+    sprintf(b, "/proc/self/fd/%d/g", below);
+    YES(f = open(b, O_RDONLY)); close(f);
+    // links of a task are for those who may look at it
+    YES(f = open("/proc/self/root/etc/passwd", O_RDONLY)); close(f);
+    NO(open("/proc/1/root/etc/passwd", O_RDONLY), EACCES);
+    NO(stat("/proc/1/cwd/etc", &st), EACCES);
+    // a directory one may go through and not list
+    YES(f = open(D "/through/f", O_RDONLY)); close(f);
+    NO(open(D "/through", O_RDONLY), EACCES);
+    NO(open(D "/through/none", O_RDONLY), ENOENT);
+    // an entry of an access list
+    YES(f = open(D "/acl/f", O_RDONLY)); close(f);
+    // other sockets still answer
+    YES(reach(D "/through/stream", SOCK_STREAM));
+    NO(reach(D "/through/none", SOCK_STREAM), ENOENT);
+    NO(reach(D "/through/none", SOCK_DGRAM), ENOENT);
+}
+static void other_paths(void) { NO(open(D "/acl/f", O_RDONLY), EACCES); }
+static int bound(const char *path, int type) {
+    struct sockaddr_un a = { .sun_family = AF_UNIX };
+    int s = socket(AF_UNIX, type, 0);
+    strcpy(a.sun_path, path);
+    if (bind(s, (void *)&a, sizeof a) || chmod(path, 0777) || (type == SOCK_STREAM && listen(s, 5))) { perror(path); exit(1); }
+    return s;
+}
+static void paths(void) {
+    char a[64], b[64], cwd[128];
+    struct stat st;
+    system("rm -rf " D);
+    mkdir(D, 0755); chmod(D, 0755);
+    mkdir(D "/d", 0755); mkdir(D "/d/sub", 0755); mkdir(D "/d/sub/deep", 0755); mkdir(D "/d/open", 0777); chmod(D "/d/open", 0777); mkdir(D "/open", 0777); chmod(D "/open", 0777);
+    mkdir(D "/through", 0711); mkdir(D "/acl", 0700);
+    put(D "/f", "out", 0644); put(D "/d/f", "in", 0644); put(D "/d/sub/g", "g", 0644); put(D "/d/sub/deep/h", "h", 0644); put(D "/d/open/x", "x", 0666);
+    put(D "/d/prog", "#!/bin/sh\nexit 0\n", 0755); put(D "/through/f", "t", 0644); put(D "/acl/f", "a", 0644);
+    symlink("d/f", D "/l"); symlink("d", D "/dl"); symlink("f", D "/d/ln");
+    int s[3] = { bound(D "/d/stream", SOCK_STREAM), bound(D "/d/dgram", SOCK_DGRAM), bound(D "/through/stream", SOCK_STREAM) };
+    struct { uint32_t v; struct { uint16_t tag, perm; uint32_t id; } e[5]; } acl = { 2, { { 1, 7, -1 }, { 2, 1, 1000 }, { 4, 0, -1 }, { 16, 1, -1 }, { 32, 0, -1 } } };
+    YES(setxattr(D "/acl", "system.posix_acl_access", &acl, sizeof acl, 0));
+    chmod(D "/d", 0700);
+    held = open(D "/d/f", O_RDONLY); below = open(D "/d/sub", O_RDONLY | O_DIRECTORY); inside = open(D "/d", O_RDONLY | O_DIRECTORY);
+    YES(chdir(D "/d/sub"));
+    as(1000, user_paths);
+    as(1001, other_paths);
+    // root goes everywhere
+    YES(stat(D "/d/sub/../f", &st));
+    YES(reach(D "/d/stream", SOCK_STREAM));
+    // ".." behind a link is above the directory it leads to
+    symlink("d/sub", D "/sl");
+    IS(holds(D "/sl/../f", "in"));
+    IS(holds(D "/sl/../../f", "out"));
+    IS(holds(D "/f", "out"));
+    NO(open(D "/none/../f", O_RDONLY), ENOENT);
+    NO(open(D "/f/../f", O_RDONLY), ENOTDIR);
+    YES(chdir(D "/sl/.."));
+    IS(getcwd(cwd, sizeof cwd) && !strcmp(cwd, D "/d"));
+    // forty links and no more
+    put(D "/n0", "end", 0644);
+    for (int i = 1; i <= 41; i++) { sprintf(a, "n%d", i - 1); sprintf(b, D "/n%d", i); symlink(a, b); }
+    IS(holds(D "/n40", "end"));
+    NO(open(D "/n41", O_RDONLY), ELOOP);
+    // links that name others several times: as many steps as links are allowed
+    mkdir(D "/t0", 0755);
+    for (int i = 1; i <= 10; i++) { sprintf(a, "t%d/../t%d/../t%d", i - 1, i - 1, i - 1); sprintf(b, D "/t%d", i); symlink(a, b); }
+    YES(stat(D "/t3", &st));
+    long t = ms();
+    NO(stat(D "/t10", &st), ELOOP);
+    IS(ms() - t < 500);
+    chdir("/");
+    close(held); close(below); close(inside);
+    for (int i = 0; i < 3; i++) close(s[i]);
+    system("rm -rf " D);
+}
+
 static const struct { const char *name; void (*f)(void); } SECTIONS[] = {
-    { "descriptors", descriptors },
+    { "descriptors", descriptors }, { "mappings", mappings }, { "paths", paths },
 };
 
 int main(int argc, char **argv) {
