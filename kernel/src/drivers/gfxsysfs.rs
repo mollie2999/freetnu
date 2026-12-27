@@ -151,10 +151,11 @@ pub fn add_card(parent: &Parent, index: u32, render: Option<u32>) {
 }
 
 /// The outputs of card `index`, replacing the ones listed before. True if
-/// a monitor came or went.
+/// a monitor came or went, or wants another mode (the window of a virtual
+/// machine was resized).
 pub fn set_connectors(parent: &Parent, index: u32, list: &[Connector]) -> bool {
-    static LAST: spin::Mutex<Vec<(u32, String, bool, Vec<u8>)>> = spin::Mutex::new(Vec::new());
-    let now: Vec<_> = list.iter().map(|c| (index, String::from(c.name), c.connected, Vec::from(c.edid))).collect();
+    static LAST: spin::Mutex<Vec<(u32, String, bool, Vec<u8>, Option<String>)>> = spin::Mutex::new(Vec::new());
+    let now: Vec<_> = list.iter().map(|c| (index, String::from(c.name), c.connected, Vec::from(c.edid), c.modes.first().cloned())).collect();
     let mut last = LAST.lock();
     let changed = !last.is_empty() && *last != now;
     *last = now;

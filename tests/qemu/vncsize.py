@@ -35,7 +35,8 @@ def main():
             s.sendall(struct.pack(">BBHHHH", 3, 1, 0, 0, 1, 1))
     updates(time.time() + 1)
     s.sendall(struct.pack(">BxHHBxIHHHHI", 251, w, h, 1, 0, 0, 0, w, h, 0))
-    updates(time.time() + 6)
+    try: updates(time.time() + 3)
+    except (EOFError, OSError): pass  # (the machine was switched off)
     print(f"{size[0]}x{size[1]}")
 
 if __name__ == "__main__": main()
