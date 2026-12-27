@@ -1,0 +1,12 @@
+# The simulated Broadcom card (brcmsmac.txt) goes away while it is in use: the system goes on.   -device testbrcm,netdev=n,log=1,gone=6000
+WAIT login:
+SEND root\n
+WAIT assword
+SEND freetnu\n
+WAIT #
+SEND for i in $(seq 40); do wifi status 2>/dev/null | grep -q brcmsmac && break; sleep 0.5; done; wifi connect FreeTNU-BCM freetnu-wifi --no-save; ping -c 12 10.0.2.2 | tail -3; echo GONE E"ND"\n
+WAIT GONE END
+SEND (time wifi scan) 2>&1 | tail -5; (time ifconfig wlan0 down) 2>&1 | grep real; (time ifconfig wlan0 up) 2>&1 | grep real; wifi status; echo STILL E"ND"\n
+WAIT STILL END
+SEND dmesg | grep -q "guard:\|PANIC\|lockup:" || echo "no fault: o""k"; dmesg | tail -40; echo ALL E"ND"\n
+WAIT ALL END

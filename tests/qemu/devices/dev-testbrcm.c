@@ -15,6 +15,7 @@
  *   loss=N       every Nth frame in an aggregate is not heard (one that goes alone the microcode repeats by itself)
  *   air=N        the air carries N Mbit/s (0: a frame takes no time): only then do frames gather into aggregates
  *   runts=1      with every beacon comes what is no frame: 0 to 40 bytes of anything
+ *   gone=N       N ms after the first association the card is gone: all that is read is ones
  *   log=1        what the driver does, on stderr; what it does wrong is always told, as "brcm: ERROR"
  */
 #include "qemu/osdep.h"
@@ -67,7 +68,7 @@ struct Brcm {
     NICState *nic;
     NICConf conf;
     char *ssid, *pass;
-    uint32_t chip, otp, align, irq, loss, air, runts, log, top, runt;
+    uint32_t chip, otp, align, irq, loss, air, runts, gone, log, top, runt, agreed;
     /* the backplane */
     uint32_t erom[64], cc[0x400], pcie[0x400], ioctl[CORES], reset[CORES];
     uint32_t pmu[3][16], ind[0x400];
@@ -78,7 +79,7 @@ struct Brcm {
     uint8_t *shm, *scr, *ihr, *tpl, *ucode;
     uint32_t ucode_n;
     bool runs;
-    int64_t tsf_base, psm_at, air_until;
+    int64_t tsf_base, psm_at, air_until, gone_at;
     uint16_t phy[0x2000], radio[0x10000], rcm[0x20], rcm_at, tblhi;
     uint32_t *tbl;
     Ring tx[6], rx;
@@ -100,7 +101,8 @@ struct Brcm {
 #define ERR(s, ...) do { if ((s)->errors++ < 100) { fprintf(stderr, "brcm: ERROR: " __VA_ARGS__); fputc('\n', stderr); } } while (0)
 
 static uint16_t shm(Brcm *s, int at) { return lduw_le_p(s->shm + at); }
-static bool mac_on(Brcm *s) { return s->runs && (s->ctl & EN_MAC); }
+static bool gone(Brcm *s) { return s->gone_at && qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) >= s->gone_at; }
+static bool mac_on(Brcm *s) { return !gone(s) && s->runs && (s->ctl & EN_MAC); }
 static bool lcn(Brcm *s) { return s->chip == 0x4313; }
 
 /* ---- interrupts ---- */
@@ -393,7 +395,8 @@ static void sent_mgmt(Brcm *s, const uint8_t *f, int n)
     case 0x00: case 0x20:
         if (!s->authed || a != s->on) { ERR(s, "association without authentication"); return; }
         if (a->wpa && !memmem(f, n, rsn, 8)) { ERR(s, "association without RSN"); }
-        s->top = 0; s->wmm = memmem(f, n, "\x00\x50\xf2\x02", 4) != NULL;
+        if (s->gone && !s->gone_at) { s->gone_at = qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + s->gone; }
+        s->agreed = 0; s->top = 0; s->wmm = memmem(f, n, "\x00\x50\xf2\x02", 4) != NULL;
         { const uint8_t *h = memmem(f + 28, n - 28, "\x2d\x1a", 2); SAY(s, "associates%s%s, aggregates of up to %d bytes", s->wmm ? ", WMM" : "", h ? ", HT" : "", h ? 8192 << (h[4] & 3) : 0); }
         stw_le_p(b, a->wpa ? 0x11 : 1); stw_le_p(b + 4, 0xc001);
         s->assoc = true; mgmt(s, a, f[0] + 0x10, b, 6 + ies(a, b + 6, false));
@@ -403,8 +406,10 @@ static void sent_mgmt(Brcm *s, const uint8_t *f, int n)
     case 0xd0:
         if (f[24] == 3 && f[25] == 0 && n >= 33) {      /* it wants to send aggregates */
             uint8_t r[9] = { 3, 1, f[26] }; memcpy(r + 5, f + 27, 2); memcpy(r + 7, f + 29, 2);
+            int tid = lduw_le_p(f + 27) >> 2 & 15; if (s->agreed >> tid & 1) { ERR(s, "asks again for aggregates of TID %d, which it may send", tid); } s->agreed |= 1u << tid;
             SAY(s, "aggregates from the station: TID %d, window %d", lduw_le_p(f + 27) >> 2 & 15, lduw_le_p(f + 27) >> 6);
             mgmt(s, a, 0xd0, r, 9);
+        } else if (f[24] == 3 && f[25] == 2) { s->agreed = 0;
         } else if (f[24] == 3 && f[25] == 1) { s->ba = lduw_le_p(f + 27) == 0; SAY(s, "aggregates to the station: %s", s->ba ? "yes" : "no"); }
         break;
     }
@@ -808,8 +813,8 @@ static uint32_t behind(Brcm *s, hwaddr at)
     }
 }
 /* (no register is a byte: such a read brings nothing that is meant) */
-static uint64_t brcm_read(void *o, hwaddr at, unsigned n) { Brcm *s = o; if (n == 1) { ERR(s, "one byte is read at %x (%08x)", (int)at, behind(s, at)); return 0; } return bus_read(s, behind(s, at), n); }
-static void brcm_write(void *o, hwaddr at, uint64_t v, unsigned n) { Brcm *s = o; if (n == 1) { ERR(s, "one byte is written at %x (%08x)", (int)at, behind(s, at)); return; } bus_write(s, behind(s, at), v, n); }
+static uint64_t brcm_read(void *o, hwaddr at, unsigned n) { Brcm *s = o; if (gone(s)) { return ~0ull; } if (n == 1) { ERR(s, "one byte is read at %x (%08x)", (int)at, behind(s, at)); return 0; } return bus_read(s, behind(s, at), n); }
+static void brcm_write(void *o, hwaddr at, uint64_t v, unsigned n) { Brcm *s = o; if (gone(s)) { return; } if (n == 1) { ERR(s, "one byte is written at %x (%08x)", (int)at, behind(s, at)); return; } bus_write(s, behind(s, at), v, n); }
 static const MemoryRegionOps brcm_ops = { .read = brcm_read, .write = brcm_write, .endianness = DEVICE_LITTLE_ENDIAN, .valid = { .min_access_size = 1, .max_access_size = 4 }, .impl = { .min_access_size = 1, .max_access_size = 4 } };
 static void brcm_config(PCIDevice *dev, uint32_t at, uint32_t v, int n) { pci_default_write_config(dev, at, v, n); irq(TESTBRCM(dev)); }
 
@@ -901,7 +906,7 @@ static const Property brcm_props[] = {
     DEFINE_NIC_PROPERTIES(Brcm, conf),
     DEFINE_PROP_STRING("ssid", Brcm, ssid), DEFINE_PROP_STRING("pass", Brcm, pass),
     DEFINE_PROP_UINT32("chip", Brcm, chip, 4313), DEFINE_PROP_UINT32("otp", Brcm, otp, 0), DEFINE_PROP_UINT32("align", Brcm, align, 0),
-    DEFINE_PROP_UINT32("irq", Brcm, irq, 1), DEFINE_PROP_UINT32("loss", Brcm, loss, 0), DEFINE_PROP_UINT32("air", Brcm, air, 0), DEFINE_PROP_UINT32("runts", Brcm, runts, 0), DEFINE_PROP_UINT32("log", Brcm, log, 0),
+    DEFINE_PROP_UINT32("irq", Brcm, irq, 1), DEFINE_PROP_UINT32("loss", Brcm, loss, 0), DEFINE_PROP_UINT32("air", Brcm, air, 0), DEFINE_PROP_UINT32("runts", Brcm, runts, 0), DEFINE_PROP_UINT32("gone", Brcm, gone, 0), DEFINE_PROP_UINT32("log", Brcm, log, 0),
 };
 static void brcm_class(ObjectClass *c, const void *d)
 {
