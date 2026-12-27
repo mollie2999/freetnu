@@ -75,7 +75,7 @@ struct Iwl {
     Txq tx[NQ];
     Rxq rx[NRX];
     uint8_t rss[128];
-    bool has_rss;
+    bool has_rss, dry;
     int nrx;
     bool mac[4];
     Phy phy[8];
@@ -172,7 +172,11 @@ static void rx_flush(Iwl *s, int q)
     while (!g_queue_is_empty(&r->q)) {
         uint8_t d[16], u[4] = { 0 }; Msg *m;
         Rxq *b = own->rd != own->wr % own->size ? own : &s->rx[0];
-        if (b->rd == b->wr % b->size) { break; }
+        if (b->rd == b->wr % b->size) {
+            if (!s->dry) { SAY(s, "queue %d: no buffer is free, %u frames wait; its own %d of %d, those of queue 0 %d of %d", q, g_queue_get_length(&r->q), own->rd, own->wr, b->rd, b->wr); }
+            s->dry = true; break;
+        }
+        s->dry = false;
         pci_dma_read(&s->dev, b->free + 16 * b->rd, d, 16);
         if (!ldq_le_p(d + 8) || !lduw_le_p(d)) { ERR(s, "queue %d: an empty buffer descriptor at %d", (int)(b - s->rx), b->rd); break; }
         m = g_queue_pop_head(&r->q);
@@ -186,7 +190,6 @@ static void rx_flush(Iwl *s, int q)
         any = true;
     }
     if (any) { raise_fh(s, q); }
-    if (!g_queue_is_empty(&r->q) && g_queue_get_length(&r->q) % 256 == 0) { SAY(s, "queue %d: no buffer is free, %u wait", q, g_queue_get_length(&r->q)); }
 }
 static Msg *packet(int q, uint32_t flags, int grp, int cmd, uint16_t seq, const void *b, int n)
 {
@@ -498,12 +501,12 @@ static void tx_kick(Iwl *s, int q)
     Txq *t = &s->tx[q];
     int first = t->rd, frames = 0, bytes = 0;
     while (t->on && t->rd != t->wr) {
-        uint8_t b[4096], e[4]; int tbs, n = gather(s, t->tfd + 256ull * t->rd, b, sizeof(b), &tbs), h, pad;
+        uint8_t b[4096], e[4]; int tbs, n = gather(s, t->tfd + 256ull * (t->rd & (t->size - 1)), b, sizeof(b), &tbs), h, pad;
         const uint8_t *c = b + 4, *f = b + 32; uint32_t off; uint16_t flags;
-        int idx = t->rd; t->rd = (t->rd + 1) % t->size;
+        int idx = t->rd++;
         if (n < 32 + 24) { if (n >= 0) { ERR(s, "queue %d: a frame of %d bytes", q, n - 32); } continue; }
         if (b[0] != 0x1c || lduw_le_p(b + 2) != (q << 8 | (idx & 0xff))) { ERR(s, "queue %d, %d: command %02x with number %04x", q, idx, b[0], lduw_le_p(b + 2)); }
-        pci_dma_read(&s->dev, t->bc + 2 * idx, e, 2);
+        pci_dma_read(&s->dev, t->bc + 2 * (idx & (t->size - 1)), e, 2);
         off = ldl_le_p(c + 4); flags = lduw_le_p(c + 2);
         h = (f[0] & 0x0c) == 8 && (f[0] & 0x80) ? 26 : 24; pad = off & 0x2000 ? 2 : 0;
         if (h == 26 && !pad) { ERR(s, "a header of 26 bytes without padding"); }
@@ -730,8 +733,8 @@ static void cmd_kick(Iwl *s)
 {
     Txq *t = &s->tx[0];
     while (t->on && s->st == S_RUNS && t->rd != t->wr) {
-        static uint8_t b[25 * 65536]; int tbs, n = gather(s, t->tfd + 256ull * t->rd, b, sizeof(b), &tbs), idx = t->rd;
-        t->rd = (t->rd + 1) % t->size;
+        static uint8_t b[25 * 65536]; int tbs, n = gather(s, t->tfd + 256ull * (t->rd & (t->size - 1)), b, sizeof(b), &tbs), idx = t->rd;
+        t->rd++;
         if (n < 0) { continue; }
         if (n < 8 || lduw_le_p(b + 2) != idx) { ERR(s, "command %d has number %04x, %d bytes", idx, lduw_le_p(b + 2), n); continue; }
         if (b[1] == 0) { command(s, 0, b[0], lduw_le_p(b + 2), b + 4, n - 4); continue; }
@@ -885,7 +888,7 @@ static void iwl_write(void *o, hwaddr at, uint64_t v, unsigned size)
         uint32_t q = v >> 16; uint16_t w = v;
         if (q >= 512) { if (q - 512 >= NRX) { ERR(s, "receive queue %d", q - 512); return; } if (w & 7) { ERR(s, "receive queue %d: %d is no multiple of 8", q - 512, w); } s->rx[q - 512].wr = w; }
         else if (q >= NQ || !s->tx[q].on) { if (s->st == S_RUNS) { ERR(s, "queue %d is told of %d frames, but does not exist", q, w); } return; }
-        else { if (w >= s->tx[q].size) { ERR(s, "queue %d: %d of %d", q, w, s->tx[q].size); return; } s->tx[q].wr = w; }
+        else { if ((uint16_t)(w - s->tx[q].rd) > s->tx[q].size) { ERR(s, "queue %d: from %d to %d, but it has %d", q, s->tx[q].rd, w, s->tx[q].size); return; } s->tx[q].wr = w; }
         qemu_bh_schedule(s->bh); return;
     }
     case X_FH: R(s, X_FH) &= ~v; return;
