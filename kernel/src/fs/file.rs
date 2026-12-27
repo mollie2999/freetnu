@@ -130,7 +130,6 @@ impl Drop for OpenFile {
                 match dev {
                     Some(Device::Kbd) => crate::drivers::keyboard::raw_close(),
                     Some(Device::Input(i)) => crate::drivers::input::close(i as usize),
-                    Some(Device::Dri) => crate::drivers::drm::close(self as *const OpenFile as usize),
                     Some(Device::Snd(d)) => crate::drivers::sound::close(d, self as *const OpenFile as usize),
                     Some(Device::Usb(u)) => crate::drivers::xhci::usbfs_close(u, self as *const OpenFile as usize),
                     Some(Device::Video(n)) => crate::drivers::uvc::close(n, self as *const OpenFile as usize),
@@ -363,7 +362,7 @@ fn read_file(f: &FileRef, buf: &mut [u8]) -> Io {
                             None => { drop(of); return would_block(flags, crate::proc::Block::Files(alloc::vec![(f.clone(), POLLIN)], 0)); }
                         }
                     }
-                    Device::Ptmx | Device::Card(_) | Device::Nvidia(_) => (Io::Done(-5), 0),
+                    Device::Ptmx | Device::Dri | Device::Card(_) | Device::Nvidia(_) => (Io::Done(-5), 0),
                     Device::Input(i) => {
                         drop(g);
                         if buf.len() < if crate::proc::with_current(|p| p.c32.on) { 16 } else { 24 } { return Io::Done(-22); }
@@ -408,12 +407,6 @@ fn read_file(f: &FileRef, buf: &mut [u8]) -> Io {
                         let n = buf.len().min(t.len().saturating_sub(off));
                         if n > 0 { buf[..n].copy_from_slice(&t.as_bytes()[off..off + n]); }
                         (Io::Done(n as i64), n)
-                    }
-                    Device::Dri => {
-                        drop(g);
-                        let key = crate::drivers::drm::key_of(&of);
-                        drop(of);
-                        return crate::drivers::drm::read(key, f, buf, flags & O_NONBLOCK != 0);
                     }
                     Device::Blk(b) => {
                         drop(g);
@@ -675,7 +668,6 @@ pub fn poll(f: &FileRef) -> u16 {
                 Some(Device::Kbd) => if crate::drivers::keyboard::raw_available() { POLLIN } else { 0 },
                 Some(Device::Kmsg) => POLLOUT | if of.offset < crate::log::end() { POLLIN } else { 0 },
                 Some(Device::Input(i)) => if crate::drivers::input::available(i as usize) { POLLIN } else { 0 },
-                Some(Device::Dri) => crate::drivers::drm::poll(crate::drivers::drm::key_of(&of)),
                 Some(Device::Snd(d)) => crate::drivers::sound::poll(d, crate::drivers::drm::key_of(&of)),
                 Some(Device::Video(n)) => crate::drivers::uvc::poll(n, crate::drivers::drm::key_of(&of)),
                 Some(Device::Usb(u)) => crate::drivers::xhci::usbfs_poll(u, crate::drivers::drm::key_of(&of)),
@@ -719,7 +711,6 @@ fn stamps(f: &FileRef, moved: bool, on: &mut Vec<u16>) -> bool {
                 Device::PtyM(i) | Device::Pts(i) => PTY + i as u64,
                 // (the streams go on with the clock)
                 Device::Snd(d) if d & 15 == 0 => SOUND,
-                Device::Dri => DISPLAY,
                 Device::Kmsg => LOG,
                 _ => return false,
             }));
@@ -741,7 +732,9 @@ pub fn depends(f: &FileRef, g: &mut crate::proc::Gate) {
         if t != 0 && (g.until == 0 || t < g.until) { g.until = t; }
     }
     // (the simple display driver's events have a time)
-    if let FileKind::Node(n) = &f.lock().kind { if matches!(n.inner.lock().kind, Kind::Dev(Device::Dri)) { let t = crate::drivers::drm::due(); if t != 0 && (g.until == 0 || t < g.until) { g.until = t; } } }
+    let d = match &f.lock().kind { FileKind::Dev(d) => Some(d.clone()), _ => None };
+    let t = d.map_or(0, |d| d.until());
+    if t != 0 && (g.until == 0 || t < g.until) { g.until = t; }
     if !stamps(f, false, &mut g.on) { g.timed = true; }
 }
 

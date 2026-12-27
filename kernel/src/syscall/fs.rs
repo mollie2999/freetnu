@@ -459,6 +459,9 @@ pub fn open_how(tf: &mut TrapFrame, dirfd: i64, p: u64, flags: u32, mode: u32, h
     if let Some(Device::Uhid) = dev {
         if flags & O_PATH == 0 { return crate::drivers::uhid::open(flags & !(O_CREAT | O_EXCL | O_TRUNC)); }
     }
+    if let Some(Device::Dri) = dev {
+        if flags & O_PATH == 0 { return crate::drivers::drm::open(&node, flags & !(O_CREAT | O_EXCL | O_TRUNC)); }
+    }
     if let Some(Device::Card(n)) = dev {
         if flags & O_PATH == 0 { return crate::compat::gfx::open(&node, n >= 128, flags & !(O_CREAT | O_EXCL | O_TRUNC)); }
     }
@@ -1086,7 +1089,6 @@ fn sys_ioctl(tf: &mut TrapFrame, fd: u64, req: u32, arg: u64) -> i64 {
             0x4601 | 0x4606 | 0x4611 | 0x4604 | 0x4605 => 0,
             _ => ENOTTY,
         },
-        Some(Device::Dri) => crate::drivers::drm::ioctl(&f, req as u64, arg),
         Some(Device::GfxTest) => crate::drivers::gfxtest::ioctl(req as u64, arg),
         Some(Device::Snd(d)) => {
             let (key, nonblock, append) = { let g = f.lock(); (&*g as *const crate::fs::file::OpenFile as usize, g.flags & O_NONBLOCK != 0, g.flags & O_APPEND != 0) };

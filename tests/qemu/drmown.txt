@@ -1,0 +1,23 @@
+# Buffers and the display belong to the program that has them (tests/progs/drmown.c), on the minimal ISO, with 1 GB of memory:
+# with the simple display driver (kernel option gfx=safe) and with bochs (without the option)
+# QS_PORT=4900 tools/qemu_script.py build/freetnu.iso tests/qemu/drmown.txt --out build/test/drmown.log --qemu-args "-m 1G -fw_cfg name=opt/freetnu.cmdline,string=gfx=safe -drive file=build/test/progs/progs.img,format=raw,if=ide,index=1"
+WAIT login:
+SEND root\n
+WAIT assword
+SEND freetnu\n
+WAIT #
+SEND mkdir -p /mnt/d; mount /dev/sda /mnt/d; ls -l /dev/dri/card0; echo A"0"\n
+WAIT A0
+SEND /mnt/d/drmown; echo O"WN" $?\n
+WAIT OWN 0
+SEND /mnt/d/drmown hog; echo H"OG" $?\n
+WAIT HOG 0
+# and it all was given back
+SEND /mnt/d/drmown | tail -1; /mnt/d/kms 2; echo K"MS" $?\n
+WAIT checks passed
+WAIT KMS 0
+SEND dmesg | grep -ciE "panic|page fault|KERNEL BUG"; echo E"ND"\n
+WAIT 0
+WAIT END
+SEND poweroff\n
+SLEEP 5

@@ -207,7 +207,7 @@ extern "C" fn set_page_fill(f: extern "C" fn(u64)) { kva::set_page_fill(f); }
 /// The pages of a buffer are in no program's tables as its own and may be
 /// mapped nowhere. They count for the program that made the buffer: when
 /// memory runs out, in its control group, and against a limit.
-struct Payer { pages: i64, group: Option<Arc<crate::cgroup::Data>> }
+struct Payer { pages: i64, /** the simple display driver's: ordinary shared memory */ dumb: i64, group: Option<Arc<crate::cgroup::Data>> }
 static PAYERS: Mutex<BTreeMap<u64, Payer>> = Mutex::new(BTreeMap::new());
 
 /// A number no other program gets (ids come back).
@@ -226,17 +226,31 @@ pub fn charge(program: u64, n: i64) -> bool {
     let most = pmm::stats().0 as i64 / 4 * 3;
     let mut all = PAYERS.lock();
     if n > 0 && all.get(&program).map_or(0, |p| p.pages) + n > most { return false; }
-    let p = all.entry(program).or_insert_with(|| Payer { pages: 0, group: crate::cgroup::data() });
+    let p = all.entry(program).or_insert_with(|| Payer { pages: 0, dumb: 0, group: crate::cgroup::data() });
     let n = n.max(-p.pages);
     p.pages += n;
     if let Some(g) = &p.group { g.add(false, n); }
-    if p.pages == 0 { all.remove(&program); }
+    if p.pages == 0 && p.dumb == 0 { all.remove(&program); }
+    true
+}
+/// The same for buffers of drivers/drm.rs, which are in the control group's
+/// account as shared memory and must stay below `most`.
+pub fn dumb(program: u64, n: i64, most: i64) -> bool {
+    if program == 0 || n == 0 { return true; }
+    let mut all = PAYERS.lock();
+    if n > 0 && all.get(&program).map_or(0, |p| p.dumb) + n > most { return false; }
+    let p = all.entry(program).or_insert_with(|| Payer { pages: 0, dumb: 0, group: crate::cgroup::data() });
+    p.dumb = (p.dumb + n).max(0);
+    if p.pages == 0 && p.dumb == 0 { all.remove(&program); }
     true
 }
 extern "C" fn charge_c(program: u64, n: i64) -> c_int { charge(program, n) as c_int }
 
-/// Pages of buffers this program made (proc::kill_largest_of; PROCS is locked).
-pub fn held(tgid: u32, start_ms: u64) -> u64 { PAYERS.lock().get(&number(tgid, start_ms)).map_or(0, |p| p.pages as u64) }
+/// Pages of buffers this program made, besides the `mapped` pages it has in its
+/// address space (proc::kill_largest_of; PROCS is locked).
+pub fn held(tgid: u32, start_ms: u64, mapped: u64) -> u64 {
+    PAYERS.lock().get(&number(tgid, start_ms)).map_or(0, |p| p.pages as u64 + (p.dumb as u64).saturating_sub(mapped))
+}
 
 /// A driver asks whether the program that makes the request may do it. What
 /// the kernel does by itself (a card that starts, a thread of a driver) may.
