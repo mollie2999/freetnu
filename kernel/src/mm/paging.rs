@@ -615,8 +615,19 @@ impl AddressSpace {
     /// is the program's (its stack pointer at a signal). Not kernel memory,
     /// not a read-only page, not a page still shared copy-on-write.
     pub fn user_page(&self, v: u64, write: bool) -> Option<u64> {
-        if !user_ok(self.pml4, v, write) && !(self.fault(v, write) && user_ok(self.pml4, v, write)) { return None; }
+        if !self.bring_in(v, write) { return None; }
         translate(self.pml4, v)
+    }
+
+    /// Make the page at `v` accessible for the kernel. A program would touch
+    /// it again when a device's pager says so (devmap::Fault::Retry); here it
+    /// is asked again, and at some point it is enough.
+    pub fn bring_in(&self, v: u64, write: bool) -> bool {
+        for _ in 0..100 {
+            if user_ok(self.pml4, v, write) { return true; }
+            if !self.fault(v, write) { return false; }
+        }
+        user_ok(self.pml4, v, write)
     }
 
     /// Copy bytes into this address space (works whether or not it is active).

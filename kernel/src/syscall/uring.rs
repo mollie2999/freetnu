@@ -15,7 +15,7 @@
 use super::*;
 use crate::fs::devfile::{self, DevFile};
 use crate::fs::file::{self, FileKind, POLLERR, POLLHUP, POLLIN, POLLOUT, POLL_ALL, POLL_EXACT};
-use crate::mm::devmap::{self, Cache, DevPager, Fault};
+use crate::mm::devmap::{self, Cache, DevPager, Entered, Fault};
 use crate::mm::paging::{AddressSpace, Backing, Vma};
 use crate::mm::{phys_to_virt, pmm};
 use crate::proc::{Block, Gate, State};
@@ -62,13 +62,13 @@ impl Pages {
     fn at(&self, off: usize) -> *mut u8 { unsafe { phys_to_virt(self.0[off / 4096]).add(off % 4096) } }
     fn word(&self, off: usize) -> &AtomicU32 { unsafe { &*(self.at(off) as *const AtomicU32) } }
 }
-impl Drop for Pages { fn drop(&mut self) { for &f in &self.0 { devmap::revoke(f); pmm::free(f); } } }
+impl Drop for Pages { fn drop(&mut self) { devmap::revoke_all(self.0.iter().copied()); for &f in &self.0 { pmm::free(f); } } }
 struct Pager(Arc<Pages>);
 impl DevPager for Pager {
     fn fault(&self, sp: &AddressSpace, m: &Vma, addr: u64, _write: bool) -> Fault {
         let Backing::Dev { offset, .. } = &m.backing else { return Fault::Bus };
         let Some(&frame) = self.0.0.get(((offset + (addr - m.start)) / 4096) as usize) else { return Fault::Bus };
-        if devmap::enter(sp, addr, frame, m.prot, Cache::Wb) { Fault::Done } else { Fault::Oom }
+        match devmap::enter(sp, m, addr, frame, m.prot, Cache::Wb) { Entered::Yes => Fault::Done, Entered::Stale => Fault::Retry, Entered::No => Fault::Oom }
     }
 }
 

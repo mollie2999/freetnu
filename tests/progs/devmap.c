@@ -10,6 +10,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
 #include <setjmp.h>
 #include <signal.h>
 #include <stdint.h>
@@ -35,6 +36,7 @@
 #define GB_KFILL  0x4714
 #define F_WC 1
 #define F_RO_FIRST 2
+#define F_SLOW 4	/* the first touch of a page takes 300 ms */
 
 #define PG 4096
 static int checks, failed, dev;
@@ -50,13 +52,68 @@ static struct stat2 bstat(int fd) { struct stat2 s = {0, 0}; ioctl(fd, GB_STAT, 
 static int create(unsigned pages, unsigned flags) { unsigned a[2] = { pages, flags }; return ioctl(dev, GT_CREATE, a); }
 static uint64_t pte(int fd, void *p) { uint64_t v = (uint64_t)(uintptr_t)p; ioctl(fd, GB_PTE, &v); return v; }
 
-static sigjmp_buf jb;
+static __thread sigjmp_buf jb;
 static void on_segv(int s) { siglongjmp(jb, s); }
 /* 0 if the access went through, else the signal */
 static int try_write(volatile char *p, char v) { int s = sigsetjmp(jb, 1); if (s) return s; *p = v; return 0; }
 static int try_read(volatile char *p) { int s = sigsetjmp(jb, 1); if (s) return s; (void)*p; return 0; }
 
 static long ms_now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000 + t.tv_nsec / 1000000; }
+
+/* another thread touches a page, and waits in the device's pager meanwhile */
+struct touch { volatile char *p; int write, sig; };
+static void *toucher(void *arg)
+{
+	struct touch *t = arg;
+	t->sig = t->write ? try_write(t->p, 'T') : try_read(t->p);
+	return NULL;
+}
+static pthread_t touch(struct touch *t)
+{
+	pthread_t th;
+	pthread_create(&th, NULL, toucher, t);
+	usleep(100000);
+	return th;
+}
+
+/* What happens to the mapping while its pager sleeps must hold: a page that
+ * is entered afterwards all the same would stay in the program for ever. */
+static void changes(void)
+{
+	long frames = ioctl(dev, GT_FRAMES);
+	int b = create(4, F_SLOW);
+	struct touch t = { mmap(NULL, 4 * PG, PROT_READ | PROT_WRITE, MAP_SHARED, b, 0), 1, 0 };
+	pthread_t th = touch(&t);
+	check(bstat(b).mappings == 0 && bstat(b).faults == 1, "the pager is waiting");
+	munmap((void *)t.p, 4 * PG);
+	pthread_join(th, NULL);
+	check(t.sig == SIGSEGV, "unmapped while the pager waited: the access fails");
+	check(bstat(b).mappings == 0, "and no page of the buffer is left behind");
+
+	t = (struct touch){ mmap(NULL, 4 * PG, PROT_READ | PROT_WRITE, MAP_SHARED, b, 0), 1, 0 };
+	th = touch(&t);
+	mprotect((void *)t.p, 4 * PG, PROT_READ);
+	pthread_join(th, NULL);
+	check(t.sig == SIGSEGV && !(pte(b, (void *)t.p) & 2), "made read-only while the pager waited: no write");
+	munmap((void *)t.p, 4 * PG);
+
+	t = (struct touch){ mmap(NULL, 4 * PG, PROT_READ | PROT_WRITE, MAP_SHARED, b, 0), 1, 0 };
+	th = touch(&t);
+	check(mmap((void *)t.p, 4 * PG, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == t.p, "other memory in its place");
+	pthread_join(th, NULL);
+	check(t.sig == 0 && *t.p == 'T' && bstat(b).mappings == 0, "the write goes to what is mapped now");
+	munmap((void *)t.p, 4 * PG);
+
+	/* only a part is unmapped, and not the one that was touched */
+	t = (struct touch){ mmap(NULL, 4 * PG, PROT_READ | PROT_WRITE, MAP_SHARED, b, 0), 1, 0 };
+	th = touch(&t);
+	munmap((char *)t.p + 2 * PG, 2 * PG);
+	pthread_join(th, NULL);
+	check(t.sig == 0 && *t.p == 'T' && bstat(b).mappings == 1, "the part that is left works");
+	munmap((void *)t.p, 2 * PG);
+	close(b);
+	check(ioctl(dev, GT_FRAMES) == frames, "nothing of it is left entered");
+}
 
 int main(void)
 {
@@ -218,6 +275,9 @@ int main(void)
 	check(epoll_wait(ep, &got, 1, 5000) == 1 && got.data.fd == f2, "epoll: ready");
 	char one;
 	check(read(f2, &one, 1) == -1 && errno == EINVAL, "a fence has nothing to read");
+
+	/* 13: the mapping changes while the pager sleeps */
+	changes();
 
 	if (failed) { printf("devmap: %d of %d checks FAILED\n", failed, checks); return 1; }
 	printf("devmap: all %d checks passed\n", checks);

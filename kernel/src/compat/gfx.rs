@@ -23,7 +23,7 @@ use crate::fs::devfile::{self, DevFile};
 use crate::fs::file::{POLLIN, O_CLOEXEC, O_NONBLOCK, O_RDWR};
 use crate::fs::vfs::{self, Device, Kind, Node};
 use crate::kmod::export;
-use crate::mm::devmap::{self, Cache, DevPager, Fault};
+use crate::mm::devmap::{self, Cache, DevPager, Entered, Fault};
 use crate::mm::paging::{AddressSpace, Backing, Vma};
 use crate::mm::{contig, kva, pmm};
 use crate::syscall::{put_bytes, uslice};
@@ -31,6 +31,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::cell::Cell;
 use core::ffi::{c_char, c_int, c_void};
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use spin::Mutex;
@@ -131,7 +132,9 @@ impl DevPager for Object {
         let (Some(o), Backing::Dev { offset, .. }) = (ops(), &m.backing) else { return Fault::Bus };
         let start = m.start.wrapping_sub(offset.wrapping_sub(self.offset));
         let a = FaultArgs { start, end: start.wrapping_add(self.len), offset: self.offset, addr: addr & !0xfff, lo: m.start, hi: m.end, prot: m.prot as c_int, write: write as c_int, wc: self.wc as c_int };
-        match (o.fault)(self.uobj as *mut c_void, sp as *const AddressSpace as *const c_void, &a) {
+        let t = Touch { sp, m, stale: Cell::new(false) };
+        match (o.fault)(self.uobj as *mut c_void, &t as *const Touch as *const c_void, &a) {
+            _ if t.stale.get() => Fault::Retry,
             0 => Fault::Done,
             i32::MIN..=-1 | 35 => Fault::Retry,
             12 => Fault::Oom,
@@ -142,10 +145,18 @@ impl DevPager for Object {
 
 fn cache(c: c_int) -> Cache { match c { 1 => Cache::Wc, 2 => Cache::Uc, _ => Cache::Wb } }
 
+/// The fault a driver is working on: what it hands back to `user_enter`.
+struct Touch<'a> { sp: &'a AddressSpace, m: &'a Vma, stale: Cell<bool> }
+
 /// A driver enters a page in the program that faulted.
-extern "C" fn user_enter(space: *const c_void, va: u64, pa: u64, prot: c_int, c: c_int) -> c_int {
-    let Some(sp) = (unsafe { (space as *const AddressSpace).as_ref() }) else { return 0 };
-    devmap::enter(sp, va, pa, prot as u32, cache(c)) as c_int
+extern "C" fn user_enter(touch: *const c_void, va: u64, pa: u64, prot: c_int, c: c_int) -> c_int {
+    let Some(t) = (unsafe { (touch as *const Touch).as_ref() }) else { return 0 };
+    match devmap::enter(t.sp, t.m, va, pa, prot as u32, cache(c)) {
+        Entered::Yes => 1,
+        // (no error for the driver: the program touches the address again)
+        Entered::Stale => { t.stale.set(true); 1 }
+        Entered::No => 0,
+    }
 }
 extern "C" fn user_revoke(pa: u64) { devmap::revoke(pa); }
 

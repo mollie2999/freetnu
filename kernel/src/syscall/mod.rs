@@ -61,8 +61,7 @@ pub fn check(ptr: u64, len: usize, write: bool) -> Result<(), i64> {
     while p < ptr + len as u64 {
         if !crate::mm::paging::user_ok(pml4, p, write) {
             if space.is_none() { space = cur_space(); }
-            let ok = space.as_ref().map(|s| s.fault(p.max(ptr), write)).unwrap_or(false);
-            if !ok || !crate::mm::paging::user_ok(pml4, p, write) { return Err(EFAULT); }
+            if !space.as_ref().is_some_and(|s| s.bring_in(p.max(ptr), write)) || !crate::mm::paging::user_ok(pml4, p, write) { return Err(EFAULT); }
         }
         p += 0x1000;
     }

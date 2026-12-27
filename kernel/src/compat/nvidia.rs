@@ -14,7 +14,7 @@
 use crate::fs::devfile::{self, DevFile};
 use crate::fs::vfs::{self, Device, Kind, Node};
 use crate::kmod::export;
-use crate::mm::devmap::{self, Cache, DevPager, Fault};
+use crate::mm::devmap::{self, Cache, DevPager, Entered, Fault};
 use crate::mm::paging::{AddressSpace, Backing, Vma};
 use crate::mm::{align_up, pmm};
 use alloc::boxed::Box;
@@ -110,7 +110,11 @@ impl DevPager for Mapping {
             if va >= m.end { break; }
             let Some(pa) = self.frame(offset + (va - m.start)) else { if i == 0 { return Fault::Bus } else { break } };
             if i > 0 && devmap::extract(sp, va).is_some() { continue; }
-            if !devmap::enter(sp, va, pa, prot, self.cache) { if i == 0 { return Fault::Oom } else { break } }
+            match devmap::enter(sp, m, va, pa, prot, self.cache) {
+                Entered::Yes => {}
+                Entered::Stale => return Fault::Retry,
+                Entered::No => if i == 0 { return Fault::Oom } else { break },
+            }
         }
         Fault::Done
     }

@@ -19,8 +19,9 @@
 //! child asks the pager itself). Each entry is listed under its frame in
 //! `RMAP`, and leaves the list when the page is unmapped, however that
 //! happens (munmap, mprotect, exit).
-use super::paging::{self, AddressSpace, Vma, DEV, NOFREE, P};
+use super::paging::{self, AddressSpace, Backing, Vma, DEV, NOFREE, P};
 use alloc::collections::BTreeMap;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use spin::Mutex;
 
@@ -50,7 +51,8 @@ pub enum Cache {
 pub trait DevPager: Send + Sync {
     /// A program touched `addr` inside the mapping `m` of this object and no
     /// page (or no writable page, for `write`) is there. Called without any
-    /// lock of the address space held; enter pages with `enter`.
+    /// lock of the address space held; enter pages with `enter`. It may sleep:
+    /// `m` is the mapping as it was, `enter` says when it is gone.
     fn fault(&self, sp: &AddressSpace, m: &Vma, addr: u64, write: bool) -> Fault;
 }
 
@@ -63,28 +65,51 @@ fn cache_bits(c: Cache) -> u64 {
     match c { Cache::Wb => 0, Cache::Wc => paging::wc_bits(), Cache::Uc => paging::uc_bits() }
 }
 
+/// What became of a page to be entered.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Entered {
+    Yes,
+    /// The mapping is no longer the one the program touched: the pager waited,
+    /// and meanwhile another thread unmapped it, put something else there or
+    /// changed its protection. The answer to the fault is `Fault::Retry`.
+    Stale,
+    /// No memory for page tables, or ordinary memory is mapped there.
+    No,
+}
+
+/// Is `m`, or what is left of it, still what is mapped at `va`?
+fn same(now: Option<&Vma>, m: &Vma) -> bool {
+    let (Some(n), Backing::Dev { obj, offset }) = (now, &m.backing) else { return false };
+    let Backing::Dev { obj: o, offset: f } = &n.backing else { return false };
+    n.prot == m.prot && core::ptr::addr_eq(Arc::as_ptr(o), Arc::as_ptr(obj)) && f.wrapping_sub(n.start) == offset.wrapping_sub(m.start)
+}
+
 /// Enter the frame `pa` at the user address `va` of `sp`, replacing what a
-/// pager entered there before. `prot` is PROT_*; false when the page tables
-/// could not be allocated, or when ordinary memory is mapped there (a pager
-/// may only write into a `Backing::Dev` mapping).
-pub fn enter(sp: &AddressSpace, va: u64, pa: u64, prot: u32, cache: Cache) -> bool {
+/// pager entered there before. `m` is the mapping the pager was asked about,
+/// `prot` is PROT_*. A frame entered where nothing is mapped any more would
+/// stay in the program after the device has given it to somebody else.
+pub fn enter(sp: &AddressSpace, m: &Vma, va: u64, pa: u64, prot: u32, cache: Cache) -> Entered {
     let (va, pa) = (va & !0xfff, pa & ADDR);
-    if !paging::user_range(va, 0x1000) || prot == 0 { return false; }
+    if !paging::user_range(va, 0x1000) || prot == 0 { return Entered::No; }
+    // (held until the entry is written: whoever changes the mappings does
+    // that first and takes the pages out afterwards)
+    let maps = sp.vmas.lock();
+    if !same(maps.at(va), m) { return Entered::Stale; }
+    let flags = paging::prot_flags(prot) | NOFREE | DEV | cache_bits(cache);
     if let Some(pte) = paging::pte_of(sp.pml4, va) {
         if *pte & DEV != 0 {
             if *pte & ADDR == pa && *pte & P != 0 {
                 // the same frame again: only the protection can differ
-                let flags = paging::prot_flags(prot) | NOFREE | DEV | cache_bits(cache);
-                return paging::map(sp.pml4, va, pa, flags);
+                return if paging::map(sp.pml4, va, pa, flags) { Entered::Yes } else { Entered::No };
             }
             forget(sp.pml4, va, *pte & ADDR);
         } else if *pte & (P | (1 << 10)) != 0 {
-            return false;
+            return Entered::No;
         }
     }
-    if !paging::map(sp.pml4, va, pa, paging::prot_flags(prot) | NOFREE | DEV | cache_bits(cache)) { return false; }
+    if !paging::map(sp.pml4, va, pa, flags) { return Entered::No; }
     RMAP.lock().entry(pa).or_default().push((sp.pml4, va));
-    true
+    Entered::Yes
 }
 
 /// The page at `va` is no longer entered (the address space removed it).
@@ -96,31 +121,38 @@ pub fn forget(pml4: u64, va: u64, pa: u64) {
     }
 }
 
-/// Take the frame `pa` out of every address space. The next touch faults.
-/// Returns how many mappings there were.
-pub fn revoke(pa: u64) -> usize {
-    let Some(list) = RMAP.lock().remove(&(pa & ADDR)) else { return 0 };
+/// Take frames out of every address space. The next touch faults. Returns
+/// how many mappings there were.
+pub fn revoke_all(frames: impl Iterator<Item = u64>) -> usize {
     let cur = crate::arch::cpu::read_cr3() & ADDR;
     let mut roots: Vec<u64> = Vec::new();
-    for &(pml4, va) in &list {
-        if let Some(pte) = paging::pte_of(pml4, va) {
-            if *pte & DEV != 0 && *pte & ADDR == pa & ADDR {
+    let mut n = 0;
+    {
+        let mut m = RMAP.lock();
+        for pa in frames {
+            if m.is_empty() { break; }
+            let Some(list) = m.remove(&(pa & ADDR)) else { continue };
+            n += list.len();
+            for (pml4, va) in list {
+                let Some(pte) = paging::pte_of(pml4, va) else { continue };
+                if *pte & DEV == 0 || *pte & ADDR != pa & ADDR { continue; }
                 pte.set(0);
                 if pml4 == cur { unsafe { crate::arch::cpu::invlpg(va); } }
                 if !roots.contains(&pml4) { roots.push(pml4); }
             }
         }
     }
-    // threads of these programs on other CPUs must stop using the frame
-    // before the caller reuses it
+    // threads of these programs on other CPUs must stop using the frames
+    // before the caller reuses them: told once, not for every page
     for r in roots { crate::arch::smp::flush_tlb_others(r); }
-    list.len()
+    n
 }
 
-/// `revoke` for `pages` frames starting at `pa`.
-pub fn revoke_range(pa: u64, pages: u64) -> usize {
-    (0..pages).map(|i| revoke(pa + i * 0x1000)).sum()
-}
+/// `revoke_all` for one frame.
+pub fn revoke(pa: u64) -> usize { revoke_all(core::iter::once(pa)) }
+
+/// `revoke_all` for `pages` frames starting at `pa`.
+pub fn revoke_range(pa: u64, pages: u64) -> usize { revoke_all((0..pages).map(|i| pa + i * 0x1000)) }
 
 /// Remove what pagers entered in [start, end) of one address space (the
 /// mapping itself stays: the pages fault in again).
