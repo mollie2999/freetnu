@@ -26,6 +26,7 @@ zig cc -target x86-linux-musl $cflags -pthread "$here/posix.c" -o "$out/bin/posi
 zig cc -target x86_64-linux-musl $cflags -pthread "$here/rt.c" -o "$out/bin/rt"
 zig cc -target x86_64-linux-musl $cflags -pthread "$here/powercut.c" -o "$out/bin/powercut"
 zig cc -target x86_64-linux-musl $cflags "$here/devmap.c" -o "$out/bin/devmap"
+zig cc -target x86_64-linux-musl $cflags "$here/kms.c" -o "$out/bin/kms"
 zig cc -target x86_64-linux-musl $cflags "$here/fwload.c" -o "$out/bin/fwload"
 zig cc -target x86_64-linux-musl $cflags "$here/xetest.c" -o "$out/bin/xetest"
 zig cc -target x86-linux-musl $cflags "$here/xetest.c" -o "$out/bin/xetest32"

@@ -64,8 +64,10 @@ mod compat {
         "--target=x86_64-unknown-openbsd", "-mcmodel=kernel", "-mno-red-zone", "-mno-sse", "-mno-sse2", "-mno-mmx", "-mno-3dnow", "-mno-avx", "-msoft-float", "-fcf-protection=none",
     ];
     /// 64-bit ARM: any since the first, `char` as on x86 (drivers count on it).
+    /// Not OpenBSD's target: clang 18 crashes over its stack canaries for ARM.
+    /// Those of the plain one are the Rust kernel's.
     const ARM: &[&str] = &[
-        "--target=aarch64-unknown-openbsd", "-march=armv8-a", "-mgeneral-regs-only", "-mno-outline-atomics", "-mstrict-align", "-fsigned-char", "-mbranch-protection=none",
+        "--target=aarch64-unknown-none-elf", "-D__OpenBSD__", "-D__unix__", "-march=armv8-a", "-mgeneral-regs-only", "-mno-outline-atomics", "-mstrict-align", "-fsigned-char", "-mbranch-protection=none",
     ];
     const CFLAGS: &[&str] = &[
         "-c", "-O2", "-ffreestanding", "-fno-builtin", "-nostdinc",

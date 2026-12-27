@@ -1,7 +1,7 @@
 //! Linear framebuffer with a RAM shadow buffer (VRAM reads are very slow on
 //! real hardware, so scrolling is done in RAM and blitted).
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering::{AcqRel, Acquire, Relaxed, Release}};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::{AcqRel, Acquire, Relaxed, Release}};
 
 /// A display that has to be told what changed (virtio/gpu.rs): the lines drawn
 /// on since it last asked. `WATCHED` is its height, 0 without one: then
@@ -9,6 +9,8 @@ use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering::{AcqRel, Acquire, Rel
 static WATCHED: AtomicUsize = AtomicUsize::new(0);
 static FIRST: AtomicU32 = AtomicU32::new(u32::MAX);
 static BEHIND: AtomicU32 = AtomicU32::new(0);
+/// The program that has the display mapped it.
+pub static MAPPED: AtomicBool = AtomicBool::new(false);
 
 pub fn watch(height: usize) { WATCHED.store(height, Release); painted(0, height); }
 /// Lines `y0..y1` were drawn on.
@@ -21,7 +23,7 @@ pub fn waiting() -> bool { BEHIND.load(Acquire) != 0 }
 /// The lines to send, and none from now on.
 pub fn drawn(height: usize) -> Option<(usize, usize)> {
     // (who mapped the frame buffer draws without telling)
-    if super::console::FB_OWNER.load(Relaxed) != 0 && !super::console::KBD_TO_COMPOSITOR.load(Relaxed) {
+    if MAPPED.load(Relaxed) {
         FIRST.store(u32::MAX, Relaxed); BEHIND.store(0, Relaxed);
         return Some((0, height));
     }
