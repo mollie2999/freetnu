@@ -239,7 +239,7 @@ extern "C" fn kmain() -> ! {
         }
         if !crate::arch::lapic::start_timer(pit::HZ) { klog!("irq: \x1b[31mno working timer: sleeping programs will not wake up\x1b[0m"); }
     }
-    if crate::drivers::efi::init() { klog!("efi: runtime services available (ResetSystem fallback for reboot/poweroff)"); laststop::read(); }
+    if guard::run("UEFI", drivers::efi::init) == Some(true) { klog!("efi: runtime services available (ResetSystem fallback for reboot/poweroff)"); laststop::read(); }
     time::init();
     klog!("rtc: system clock set from {}, epoch {}", if PC { "CMOS" } else { "the firmware" }, time::boot_time());
 

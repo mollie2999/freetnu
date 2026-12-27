@@ -34,15 +34,21 @@ pub fn init() -> bool {
     // "IBI SYST" signature
     let sig = unsafe { core::ptr::read_unaligned(phys_to_virt(st) as *const u64) };
     if sig != 0x5453_5953_2049_4249 { return false; }
-    SYSTAB.store(st, Relaxed);
     // (the memory the maps are in is given back later)
     if let Some(m) = crate::limine::EFI_MEMMAP.response() {
         let (mut p, n, each) = (m.memmap, m.memmap_size, m.desc_size);
-        if p != 0 && p < crate::mm::hhdm() { p += crate::mm::hhdm(); }
+        if p >= crate::mm::hhdm() { p -= crate::mm::hhdm(); }
+        // The bootloader lets the firmware choose the place, and with some it is
+        // in memory that the direct map leaves out (HP Spectre 13-af0xx).
+        let count = if p != 0 && (40..=4096).contains(&each) { (n / each).min(8192) } else { 0 };
+        if count > 0 { crate::mm::paging::map_phys(p, count * each, false); }
         let mut v = Vec::new();
-        for i in 0..if each >= 40 && p != 0 { n / each } else { 0 } {
-            let d = |o: u64| unsafe { core::ptr::read_unaligned((p + i * each + o) as *const u64) };
-            v.push(Part { at: d(8), len: d(24) << 12, kind: d(0) as u32, runtime: d(32) >> 63 != 0 });
+        for i in 0..count {
+            let d = |o: u64| unsafe { core::ptr::read_unaligned(phys_to_virt(p + i * each + o) as *const u64) };
+            let (at, pages) = (d(8), d(24));
+            // (nothing that ends beyond what a processor can address)
+            if at >= 1 << 52 || pages > 1 << 40 { continue; }
+            v.push(Part { at, len: pages << 12, kind: d(0) as u32, runtime: d(32) >> 63 != 0 });
         }
         *PARTS.lock() = v;
     }
@@ -54,6 +60,8 @@ pub fn init() -> bool {
         }
         *OURS.lock() = v;
     }
+    // (only now can the firmware be asked for something)
+    SYSTAB.store(st, Relaxed);
     true
 }
 

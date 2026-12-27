@@ -188,6 +188,13 @@ The guest side is `tests/virtio/vtest.c` (static, built with `zig cc`).
 
 ## Slow disks and power cuts
 
+`python3 tests/qemu/efimap/run.py ISO KERNEL` starts with UEFI and moves the
+firmware's memory map to memory that the bootloader does not map, with QEMU's
+debugger, as some laptops have it.
+
+`python3 tests/qemu/laststop/run.py ISO KERNEL` stops the kernel on purpose while
+it starts: the next start has to be a careful one.
+
 `tests/qemu/powercut.py ISO [KIND...]` kills the machine in the middle of
 writing, on a disk slowed down to 20 MB/s (SATA, NVMe, virtio-blk and USB unless
 some are named). Then `e2fsck` looks at the file system, and every file for which
