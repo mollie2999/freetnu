@@ -12,6 +12,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <setjmp.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -55,6 +57,47 @@ static struct bo bo_new(uint64_t size, uint32_t placement, int wc, uint32_t vm)
     return b;
 }
 static void bo_free(struct bo *b) { struct drm_gem_close c = { .handle = b->handle }; if (b->map) munmap(b->map, b->size); xioctl(DRM_IOCTL_GEM_CLOSE, &c); }
+static sigjmp_buf jump;
+static void on_fault(int sig) { siglongjmp(jump, sig); }
+/* nothing of `len` bytes from `off` on can be had through descriptor `d` */
+static int refused(int d, uint64_t off, size_t len)
+{
+    void *m = mmap(NULL, len, PROT_READ, MAP_SHARED, d, off);
+    if (m == MAP_FAILED) return 1;
+    int gone = 1;
+    if (sigsetjmp(jump, 1) == 0) { (void)*(volatile uint32_t *)((char *)m + len - 4096); gone = 0; }
+    munmap(m, len);
+    return gone;
+}
+/* the descriptor of a buffer mapped from its second page on: the right pages, and none behind the end */
+static void share(uint32_t placement, const char *where)
+{
+    struct bo b = bo_new(131072, placement, 1, 0);
+    if (!b.map) return;
+    for (int i = 0; i < 32; i++) *(volatile uint32_t *)((char *)b.map + i * 4096) = 0xb0000 + i;
+    struct drm_prime_handle p = { .handle = b.handle, .flags = DRM_CLOEXEC | DRM_RDWR };
+    if (!check(xioctl(DRM_IOCTL_PRIME_HANDLE_TO_FD, &p) == 0, "a buffer to share")) { bo_free(&b); return; }
+    signal(SIGBUS, on_fault); signal(SIGSEGV, on_fault);
+    volatile uint32_t *m = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, p.fd, 4096);
+    if (check(m != MAP_FAILED, "its descriptor mapped from the second page on")) {
+        int same = 0;
+        if (sigsetjmp(jump, 1) == 0) { same = m[0] == 0xb0001 && m[1024] == 0xb0002; m[1] = 77; }
+        check(same, "the right pages of it");
+        check(((volatile uint32_t *)b.map)[1025] == 77, "and written there");
+        munmap((void *)m, 8192);
+    }
+    m = mmap(NULL, 4096, PROT_READ, MAP_SHARED, p.fd, 31 * 4096);
+    int last = 0;
+    if (m != MAP_FAILED && sigsetjmp(jump, 1) == 0) last = m[0] == 0xb001f;
+    check(last, "its last page");
+    if (m != MAP_FAILED) munmap((void *)m, 4096);
+    check(refused(p.fd, 131072, 4096), "nothing behind its end");
+    check(refused(p.fd, 4096, 131072), "nor across it");
+    check(refused(p.fd, -4096ull, 4096) && refused(p.fd, -4096ull, 8192), "nor before its beginning");
+    signal(SIGBUS, SIG_DFL); signal(SIGSEGV, SIG_DFL);
+    close(p.fd); bo_free(&b);
+    printf("a shared buffer in %s memory\n", where);
+}
 static uint32_t syncobj(void) { struct drm_syncobj_create c = { 0 }; check(xioctl(DRM_IOCTL_SYNCOBJ_CREATE, &c) == 0, "a syncobj"); return c.handle; }
 static int wait_for(uint32_t h, double seconds)
 {
@@ -199,6 +242,7 @@ int main(int argc, char **argv)
     check(xioctl(DRM_IOCTL_PRIME_HANDLE_TO_FD, &p) == 0 && lseek(p.fd, 0, SEEK_END) == 65536, "a buffer as a descriptor");
     struct drm_prime_handle back = { .fd = p.fd };
     check(xioctl(DRM_IOCTL_PRIME_FD_TO_HANDLE, &back) == 0 && back.handle == batch.handle, "and back"); close(p.fd);
+    share(sys, "the system's"); if (vram) share(vram, "the card's");
     struct drm_syncobj_handle sh = { .handle = so, .flags = DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE, .fd = -1 };
     check(xioctl(DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, &sh) == 0, "a fence as a descriptor");
     struct pollfd pf = { .fd = sh.fd, .events = POLLIN }; check(poll(&pf, 1, 1000) == 1 && pf.revents & POLLIN, "poll sees it signalled"); close(sh.fd);
