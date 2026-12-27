@@ -1,0 +1,15 @@
+# Requests and descriptions that make no sense, for the drivers of sound cards and input devices
+# (tests/progs/devcheck.c):  -audiodev none,id=a -device intel-hda -device hda-duplex,audiodev=a
+WAIT login:
+SEND root\n
+WAIT assword
+SEND freetnu\n
+WAIT #
+SEND mkdir -p /mnt/d; mount /dev/sda /mnt/d; /mnt/d/devcheck sound; echo A"ONE"\n
+WAIT AONE
+SEND /mnt/d/devcheck hid; echo A"TWO"\n
+WAIT ATWO
+SEND dmesg | grep -aE "guard|panic|FAILED|more than" | tail; echo A"THREE"\n
+WAIT ATHREE
+SEND poweroff\n
+SLEEP 3
