@@ -7,7 +7,7 @@ HERE = os.path.dirname(os.path.abspath(__file__)); ROOT = os.path.dirname(os.pat
 CLEAN = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b[()][A-Z0-9]|\r")
 
 class Machine:
-    def __init__(self, iso, arm, port, out, w=1920, h=1080, mem="6G", smp=4, options="", more=[]):
+    def __init__(self, iso, arm, port, out, w=1920, h=1080, mem="6G", smp=4, options="", more=[], net=""):
         self.port, self.w, self.h, self.out = port, w, h, out; self.qmp = os.path.join(out, "q"); deep = os.environ.get("QEMU_NESTED"); same = arm == (platform.machine() in ("arm64", "aarch64"))
         fast = ["-accel", "hvf" if sys.platform == "darwin" else "kvm", "-cpu", "host"] if same and (sys.platform == "darwin" or os.path.exists("/dev/kvm")) else ["-accel", "tcg,thread=multi", "-cpu", "max"]
         self.fast = "tcg" not in fast[1]
@@ -17,8 +17,10 @@ class Machine:
         else:
             a = [os.environ.get("QEMU", "qemu-system-x86_64"), "-M", "q35", "-vga", "none", "-device", os.environ.get("QEMU_CARD", "VGA,vgamem_mb=64") + f",xres={w},yres={h}", "-drive", f"if=none,id=i,file={iso},format=raw,snapshot=on", "-device", "ide-hd,drive=i,bootindex=0"]
             if options: f = os.path.join(out, "options.txt"); open(f, "w").write(options); a += ["-fw_cfg", "name=opt/freetnu.cmdline,file=" + f]
+        net_ = ["-netdev", "user,id=n0" + (",net=10.5.0.0/24" if deep else "")]
+        if net: import line; self.line = line.Line(port, net); net_ = self.line.args
         a += [*fast, "-m", mem, "-smp", str(smp), "-display", "none", "-no-reboot", "-serial", f"tcp:127.0.0.1:{port},server=on,wait=off,logfile={out}/serial.txt", "-qmp", f"tcp:127.0.0.1:{port + 1},server=on,wait=off" if deep else f"unix:{self.qmp},server=on,wait=off",
-              "-device", "qemu-xhci", "-device", "usb-kbd", "-device", "usb-tablet", "-netdev", "user,id=n0" + (",net=10.5.0.0/24" if deep else ""), "-device", "virtio-net-pci,netdev=n0" if arm else "e1000e,netdev=n0", *more]
+              "-device", "qemu-xhci", "-device", "usb-kbd", "-device", "usb-tablet", *net_, "-device", "virtio-net-pci,netdev=n0" if arm else "e1000e,netdev=n0", *more]
         self.p = subprocess.Popen(["nice", *a], stdin=subprocess.DEVNULL, stderr=open(os.path.join(out, "qemu.txt"), "w")); open(os.path.join(out, "pid"), "w").write(str(self.p.pid)); self.join()
     def join(self):
         deep = os.environ.get("QEMU_NESTED")

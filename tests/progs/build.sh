@@ -64,6 +64,7 @@ zig cc -target x86_64-linux-musl $cflags "$here/mapshared.c" -o "$out/bin/mapsha
 zig cc -target x86_64-linux-musl $cflags "$here/eatmem.c" -o "$out/bin/eatmem"
 zig cc -target x86_64-linux-musl $cflags "$here/clocks.c" -o "$out/bin/clocks"
 zig cc -target x86_64-linux-musl $cflags "$here/unixend.c" -o "$out/bin/unixend"
+zig cc -target x86_64-linux-musl $cflags -pthread "$here/dnslost.c" -o "$out/bin/dnslost"
 # driver images for tests/qemu/kmod.txt, linked for the kernel built last
 sh "$here/../kmod/build.sh" "$out" > /dev/null
 rm -f "$out/progs.img"

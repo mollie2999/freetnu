@@ -15,6 +15,8 @@ if [ -f /etc/network.conf ]; then
   if grep -q '^dns ' /etc/network.conf; then
     echo "# from /etc/network.conf" > /etc/resolv.conf
     grep '^dns ' /etc/network.conf | while read kw ns; do echo "nameserver $ns" >> /etc/resolv.conf; done
+    # (a question that got lost is asked again soon: dhclient does the same)
+    echo "options timeout:4 attempts:6" >> /etc/resolv.conf
   fi
   # dhclient sets the clock when it gets an address; without it, do it here
   grep -q '^static ' /etc/network.conf && timesync -q &

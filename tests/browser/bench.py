@@ -2,11 +2,14 @@
 """Why the browser is slow: the browser of a live image does the same things every time, and the times are written down.
 
   bench.py ISO OUT [--clothes DIR] [--pref NAME=VALUE]... [--css TEXT] [--only scroll,wheel,...] [--env NAME=VALUE]...
-           [--size 1920x1080] [--mem 6G] [--smp 4] [--port 9200] [--options "..."] [--files DIR] [--kernel FILE] [--stay] [-- QEMU ARGS]
+           [--size 1920x1080] [--mem 6G] [--smp 4] [--port 9200] [--options "..."] [--files DIR] [--kernel FILE] [--net SPEC]
+           [--do COMMAND] [--stay] [-- QEMU ARGS]
 
 ISO: astraOS or the KDE edition of FreeTNU (x86_64; -aarch64 in the name: 64-bit ARM, which a Mac runs at full speed).
 --clothes: apps/browser/src of astraOS, instead of what the image has. --files: a tree that is laid over the root.
 --kernel: another kernel (kernel/target/.../release/freetnu) instead of the image's.
+--net: how the line is, "delay=40,loss=1,dns=silent" (line.py); the part "search" looks at that.
+--do: a command (as root) before the browser starts.
 --stay: the machine stays on afterwards (console on the port, root / freetnu).
 Results: OUT/result.json, and a table. What the parts are: PARTS below. The image itself is not changed.
 """
@@ -113,7 +116,7 @@ class Bench:
         self.a, self.out = a, a.out; self.table = {}
         self.host = Host(a.port + 9, a.www); a.group = a.planet = a.look = ""
         if not a.kde: self.from_image(a)
-        iso = image(a, a.out); t0 = time.time(); self.m = vm.Machine(iso, a.arm, a.port, a.out, *a.size, mem=a.mem, smp=a.smp, more=a.qemu); slow = self.slow = 1 if self.m.fast else 8
+        iso = image(a, a.out); t0 = time.time(); self.m = vm.Machine(iso, a.arm, a.port, a.out, *a.size, mem=a.mem, smp=a.smp, more=a.qemu, net=a.net); slow = self.slow = 1 if self.m.fast else 8
         _, ok = self.m.until(lambda t: "login:" in t, 60 * slow); assert ok, "no login"; self.boot = time.time() - t0
         self.m.say("root\n"); self.m.until(lambda t: "assword" in t, 20 * slow); self.m.say("freetnu\n"); _, ok = self.m.until(lambda t: re.search(r"[#$] *$", t), 30 * slow); assert ok, "no prompt"
         self.m.run("stty -echo; PS1='# '; dmesg -n 1", 20)
@@ -163,7 +166,16 @@ class Bench:
         try: self.host.tell("win.setTimeout(() => Services.startup.quit(Ci.nsIAppStartup.eForceQuit), 300); return 1", 20)
         except queue.Empty: pass
         time.sleep(6 * self.slow); self.start()
-    def go(self, page): self.host.quiet(); self.host.tell("win.gBrowser.selectedBrowser.fixupAndLoadURIString(%s, { triggeringPrincipal: Services.scriptSecurityManager.getSystemPrincipal() }); return 1" % json.dumps(f"http://10.0.2.2:{self.host.port}/{page}"), 60 * self.slow)
+    def trace(self, ms=250):
+        """Which threads make which calls while a page is scrolled (x86 numbers): a quarter of a second of each name, from the kernel's log."""
+        o = {}
+        for name in ("sysboard", "kwin_wayland", "draw", "firefox", "Renderer", "SwComposite", "WRRende", "Compositor", "glean", "Isolated", "IPC", "Timer"):
+            if name in ("sysboard", "firefox", "Compositor"): self.go("scroll.html?secs=14&tag=trace"); time.sleep(4 * self.slow)
+            t = self.sh(f"dmesg -C; ktrace {name} >/dev/null; sleep {ms / 1000}; ktrace off >/dev/null; dmesg", 60); n = {}
+            for w, c in re.findall(r"\[trace ([^\]]*?):\d+\] (\d+)\(", t): n.setdefault(w, {}); n[w][c] = n[w].get(c, 0) + 1
+            o[name] = n; open(f"{self.out}/trace-{name}.txt", "w").write(t); [print(f"  {w:18}", {c: round(k * 1000 / ms) for c, k in sorted(d.items(), key=lambda x: -x[1])[:9]}, "/s", flush=True) for w, d in n.items()]
+        self.table["trace"] = o
+    def go(self, page, host="10.0.2.2"): self.host.quiet(); self.host.tell("win.gBrowser.selectedBrowser.fixupAndLoadURIString(%s, { triggeringPrincipal: Services.scriptSecurityManager.getSystemPrincipal() }); return 1" % json.dumps(f"http://{host}:{self.host.port}/{page}"), 60 * self.slow)
     # ---- who works
     def times(self):
         """Processor time of every thread so far, in ms; the kernel's own count of calls and of waiting for its lock."""
@@ -222,6 +234,18 @@ class Bench:
         v = []
         for i in range(6): self.go(f"results.html?p={i}&tag=results"); v.append(self.host.hear("results", 60 * self.slow)); time.sleep(.6 * self.slow)
         mid = lambda k: sorted(x[k] for x in v[1:])[2]; self.table["results"] = {"first": v[0]} | {k: mid(k) for k in ("first_byte", "dom", "paint", "load")}; print("results", json.dumps(self.table["results"]), flush=True)
+    def search(self):
+        """A page of results from a host whose name was never asked for (through --net), and then further ones from the same host."""
+        o = {}
+        for kind in ("new", "same"):
+            v = []
+            for i in range(12 if kind == "new" and self.m.fast else 6):
+                h = f"www.search{i}.test" if kind == "new" else "www.search0.test"; self.go(f"results.html?p={i}&tag=search", h)
+                try: v.append(self.host.hear("results", 40 * self.slow))
+                except queue.Empty: v.append(None); self.m.shot(f"{self.out}/search-{kind}-{i}.png")
+                time.sleep(.5 * self.slow)
+            o[kind] = v; print("search,", kind, "host:", "  ".join("no answer" if x is None else f"dns {x['dns']} connect {x['connect']} first byte {x['first_byte']} paint {x['paint']} dom {x['dom']} load {x['load']}" for x in v), sep="\n    " if 0 else " ", flush=True)
+        self.table["search"] = o
     def video(self):
         for f in ("h264.mp4", "vp9.webm", "av1.mp4"): self.part("video-" + f.split(".")[0], "video.html?src=film/" + f, "video", 8)
     def idle(self):
@@ -238,11 +262,13 @@ PARTS = ["about", "calm", "scroll", "wheel", "typing", "results", "bar", "video"
 def main():
     a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter); add = a.add_argument
     argv = sys.argv[1:]; more = argv[argv.index("--") + 1:] if "--" in argv else []; argv = argv[:argv.index("--")] if "--" in argv else argv
-    add("iso"); add("out"); add("--clothes"); add("--pref", action="append", default=[]); add("--css", default=""); add("--only", default=",".join(PARTS)); add("--env", action="append", default=[]); add("--size", default="1920x1080"); add("--mem", default="6G"); add("--smp", type=int, default=4); add("--port", type=int, default=9200); add("--options", default=""); add("--files"); add("--kernel"); add("--stay", action="store_true"); a = a.parse_args(argv)
+    add("iso"); add("out"); add("--clothes"); add("--pref", action="append", default=[]); add("--css", default=""); add("--only", default=",".join(PARTS)); add("--env", action="append", default=[]); add("--size", default="1920x1080"); add("--mem", default="6G"); add("--smp", type=int, default=4); add("--port", type=int, default=9200); add("--options", default=""); add("--files"); add("--kernel"); add("--net", default=""); add("--do"); add("--stay", action="store_true"); a = a.parse_args(argv)
     a.qemu = more; a.size = tuple(map(int, a.size.split("x"))); a.arm = "aarch64" in os.path.basename(a.iso); a.kde = "kde" in os.path.basename(a.iso).lower(); a.out = os.path.abspath(a.out); os.makedirs(a.out, exist_ok=True); a.www = os.path.join(os.path.dirname(a.out), "www"); pictures(a.www)
     b = Bench(a)
     try:
-        b.desktop(); b.start()
+        b.desktop()
+        if a.do: print(b.sh(a.do))
+        b.start()
         for p in a.only.split(","): getattr(b, p)()
         b.table["mem"] = b.sh("free -m; cat /proc/loadavg", 20); b.table["locks"] = b.locks()
     finally:
