@@ -15,6 +15,7 @@ pub mod kdf;
 pub mod luks;
 pub mod mmc;
 pub mod nvme;
+pub mod scsi;
 pub mod sysfs;
 
 use alloc::boxed::Box;
@@ -197,6 +198,7 @@ pub fn init() -> usize {
     ahci::probe();
     ide::probe();
     nvme::probe();
+    scsi::probe();
     mmc::probe();
     crate::drivers::virtio::probe_disks();
     let n = DISKS.lock().len();
@@ -204,6 +206,8 @@ pub fn init() -> usize {
     n
 }
 
+/// What waits is handed over: the first part of `suspend`, while every controller answers.
+pub fn drain() { for d in disks() { d.e.lock().drain(); } }
 pub fn suspend() { for d in disks() { let mut d = d.e.lock(); d.drain(); d.dev.suspend(); } }
 pub fn resume(lost: bool) { for d in disks() { d.e.lock().dev.resume(lost); } }
 

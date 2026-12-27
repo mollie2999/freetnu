@@ -3,7 +3,7 @@ SEND root\n
 WAIT assword
 SEND freetnu\n
 WAIT #
-SEND dmesg | grep -i "ide\|QEMU HARD"; lsblk; echo ON"E"\n
+SEND dmesg | tail -60; lsblk; echo ON"E"\n
 WAIT ONE
 SEND for d in /dev/sd?; do time dd if=$d bs=1M count=32 2>/dev/null | md5sum; dd if=/dev/urandom of=/tmp/r bs=1M count=5 2>/dev/null; dd if=/tmp/r of=$d bs=1M seek=40 conv=fsync 2>/dev/null; echo 3 > /proc/sys/vm/drop_caches; dd if=$d bs=1M skip=40 count=5 2>/dev/null | cmp - /tmp/r && echo good $d; done; echo TW"O"\n
 WAIT TWO

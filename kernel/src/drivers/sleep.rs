@@ -114,6 +114,7 @@ fn devices_off(keys: bool) -> bool {
     super::sound::suspend();
     super::xhci::suspend(keys);
     super::virtio::suspend();
+    super::block::drain();
     let ok = crate::compat::bsd::activate(SUSPEND);
     super::block::suspend();
     ok

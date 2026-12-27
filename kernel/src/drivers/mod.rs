@@ -12,9 +12,9 @@ pub mod efi;
 pub mod pci;
 pub mod pcipower;
 pub mod pciroom;
-#[cfg(target_arch = "x86_64")]
 pub mod oldiso;
 pub mod oldusb;
+#[cfg(target_arch = "x86_64")]
 pub mod vtd;
 pub mod vmd;
 pub mod xhci;
