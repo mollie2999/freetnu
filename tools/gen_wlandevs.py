@@ -27,7 +27,7 @@ DRIVERS = {
     "wpi":     ("Intel PRO/Wireless 3945ABG", "wpi-firmware", "intel"),
     "ipw":     ("Intel PRO/Wireless 2100", "ipw-firmware", "intel"),
     "iwi":     ("Intel PRO/Wireless 2200BG/2225BG/2915ABG", "iwi-firmware", "intel"),
-    "iwlwifi": ("Intel Wi-Fi (all generations up to Wi-Fi 7 BE200, FreeBSD LinuxKPI)", "iwlwifi-firmware", "intel"),
+    "iwlwifi": ("Intel Wi-Fi 7 BE200/BE201/BE202/BE211 (802.11be)", "iwlwifi-firmware", "intel"),
     "ath":     ("Atheros AR5210/AR5211/AR5212/AR5413/AR5416/AR9xxx (802.11a/b/g/n)", "", "atheros"),
     "athn":    ("Atheros AR9xxx 802.11n (AR5008/AR9280/AR9285/AR9287/AR9271/AR7010)", "athn-firmware (USB)", "atheros"),
     "ath10k":  ("Qualcomm Atheros QCA988x/QCA6174/QCA9377/QCA99x0 (802.11ac, FreeBSD LinuxKPI)", "ath10k-firmware", "qualcomm"),
@@ -214,6 +214,9 @@ def main():
     for osname in ("openbsd", "netbsd", "freebsd"):
         if os.path.isdir(f"{src}/{osname}"): bsd_native(osname, f"{src}/{osname}", entries)
     linuxkpi(f"{src}/freebsd", entries)
+    # numbers that our copies of OpenBSD's drivers know besides its own (dev/pci/if_iwm.c, if_iwx.c)
+    for drv, products in {"iwm": (0x24f5, 0x24f6, 0x271b, 0x271c, 0x30dc), "iwx": (0x2729, 0x4d40, 0xa840)}.items():
+        for p in products: entries[("pci", 0x8086, p)][drv].add("openbsd")
     names = sorted(DRIVERS)
     idx = {n: i for i, n in enumerate(names)}
     rows = []
