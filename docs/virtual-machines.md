@@ -4,6 +4,9 @@ FreeTNU runs as a guest of KVM/QEMU (libvirt, Proxmox, OpenStack and the
 clouds built on them) with paravirtual VirtIO devices only: no emulated SATA
 controller or Intel network card is needed to install it or to boot it.
 
+Guests with a 64-bit ARM processor, on a Mac for example, need the images for
+ARM: [FreeTNU on 64-bit ARM](arm64.md) has the command.
+
 ## Devices
 
 | Device | PCI ID | In FreeTNU |
@@ -12,6 +15,7 @@ controller or Intel network card is needed to install it or to boot it.
 | virtio-scsi | 1af4:1004, 1af4:1048 | disks as `/dev/sda`, `/dev/sdb`… (kind `SCSI` in `lsblk` and the installer) |
 | virtio-net | 1af4:1000, 1af4:1041 | `vtnet0`, `vtnet1`… |
 | virtio-rng | 1af4:1005, 1af4:1044 | feeds `/dev/urandom` and `getrandom()` |
+| virtio-gpu | 1af4:1050 | the screen, in 2D, where the firmware leaves no frame buffer: text consoles, `/dev/fb0`, `/dev/dri/card0` |
 
 Each driver works with both PCI transports of the VirtIO specification:
 
@@ -23,7 +27,7 @@ Each driver works with both PCI transports of the VirtIO specification:
   hypervisors.
 
 A transitional device that offers both is driven through the modern one. The
-kernel log says which was used: `dmesg | grep -E 'vt(blk|scsi|net|rng)'`.
+kernel log says which was used: `dmesg | grep -E 'vt(blk|scsi|net|rng|gpu)'`.
 
 ### virtio-blk
 

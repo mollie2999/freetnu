@@ -12,7 +12,7 @@ pub fn dispatch(tf: &mut TrapFrame, n: u64, a: u64, b: u64, c: u64, d: u64, e: u
     match n {
         13 => sys_sigaction(a as u32, b, c),
         14 => sys_sigprocmask(a as u32, b, c),
-        15 => signal::sigreturn(tf),
+        15 => crate::arch::user::sigreturn(tf),
         24 => { proc::give_way(); 0 }
         34 => { proc::block_current(tf, Block::Forever); 0 }
         35 => sys_nanosleep(tf, a, b, false, 1),
@@ -546,7 +546,7 @@ fn sys_sysinfo_tnu(out: u64) -> i64 {
 /// hundred in front, "100.6.0-freetnu"; there is no Linux with that number.
 /// Those that show it are known by name.
 pub fn release(plain: bool) -> String {
-    let plain = plain || !contained() && shows();
+    let plain = plain || !contained() && shows() && !packaging();
     fn shows() -> bool {
         const SHOW: &[&str] = &["uname", "fastfetch", "flashfetch", "neofetch", "hyfetch", "pfetch", "screenfetch", "inxi", "hostnamectl", "kinfocenter", "systemsettings", "kcmshell6", "plasmashell", "kde-inhibit",
         "drkonqi", "plasma-systemmonitor", "ksystemstats", "htop", "btop", "bottom", "btm", "glances", "hardinfo", "cpu-x", "gnome-control-center", "xfce4-about", "lxqt-about", "login", "getty", "agetty", "sddm", "sddm-greeter", "sddm-greeter-qt6",
@@ -556,6 +556,19 @@ pub fn release(plain: bool) -> String {
     if plain { return alloc::format!("freetnu-{}", crate::RELEASE); }
     let mut n = crate::RELEASE.split(|c: char| !c.is_ascii_digit()).filter_map(|x| x.parse::<u32>().ok());
     alloc::format!("{}.{}.{}-freetnu", 100 + n.next().unwrap_or(0), n.next().unwrap_or(0), n.next().unwrap_or(0))
+}
+
+/// Is this part of installing a package? The scripts in packages compare what
+/// `uname` says with the least Linux they want (Debian's libc6).
+fn packaging() -> bool {
+    let all = proc::PROCS.lock();
+    let mut at = proc::current_pid();
+    for _ in 0..12 {
+        let Some(p) = all.get(&at) else { return false };
+        if matches!(p.exe.rsplit('/').next().unwrap_or(""), "dpkg" | "rpm" | "dnf" | "dnf5" | "zypper" | "pacman" | "apk" | "xbps-install") { return true; }
+        at = p.ppid;
+    }
+    false
 }
 
 /// In a container (a process namespace of its own): what runs there was made
@@ -568,8 +581,8 @@ fn sys_uname(out: u64, own: bool) -> i64 {
     // inside a chroot (tuxjail) and to programs for glibc present a Linux-compatible identity
     let jailed = proc::with_current(|p| p.c32.glibc || p.view.as_ref().is_some_and(|v| v.jail) || p.ns.pid.is_some()) && !own;
     let rel = release(own);
-    let fields = if jailed { ["Linux", host.as_str(), rel.as_str(), crate::BUILD, "x86_64", if dom.is_empty() { "(none)" } else { dom.as_str() }] }
-        else { ["FreeTNU", host.as_str(), rel.as_str(), crate::BUILD, "x86_64", if dom.is_empty() { "(none)" } else { dom.as_str() }] };
+    let fields = if jailed { ["Linux", host.as_str(), rel.as_str(), crate::BUILD, crate::arch::user::PLATFORM, if dom.is_empty() { "(none)" } else { dom.as_str() }] }
+        else { ["FreeTNU", host.as_str(), rel.as_str(), crate::BUILD, crate::arch::user::PLATFORM, if dom.is_empty() { "(none)" } else { dom.as_str() }] };
     for (i, f) in fields.iter().enumerate() {
         let b = f.as_bytes();
         u[i][..b.len().min(64)].copy_from_slice(&b[..b.len().min(64)]);
@@ -858,7 +871,7 @@ fn sys_clone(tf: &mut TrapFrame, flags: u64, stack: u64, ptid: u64, ctid: u64, t
     if r > 0 && flags & PIDFD != 0 { let _ = put(ptid, super::pidfd::open(r as u32, false) as i32); }
     if r > 0 && flags & proc::CLONE_VFORK != 0 {
         // parent sleeps until the child execs or exits (no syscall restart)
-        tf.rax = proc::ns::show(r as u32) as u64;
+        tf.set_ret(proc::ns::show(r as u32) as u64);
         proc::with_current(|p| p.state = crate::proc::State::Blocked(Block::Vfork(r as u32)));
         crate::ptrace::cloned(r as u32, flags);
     }
@@ -1033,6 +1046,7 @@ fn sys_execve(tf: &mut TrapFrame, dirfd: i64, p: u64, argv: u64, envp: u64, flag
         pr.exe_node = exe_node;
         pr.cmdline = args.clone();
         pr.args_at = img.args;
+        pr.aux_at = img.aux;
         cred::exec(pr, setuid, setgid, caps);
         pr.fs_base = 0;
         pr.clear_tid = 0;
@@ -1070,10 +1084,8 @@ fn sys_execve(tf: &mut TrapFrame, dirfd: i64, p: u64, argv: u64, envp: u64, flag
     proc::exec_fs();
     proc::vfork_release(pid);
     crate::ptrace::execed(was);
-    *tf = TrapFrame {
-        rip: img.entry, cs: if img.compat { crate::arch::gdt::USER32_CS } else { crate::arch::gdt::USER_CS } as u64, ss: crate::arch::gdt::USER_DS as u64,
-        rflags: 0x202, rsp: img.rsp, vector: tf.vector, ..Default::default()
-    };
+    *tf = TrapFrame { vector: tf.vector, ..TrapFrame::user(img.entry, img.rsp, img.compat) };
+    tf.set_arg(0);
     0
 }
 

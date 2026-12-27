@@ -412,13 +412,8 @@ pub fn rest() {
     };
     n.since.store(crate::arch::pit::uptime_us().max(1), Relaxed);
     match hint {
-        Some(hint) => unsafe {
-            let line = n as *const Nap as *const u8;
-            core::arch::asm!("monitor", in("rax") line, in("ecx") 0, in("edx") 0, options(nostack));
-            // (an interrupt after `sti` is taken only when `mwait` has begun)
-            core::arch::asm!("sti", "mwait", in("eax") hint, in("ecx") 1, options(nostack));
-        },
-        None => unsafe { core::arch::asm!("sti", "hlt", options(nostack)) },
+        Some(hint) => crate::arch::cpu::nap(n as *const Nap as *const u8, hint, true),
+        None => crate::arch::cpu::sti_hlt(),
     }
     nap_over();
 }
@@ -469,10 +464,7 @@ pub fn park() -> ! {
     let hint = deepest();
     loop {
         match hint {
-            Some(h) => unsafe {
-                core::arch::asm!("monitor", in("rax") &raw const LINE, in("ecx") 0, in("edx") 0, options(nostack));
-                core::arch::asm!("mwait", in("eax") h, in("ecx") 0, options(nostack));
-            },
+            Some(h) => crate::arch::cpu::nap(&raw const LINE as *const u8, h, false),
             None => crate::arch::cpu::hlt(),
         }
     }

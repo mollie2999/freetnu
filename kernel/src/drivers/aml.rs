@@ -127,10 +127,7 @@ fn on_stack<T>(f: impl FnOnce() -> T) -> T {
         extern "C" fn go<F: FnOnce() -> T, T>(j: *mut Job<F, T>) { unsafe { let j = &mut *j; let f = j.0.take().unwrap(); j.1 = Some(f()); } }
         fn entry<F: FnOnce() -> T, T>(_: &Job<F, T>) -> usize { go::<F, T> as *const () as usize }
         let mut j = Job(Some(f), None);
-        unsafe {
-            core::arch::asm!("mov r12, rsp", "mov rsp, {top}", "call {go}", "mov rsp, r12",
-                top = in(reg) top, go = in(reg) entry(&j), in("rdi") &raw mut j, out("r12") _, clobber_abi("C"));
-        }
+        unsafe { crate::arch::cpu::call_on(top, entry(&j), &raw mut j as usize); }
         return j.1.take().unwrap();
     }
     #[cfg(not(target_os = "none"))]

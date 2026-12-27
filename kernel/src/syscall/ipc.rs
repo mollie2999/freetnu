@@ -493,9 +493,11 @@ fn semctl(id: i32, num: usize, cmd: u64, arg: u64) -> i64 {
             let mut b = [0u8; 104];
             perm_bytes(&mut b, &set.perm);
             b[48..56].copy_from_slice(&set.otime.to_le_bytes());
-            b[64..72].copy_from_slice(&set.ctime.to_le_bytes());
-            b[80..88].copy_from_slice(&(n as u64).to_le_bytes());
-            if let Err(e) = put_bytes(arg, &b) { return e; }
+            // (x86_64 has room for a second half after each time)
+            let (ctime, sems, len) = if cfg!(target_arch = "x86_64") { (64, 80, 104) } else { (56, 64, 88) };
+            b[ctime..ctime + 8].copy_from_slice(&set.ctime.to_le_bytes());
+            b[sems..sems + 8].copy_from_slice(&(n as u64).to_le_bytes());
+            if let Err(e) = put_bytes(arg, &b[..len]) { return e; }
             if cmd == SEM_STAT { id as i64 } else { 0 }
         }
         IPC_SET => {

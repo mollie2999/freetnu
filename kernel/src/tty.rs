@@ -249,12 +249,5 @@ pub fn read(n: usize, buf: &mut [u8]) -> Option<usize> { vt(n).lock().ld.read(bu
 
 /// Poll the serial port for input (headless use / automated testing).
 pub fn poll_serial() {
-    if !crate::drivers::serial::present() { return; }
-    unsafe {
-        for _ in 0..16 {
-            if crate::arch::cpu::inb(0x3F8 + 5) & 1 == 0 { break; }
-            let c = crate::arch::cpu::inb(0x3F8);
-            input_vt(0, c);
-        }
-    }
+    for _ in 0..16 { let Some(c) = crate::drivers::serial::read_byte() else { return }; input_vt(0, c); }
 }

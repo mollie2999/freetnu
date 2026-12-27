@@ -103,3 +103,77 @@ pub fn rdrand() -> Option<u64> {
     unsafe { asm!("rdrand {}", "setc {}", out(reg) v, out(reg_byte) ok, options(nomem, nostack)); }
     if ok != 0 { Some(v) } else { None }
 }
+
+/// No breakpoints of the debug registers.
+pub fn disarm() { unsafe { asm!("mov dr7, {0}", "mov dr6, {0}", in(reg) 0u64, options(nomem, nostack)); } }
+
+/// Programs' memory may be touched by the kernel from now on, or not (SMAP).
+#[inline(always)] pub unsafe fn open_user() { asm!("stac", options(nomem, nostack)); }
+#[inline(always)] pub unsafe fn close_user() { asm!("clac", options(nomem, nostack)); }
+#[inline(always)] pub fn user_open() -> bool { let f: u64; unsafe { asm!("pushfq", "pop {}", out(reg) f, options(nomem)); } f & 1 << 18 != 0 }
+/// Has the processor such a thing? And switch it on.
+pub fn can_close_user() -> bool { cpuid(7, 0).ebx & 1 << 20 != 0 }
+pub fn guard_user() { unsafe { write_cr4(read_cr4() | 1 << 21); } }
+/// Are pages that may not be executed known here?
+pub fn has_nx() -> bool { unsafe { rdmsr(0xC000_0080) & 1 << 11 != 0 } }
+/// The frame pointer of who asks.
+#[inline(always)] pub fn frame_pointer() -> u64 { let v: u64; unsafe { asm!("mov {}, rbp", out(reg) v, options(nomem, nostack)); } v }
+/// All caches to memory.
+pub fn flush_caches() { unsafe { asm!("wbinvd", options(nostack)); } }
+/// Interrupts on and sleep until one comes, with none lost in between.
+#[inline] pub fn sti_hlt() { unsafe { asm!("sti", "hlt", options(nostack)); } }
+/// Sleep as deep as `hint` says until `line` is written to or, with `irqs`, an
+/// interrupt comes (one after `sti` is taken only when `mwait` has begun).
+pub fn nap(line: *const u8, hint: u32, irqs: bool) {
+    unsafe {
+        asm!("monitor", in("rax") line, in("ecx") 0, in("edx") 0, options(nostack));
+        if irqs { asm!("sti", "mwait", in("eax") hint, in("ecx") 1, options(nostack)); } else { asm!("mwait", in("eax") hint, in("ecx") 0, options(nostack)); }
+    }
+}
+/// The last way to start again: a fault that nothing can handle.
+pub unsafe fn reset() { let null: [u8; 10] = [0; 10]; asm!("lidt [{}]", "int3", in(reg) &null); }
+
+/// The block of this processor (smp::PerCpu).
+#[inline(always)] pub fn own_block() -> u64 { let p: u64; unsafe { asm!("mov {}, gs:[24]", out(reg) p, options(nostack, readonly, preserves_flags)); } p }
+/// GS_BASE is the kernel's while in ring 0, KERNEL_GS_BASE the user's (SWAPGS).
+pub unsafe fn set_own_block(p: u64) { wrmsr(0xC000_0101, p); wrmsr(0xC000_0102, 0); }
+
+/// Control registers, for the other processors.
+#[derive(Clone, Copy)]
+pub struct Modes { cr0: u64, cr4: u64, efer: u64, pat: u64 }
+pub fn modes() -> Modes { unsafe { Modes { cr0: read_cr0(), cr4: read_cr4(), efer: rdmsr(0xC000_0080), pat: rdmsr(0x277) } } }
+pub unsafe fn set_modes(m: &Modes) {
+    write_cr3(crate::mm::paging::kernel_pml4());
+    wrmsr(0xC000_0080, m.efer);
+    write_cr0(m.cr0);
+    write_cr4(m.cr4);
+    wrmsr(0x277, m.pat);
+}
+
+/// Does what one processor forgets of the page tables reach the others by
+/// itself? Here it takes an interrupt (smp::flush_tlb_others).
+pub const TLB_SHARED: bool = false;
+pub fn flush_everywhere() {}
+
+/// One table for the kernel's half and the program's.
+pub const ONE_TABLE: bool = true;
+/// The kernel's table, as the loader left it.
+pub fn kernel_table() -> u64 { read_cr3() }
+
+/// Call the C function at `go` with `arg` on another stack.
+pub unsafe fn call_on(top: usize, go: usize, arg: usize) {
+    asm!("mov r12, rsp", "mov rsp, {top}", "call {go}", "mov rsp, r12", top = in(reg) top, go = in(reg) go, in("rdi") arg, out("r12") _, clobber_abi("C"));
+}
+/// Instructions for AES?
+pub fn has_aes() -> bool { cpuid(1, 0).ecx & 1 << 25 != 0 }
+
+/// The order of memory that a device reads and writes too: what is before
+/// this is seen before what comes after, both ways.
+#[inline] pub fn dma_mb() { core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst); }
+
+/// Registers of devices in memory. (Everything arrives in the order it was
+/// written here; on other processors that has to be asked for.)
+#[inline(always)] pub unsafe fn mmio_read<T: Copy>(at: *const T) -> T { core::ptr::read_volatile(at) }
+#[inline(always)] pub unsafe fn mmio_write<T: Copy>(at: *mut T, v: T) { core::ptr::write_volatile(at, v) }
+/// The message with which PCI function `rid` raises `vector`: where, and what.
+pub fn message(vector: u8, _rid: u32) -> Option<(u64, u32)> { Some((0xFEE0_0000 | (super::lapic::id() as u64 & 0xFF) << 12, vector as u32)) }

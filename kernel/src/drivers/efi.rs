@@ -39,7 +39,8 @@ pub fn init() -> bool {
         let mut v = Vec::new();
         for i in 0..if each >= 40 && p != 0 { n / each } else { 0 } {
             let d = |o: u64| unsafe { core::ptr::read_unaligned((p + i * each + o) as *const u64) };
-            if d(32) >> 63 != 0 { v.push((d(8), d(24) << 12)); }
+            // (kind 11: registers of a device)
+            if d(32) >> 63 != 0 { v.push((d(8), d(24) << 12, d(0) as u32 == 11)); }
         }
         *NEEDS.lock() = v;
     }
@@ -50,6 +51,7 @@ pub fn available() -> bool { SYSTAB.load(Relaxed) != 0 }
 
 fn table(phys: u64) -> &'static mut [u64; 512] { unsafe { &mut *(phys_to_virt(phys) as *mut [u64; 512]) } }
 
+#[cfg(target_arch = "x86_64")]
 /// Identity-map the 2 MiB page holding `addr` (lower half only).
 fn map_2m(pml4: u64, addr: u64) -> Option<()> {
     const P: u64 = 1; const W: u64 = 2; const PS: u64 = 0x80; const A: u64 = 0x000f_ffff_ffff_f000;
@@ -64,8 +66,19 @@ fn map_2m(pml4: u64, addr: u64) -> Option<()> {
     Some(())
 }
 
-/// What the firmware needs at run time, as its memory map says: (address, bytes).
-static NEEDS: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+/// A PC's firmware: the low 4 GiB and what else it named, in large pages.
+#[cfg(target_arch = "x86_64")]
+fn map_low(pml4: u64, st: u64, rt: u64) -> Option<()> {
+    let mut a = 0u64;
+    while a < (4u64 << 30) { map_2m(pml4, a)?; a += 2 << 20; }
+    for p in [st, rt] { let base = p & !((32 << 20) - 1); for j in 0..16 { let _ = map_2m(pml4, base + j * (2 << 20)); } }
+    for (p, n, _) in NEEDS.lock().iter().filter(|n| n.0 + n.1 > 4 << 30 && n.1 <= 1 << 34) { let mut a = p & !0x1f_ffff; while a < p + n { let _ = map_2m(pml4, a); a += 2 << 20; } }
+    Some(())
+}
+
+/// What the firmware needs at run time, as its memory map says: (address,
+/// bytes, a device).
+static NEEDS: Mutex<Vec<(u64, u64, bool)>> = Mutex::new(Vec::new());
 /// The page table for its calls, and the runtime table.
 static CALLS: Mutex<(u64, u64)> = Mutex::new((0, 0));
 
@@ -81,25 +94,30 @@ fn call<T>(at: u64, f: impl FnOnce(u64) -> T) -> Option<T> {
         if rt == 0 { return None; }
         crate::mm::paging::map_phys(rt, 136, false);
         let pml4 = pmm::alloc_zeroed()?;
-        table(pml4)[256..].copy_from_slice(&table(crate::mm::paging::kernel_pml4())[256..]);
-        let mut a = 0u64;
-        while a < (4u64 << 30) { map_2m(pml4, a)?; a += 2 << 20; }
-        for p in [st, rt] { let base = p & !((32 << 20) - 1); for j in 0..16 { let _ = map_2m(pml4, base + j * (2 << 20)); } }
-        for (p, n) in NEEDS.lock().iter().filter(|n| n.0 + n.1 > 4 << 30 && n.1 <= 1 << 34) { let mut a = p & !0x1f_ffff; while a < p + n { let _ = map_2m(pml4, a); a += 2 << 20; } }
+        if crate::arch::cpu::ONE_TABLE { table(pml4)[256..].copy_from_slice(&table(crate::mm::paging::kernel_pml4())[256..]); }
+        // (there a page is only what the firmware says: to guess wrong what is
+        // memory and what a device does harm)
+        #[cfg(not(target_arch = "x86_64"))]
+        for (p, n, device) in NEEDS.lock().iter().filter(|n| n.1 <= 1 << 30) {
+            for a in (*p..p + n).step_by(4096) { if !crate::mm::paging::map(pml4, a, a, 2 | if *device { 0x18 | crate::mm::paging::NX } else { 0 }) { return None; } }
+        }
+        #[cfg(target_arch = "x86_64")]
+        map_low(pml4, st, rt)?;
         *c = (pml4, rt);
     }
     let g: u64 = unsafe { core::ptr::read_unaligned(phys_to_virt(c.1 + at) as *const u64) };
     if g == 0 { return None; }
     // (a function above what is mapped)
+    #[cfg(target_arch = "x86_64")]
     if g >= 4 << 30 { let base = g & !((32 << 20) - 1); for j in 0..16 { let _ = map_2m(c.0, base + j * (2 << 20)); } }
     let mut fpu = crate::proc::Fpu::zeroed();
     let on = crate::arch::cpu::irq_save();
     crate::proc::fxsave_current(&mut fpu);
     let old = crate::arch::cpu::read_cr3();
     let r = unsafe {
-        core::arch::asm!("mov cr3, {}", in(reg) c.0, options(nostack));
+        crate::arch::cpu::write_cr3(c.0);
         let r = f(g);
-        core::arch::asm!("mov cr3, {}", in(reg) old, options(nostack));
+        crate::arch::cpu::write_cr3(old);
         r
     };
     crate::proc::fxrstor_current(&fpu);
@@ -110,6 +128,23 @@ fn call<T>(at: u64, f: impl FnOnce(u64) -> T) -> Option<T> {
 /// Call RT->ResetSystem. Returns only if the firmware call failed.
 pub fn reset_system(kind: u32) {
     call(104, |f| { let reset: extern "efiapi" fn(u32, u64, u64, *const u8) = unsafe { core::mem::transmute(f) }; reset(kind, 0, 0, core::ptr::null()) });
+}
+
+/// The firmware's clock (UTC, or whatever it was set to), for a computer
+/// without the PC's.
+pub fn time() -> Option<u64> {
+    let mut t = [0u8; 16];
+    let e = call(24, |f| { let f: extern "efiapi" fn(*mut u8, *mut u8) -> u64 = unsafe { core::mem::transmute(f) }; f(t.as_mut_ptr(), core::ptr::null_mut()) })?;
+    if e != 0 || !(1..=12).contains(&t[2]) || !(1..=31).contains(&t[3]) { return None; }
+    let days = super::rtc::days_from_civil(u16::from_le_bytes([t[0], t[1]]) as i64, t[2] as i64, t[3] as i64);
+    u64::try_from(days * 86400 + t[4] as i64 * 3600 + t[5] as i64 * 60 + t[6] as i64).ok()
+}
+pub fn set_time(at: u64) {
+    let (y, m, d) = super::rtc::civil_from_days((at / 86400) as i64);
+    let s = at % 86400;
+    // (a time zone of 0x7ff: not said)
+    let t: [u8; 16] = [y as u8, (y >> 8) as u8, m as u8, d as u8, (s / 3600) as u8, (s / 60 % 60) as u8, (s % 60) as u8, 0, 0, 0, 0, 0, 0xff, 0x07, 0, 0];
+    call(32, |f| { let f: extern "efiapi" fn(*const u8) -> u64 = unsafe { core::mem::transmute(f) }; f(t.as_ptr()) });
 }
 
 // ------------------------------------------------------------ variables

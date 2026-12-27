@@ -1,6 +1,7 @@
 //! Raw system calls (Linux x86_64 numbering; FreeTNU extensions at 500+).
 use core::arch::asm;
 
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 pub unsafe fn syscall6(n: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i64 {
     let ret: i64;
@@ -8,6 +9,17 @@ pub unsafe fn syscall6(n: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -
          in("r10") d, in("r8") e, in("r9") f, lateout("rcx") _, lateout("r11") _, options(nostack));
     ret
 }
+/// On 64-bit ARM the same numbers from 0x10000 on: programs from elsewhere have
+/// others there (kernel/src/arch/aarch64/nr.rs).
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+pub unsafe fn syscall6(n: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i64 {
+    let ret: i64;
+    asm!("svc #0", in("x8") n + 0x1_0000, inlateout("x0") a as i64 => ret, in("x1") b, in("x2") c, in("x3") d, in("x4") e, in("x5") f, options(nostack));
+    ret
+}
+/// The processor, as packages and other systems call it.
+pub const MACHINE: &str = if cfg!(target_arch = "aarch64") { "aarch64" } else { "x86_64" };
 #[inline(always)] pub unsafe fn syscall3(n: u64, a: u64, b: u64, c: u64) -> i64 { syscall6(n, a, b, c, 0, 0, 0) }
 
 pub const SYS_READ: u64 = 0; pub const SYS_WRITE: u64 = 1; pub const SYS_OPEN: u64 = 2; pub const SYS_CLOSE: u64 = 3;
@@ -27,7 +39,10 @@ pub const SYS_GETKEYMAP: u64 = 503; pub const SYS_KLOG: u64 = 504;
 
 pub const O_RDONLY: u32 = 0; pub const O_WRONLY: u32 = 1; pub const O_RDWR: u32 = 2;
 pub const O_CREAT: u32 = 0o100; pub const O_EXCL: u32 = 0o200; pub const O_TRUNC: u32 = 0o1000;
-pub const O_APPEND: u32 = 0o2000; pub const O_NONBLOCK: u32 = 0o4000; pub const O_DIRECTORY: u32 = 0o200000;
+pub const O_APPEND: u32 = 0o2000; pub const O_NONBLOCK: u32 = 0o4000; 
+// (ARM has these two elsewhere)
+const ARM: bool = cfg!(target_arch = "aarch64");
+pub const O_DIRECTORY: u32 = if ARM { 0o40000 } else { 0o200000 }; pub const O_NOFOLLOW: u32 = if ARM { 0o100000 } else { 0o400000 };
 pub const O_CLOEXEC: u32 = 0o2000000;
 
 /// Build a NUL-terminated copy of `s` on the stack when short, else heap.
@@ -158,11 +173,19 @@ pub fn execve(path: &str, argv: &[&str], envp: &[alloc::string::String]) -> i64 
     unsafe { syscall3(SYS_EXECVE, p.as_ptr() as u64, ap.as_ptr() as u64, ep.as_ptr() as u64) }
 }
 
+#[cfg(target_arch = "x86_64")]
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug)]
 pub struct Stat {
     pub dev: u64, pub ino: u64, pub nlink: u64, pub mode: u32, pub uid: u32, pub gid: u32, _pad0: u32, pub rdev: u64, pub size: u64,
     pub blksize: i64, pub blocks: i64, pub atime: u64, pub atime_ns: u64, pub mtime: u64, pub mtime_ns: u64, pub ctime: u64, pub ctime_ns: u64, _unused: [i64; 3],
+}
+#[cfg(target_arch = "aarch64")]
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Stat {
+    pub dev: u64, pub ino: u64, pub mode: u32, pub nlink: u32, pub uid: u32, pub gid: u32, pub rdev: u64, _pad0: u64, pub size: u64,
+    pub blksize: i32, _pad1: i32, pub blocks: i64, pub atime: u64, pub atime_ns: u64, pub mtime: u64, pub mtime_ns: u64, pub ctime: u64, pub ctime_ns: u64, _unused: [u32; 2],
 }
 pub const S_IFMT: u32 = 0o170000; pub const S_IFDIR: u32 = 0o040000; pub const S_IFREG: u32 = 0o100000;
 pub const S_IFCHR: u32 = 0o020000; pub const S_IFLNK: u32 = 0o120000; pub const S_IFIFO: u32 = 0o010000;
@@ -301,7 +324,10 @@ pub fn unmap(name: &str) -> i64 {
 }
 
 // ---- signals
+#[cfg(target_arch = "x86_64")]
 core::arch::global_asm!(".global tnu_sigreturn", "tnu_sigreturn:", "mov eax, 15", "syscall", "ud2");
+#[cfg(target_arch = "aarch64")]
+core::arch::global_asm!(".global tnu_sigreturn", "tnu_sigreturn:", "mov x8, #139", "svc #0", "udf #0");
 extern "C" { fn tnu_sigreturn(); }
 /// Signals caught since they were last looked at: bit N for signal N.
 pub static CAUGHT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);

@@ -14,8 +14,8 @@ use spin::Mutex;
 const QD: u16 = 64;
 const XFER: usize = 128 * 1024;
 
-#[inline] fn r32(a: u64) -> u32 { unsafe { read_volatile(a as *const u32) } }
-#[inline] fn w32(a: u64, v: u32) { unsafe { write_volatile(a as *mut u32, v) } }
+#[inline] fn r32(a: u64) -> u32 { unsafe { crate::arch::cpu::mmio_read(a as *const u32) } }
+#[inline] fn w32(a: u64, v: u32) { unsafe { crate::arch::cpu::mmio_write(a as *mut u32, v) } }
 #[inline] fn r64(a: u64) -> u64 { r32(a) as u64 | (r32(a + 4) as u64) << 32 }
 #[inline] fn w64(a: u64, v: u64) { w32(a, v as u32); w32(a + 4, (v >> 32) as u32); }
 
@@ -47,14 +47,14 @@ impl Queue {
             for i in 0..16 { write_volatile(e.add(i), cmd[i]); }
         }
         self.tail = (self.tail + 1) % QD;
-        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        crate::arch::cpu::dma_mb();
         w32(self.sq_db, self.tail as u32);
     }
     /// The next command that has ended, and its status (0: well).
     fn next(&mut self) -> Option<(u16, u16)> {
         let dw3 = unsafe { read_volatile(self.cq.at::<u32>(self.head as usize * 16).add(3)) };
         if (dw3 >> 16) & 1 != self.phase { return None; }
-        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        crate::arch::cpu::dma_mb();
         self.head = (self.head + 1) % QD;
         if self.head == 0 { self.phase ^= 1; }
         w32(self.cq_db, self.head as u32);
@@ -70,13 +70,14 @@ impl Queue {
             for i in 0..16 { write_volatile(e.add(i), cmd[i]); }
         }
         self.tail = (self.tail + 1) % QD;
-        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        crate::arch::cpu::dma_mb();
         w32(self.sq_db, self.tail as u32);
         let start = pit::uptime_us();
         loop {
             let c = self.cq.at::<u32>(self.head as usize * 16);
             let dw3 = unsafe { read_volatile(c.add(3)) };
             if (dw3 >> 16) & 1 == self.phase {
+                crate::arch::cpu::dma_mb();
                 let dw0 = unsafe { read_volatile(c) };
                 self.head = (self.head + 1) % QD;
                 if self.head == 0 { self.phase ^= 1; }

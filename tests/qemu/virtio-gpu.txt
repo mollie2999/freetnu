@@ -1,0 +1,22 @@
+# The display of a virtual machine without a frame buffer of the firmware
+# (drivers/virtio/gpu.rs): consoles, KMS and a mapped /dev/fb0 (tests/progs/kms.c).
+#   tests/progs/build.sh && tests/qemu/run.sh build/freetnu.iso tests/qemu/virtio-gpu.txt -vga none -device virtio-gpu-pci -drive file=build/test/progs/progs.img,format=raw,if=ide,index=1
+# build/test/vgpu-*.ppm: bars, a blue screen with orange corners, the text again
+WAIT login:
+SEND root\n
+WAIT assword
+SEND freetnu\n
+WAIT #
+SEND dmesg | grep vtgpu; mkdir -p /mnt/p; mount /dev/sda /mnt/p; (/mnt/p/kms 5; echo E"ND") &\n
+WAIT mode
+SLEEP 3
+MON screendump build/test/vgpu-1.ppm
+WAIT KMS-OK
+WAIT FB-OK
+SLEEP 2
+MON screendump build/test/vgpu-2.ppm
+WAIT END
+SLEEP 1
+MON screendump build/test/vgpu-3.ppm
+SEND poweroff\n
+SLEEP 2

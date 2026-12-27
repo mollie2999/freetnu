@@ -448,6 +448,20 @@ fn command(units: &mut Vec<Unit>, waits: &mut Vec<Wait>, id: &str, line: &str) {
     }
 }
 
+/// What was random at the last start goes into the kernel's generator, and
+/// something new takes its place: also in a virtual machine or on a board
+/// whose processor has no generator, nobody can compute what comes out.
+fn seed() {
+    const FILE: &str = "/var/lib/random-seed";
+    let old = fs::read(FILE).unwrap_or_default();
+    if !old.is_empty() { let _ = fs::write("/dev/random", &old); }
+    let mut new = [0u8; 256];
+    let Ok(r) = fs::File::open("/dev/urandom") else { return };
+    if sys::read(r.fd, &mut new) != new.len() as i64 { return; }
+    let _ = fs::write_mode(&format!("{}.new", FILE), &new, 0o600);
+    sys::rename(&format!("{}.new", FILE), FILE);
+}
+
 fn shutdown(units: &mut [Unit], cmd: u64) -> ! {
     let what = match cmd { sys::REBOOT_RESTART => "Reboot", sys::REBOOT_POWEROFF => "Power-Off", _ => "Halt" };
     println!();
@@ -476,6 +490,7 @@ fn shutdown(units: &mut [Unit], cmd: u64) -> ! {
         sys::kill(-1, 9);
     }
     status(OK, "Stopped all remaining processes.");
+    seed();
     sys::sync();
     status(OK, "Synced filesystems.");
     status(OK, &format!("Reached target {}.", what));
@@ -494,6 +509,7 @@ fn main() -> i32 {
     tmpfiles();
     for d in [proto::REQUESTS, proto::REPLIES] { let _ = fs::mkdir_p(d, 0o700); }
     status(OK, "Created volatile files and directories.");
+    seed();
     if let Ok(h) = fs::read_to_string("/etc/hostname") { sys::sethostname(h.trim()); status(OK, &format!("Set hostname to <{}>.", h.trim())); }
     if let Ok(v) = fs::read_to_string("/etc/vconsole.conf") {
         if let Some(k) = v.lines().find_map(|l| l.strip_prefix("KEYMAP=")) {

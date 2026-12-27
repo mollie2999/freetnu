@@ -19,6 +19,9 @@ tnu-setup status                        # what this system is now
 tnu-setup list                          # everything there is to choose
 ```
 
+On [64-bit ARM](arm64.md) there are `minimal` and `server`; `desktop` says which
+packages it misses and changes nothing.
+
 In the menus, Space ticks an entry, Enter confirms, Esc goes back. A summary
 with the download size follows, and nothing changes before you accept it.
 

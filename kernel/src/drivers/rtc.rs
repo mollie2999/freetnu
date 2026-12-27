@@ -1,4 +1,4 @@
-//! CMOS real time clock -> UNIX time.
+//! CMOS real time clock -> UNIX time. (Where there is none: the firmware's.)
 use crate::arch::cpu::{inb, outb};
 use core::sync::atomic::{AtomicI64, AtomicU64, AtomicU8, Ordering::Relaxed};
 
@@ -16,6 +16,7 @@ fn raw() -> [u8; 6] {
 }
 
 pub fn unix_time() -> u64 {
+    if !cfg!(target_arch = "x86_64") { return super::efi::time().map_or(0, |t| (t as i64 - AHEAD.load(Relaxed)).max(0) as u64); }
     // read until two passes agree: an update may land between the registers
     let mut r = raw();
     for _ in 0..5 { let r2 = raw(); if r2 == r { break; } r = r2; }
@@ -41,6 +42,7 @@ pub fn alarm() -> u64 { ALARM.load(Relaxed) }
 /// Set the clock's alarm, which can wake the machine up; 0 turns it off.
 /// False: too far away for this clock.
 pub fn set_alarm(t: u64) -> bool {
+    if !cfg!(target_arch = "x86_64") { return t == 0; }
     let day_reg = ALARM_DAY.load(Relaxed);
     let b = read(0x0B) & !0x20;
     unsafe { outb(0x70, 0x0B); outb(0x71, b); }
@@ -69,6 +71,7 @@ pub fn set_alarm(t: u64) -> bool {
 /// Write UNIX time (UTC) to the CMOS clock, in the format it already uses.
 pub fn set_unix_time(t: u64) {
     let t = t.saturating_add_signed(AHEAD.load(Relaxed));
+    if !cfg!(target_arch = "x86_64") { return super::efi::set_time(t); }
     let days = (t / 86400) as i64;
     let secs = t % 86400;
     let (y, mo, d) = civil_from_days(days);

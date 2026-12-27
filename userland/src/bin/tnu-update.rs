@@ -9,7 +9,7 @@
 //!
 //! Online updates come from the server in /etc/tnu-update.conf, by default the
 //! GitHub releases of FreeTNU: `<Server>/<Channel>.manifest` names the newest
-//! bundle and its SHA-256, and `<Channel>.manifest.sig` is an Ed25519 signature
+//! bundle and its SHA-256 (`<Channel>-aarch64.manifest` for 64-bit ARM), and `<Channel>.manifest.sig` is an Ed25519 signature
 //! of the manifest, checked against /etc/tnu-update/keys/*.pub. Downloaded
 //! bundles are never applied unless the signature and the checksum match.
 //! Every update is preceded by an automatic snapshot, so it can be rolled back.
@@ -102,6 +102,8 @@ fn read_bundle(path: &str) -> Result<Bundle, String> {
     let entries = tar::read(&data);
     let m = entries.iter().find(|e| e.path == "UPDATE/manifest").ok_or("not an update bundle (missing UPDATE/manifest)")?;
     let text = String::from_utf8_lossy(&m.data).into_owned();
+    let arch = Some(field(&text, "Architecture")).filter(|a| !a.is_empty()).unwrap_or(String::from("x86_64"));
+    if arch != sys::MACHINE { return Err(format!("{}: this update is for {}, this computer is {}", path, arch, sys::MACHINE)); }
     Ok(Bundle { path: path.to_string(), version: field(&text, "Version"), codename: field(&text, "Codename"), notes: field(&text, "Notes"),
         released: field(&text, "Released"), signed_by, data })
 }
@@ -159,7 +161,8 @@ struct Remote { manifest: Vec<u8>, sig: String, version: String, codename: Strin
 fn remote(quiet: bool) -> Result<Remote, String> {
     let server = conf("Server");
     if server.is_empty() { return Err(String::from("no Server= in /etc/tnu-update.conf")); }
-    let ch = { let c = conf("Channel"); if c.is_empty() { String::from("stable") } else { c } };
+    let mut ch = { let c = conf("Channel"); if c.is_empty() { String::from("stable") } else { c } };
+    if sys::MACHINE != "x86_64" { ch = format!("{}-{}", ch, sys::MACHINE); }
     let tmp = fs::temp_file("tnu-update", 0o600).map_err(|e| format!("/tmp: {}", sys::strerror(e)))?;
     let base = server.trim_end_matches('/');
     // the bundle for this edition; a server without one has the bundle of the

@@ -1,5 +1,6 @@
 pub mod pmm;
 pub mod paging;
+pub mod pte;
 pub mod heap;
 pub mod shm;
 pub mod devmap;

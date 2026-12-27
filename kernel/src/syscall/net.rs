@@ -336,7 +336,7 @@ fn sys_sendmmsg(tf: &mut TrapFrame, fd: u64, vec: u64, vlen: u32, flags: u32) ->
     for i in 0..vlen.min(64) as u64 {
         let r = sys_sendmsg(tf, fd, vec + i * 64, flags);
         if r < 0 { return if sent > 0 { sent } else { r }; }
-        if proc::with_current(|p| matches!(p.state, crate::proc::State::Blocked(_))) { return if sent > 0 { proc::with_current(|p| p.state = crate::proc::State::Running); tf.rip += 2; sent } else { 0 }; }
+        if proc::with_current(|p| matches!(p.state, crate::proc::State::Blocked(_))) { return if sent > 0 { proc::with_current(|p| p.state = crate::proc::State::Running); tf.go_on(); sent } else { 0 }; }
         let _ = put(vec + i * 64 + 56, r as u32);
         sent += 1;
     }

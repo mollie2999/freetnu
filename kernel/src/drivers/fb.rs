@@ -1,6 +1,37 @@
 //! Linear framebuffer with a RAM shadow buffer (VRAM reads are very slow on
 //! real hardware, so scrolling is done in RAM and blitted).
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::{AcqRel, Acquire, Relaxed, Release}};
+
+/// A display that has to be told what changed (virtio/gpu.rs): the lines drawn
+/// on since it last asked. `WATCHED` is its height, 0 without one: then
+/// drawing costs one look at it.
+static WATCHED: AtomicUsize = AtomicUsize::new(0);
+static FIRST: AtomicU32 = AtomicU32::new(u32::MAX);
+static BEHIND: AtomicU32 = AtomicU32::new(0);
+/// The program that has the display mapped it.
+pub static MAPPED: AtomicBool = AtomicBool::new(false);
+
+pub fn watch(height: usize) { WATCHED.store(height, Release); painted(0, height); }
+/// Lines `y0..y1` were drawn on.
+#[inline] pub fn painted(y0: usize, y1: usize) {
+    if WATCHED.load(Relaxed) == 0 || y0 >= y1 { return; }
+    FIRST.fetch_min(y0 as u32, AcqRel);
+    BEHIND.fetch_max(y1 as u32, AcqRel);
+}
+pub fn waiting() -> bool { BEHIND.load(Acquire) != 0 }
+/// The lines to send, and none from now on.
+pub fn drawn(height: usize) -> Option<(usize, usize)> {
+    // (who mapped the frame buffer draws without telling)
+    if MAPPED.load(Relaxed) {
+        FIRST.store(u32::MAX, Relaxed); BEHIND.store(0, Relaxed);
+        return Some((0, height));
+    }
+    let end = BEHIND.swap(0, AcqRel) as usize;
+    if end == 0 { return None; }
+    let first = FIRST.swap(u32::MAX, AcqRel) as usize;
+    (first < end.min(height)).then(|| (first, end.min(height)))
+}
 
 pub struct Framebuffer {
     pub addr: *mut u32,
@@ -30,7 +61,7 @@ impl Framebuffer {
         if self.hidden { return; }
         let i = y * self.width + x;
         self.shadow[i] = c;
-        if !self.dirty { unsafe { self.addr.add(y * self.stride + x).write_volatile(c); } }
+        if !self.dirty { unsafe { self.addr.add(y * self.stride + x).write_volatile(c); } painted(y, y + 1); }
     }
 
     pub fn fill_rect(&mut self, x: usize, y: usize, w: usize, h: usize, c: u32) {
@@ -44,6 +75,7 @@ impl Framebuffer {
                 for xx in x..(x + w).min(self.width) { dst.add(xx).write_volatile(c); }
             }
         }
+        if !self.dirty { painted(y, (y + h).min(self.height)); }
     }
 
     /// Scroll up by `rows` pixel rows, filling with `bg`.
@@ -77,6 +109,7 @@ impl Framebuffer {
                 core::ptr::copy_nonoverlapping(src, dst, self.width);
             }
         }
+        painted(0, self.height);
     }
 }
 

@@ -61,12 +61,12 @@ struct Hda {
 }
 
 impl Hda {
-    fn r8(&self, o: usize) -> u8 { unsafe { core::ptr::read_volatile((self.base + o) as *const u8) } }
-    fn r16(&self, o: usize) -> u16 { unsafe { core::ptr::read_volatile((self.base + o) as *const u16) } }
-    fn r32(&self, o: usize) -> u32 { unsafe { core::ptr::read_volatile((self.base + o) as *const u32) } }
-    fn w8(&self, o: usize, v: u8) { unsafe { core::ptr::write_volatile((self.base + o) as *mut u8, v) } }
-    fn w16(&self, o: usize, v: u16) { unsafe { core::ptr::write_volatile((self.base + o) as *mut u16, v) } }
-    fn w32(&self, o: usize, v: u32) { unsafe { core::ptr::write_volatile((self.base + o) as *mut u32, v) } }
+    fn r8(&self, o: usize) -> u8 { unsafe { crate::arch::cpu::mmio_read((self.base + o) as *const u8) } }
+    fn r16(&self, o: usize) -> u16 { unsafe { crate::arch::cpu::mmio_read((self.base + o) as *const u16) } }
+    fn r32(&self, o: usize) -> u32 { unsafe { crate::arch::cpu::mmio_read((self.base + o) as *const u32) } }
+    fn w8(&self, o: usize, v: u8) { unsafe { crate::arch::cpu::mmio_write((self.base + o) as *mut u8, v) } }
+    fn w16(&self, o: usize, v: u16) { unsafe { crate::arch::cpu::mmio_write((self.base + o) as *mut u16, v) } }
+    fn w32(&self, o: usize, v: u32) { unsafe { crate::arch::cpu::mmio_write((self.base + o) as *mut u32, v) } }
 
     fn wait(&self, f: impl Fn(&Hda) -> bool, us: u64) -> bool {
         let end = crate::arch::pit::uptime_us() + us;

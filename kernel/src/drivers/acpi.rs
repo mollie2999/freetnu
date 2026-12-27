@@ -121,7 +121,7 @@ pub fn init(rsdp_addr: u64) -> Option<(u8, usize)> {
         if let Some((a, b)) = find(b"_S3_") { SLP3_A.store(a, Relaxed); SLP3_B.store(b, Relaxed); }
         let found = find(b"_S5_");
         if let Some((a, b)) = found { SLP_A.store(a, Relaxed); SLP_B.store(b, Relaxed); }
-        if found.is_none() { crate::klog!("ACPI: no \\_S5 package found: poweroff will use EFI or fall back"); }
+        if found.is_none() && cfg!(target_arch = "x86_64") { crate::klog!("ACPI: no \\_S5 package found: poweroff will use EFI or fall back"); }
         enable_power_button();
         Some((rev, n))
     }
@@ -413,7 +413,7 @@ pub fn enter_s3(page: u64) {
             reg_write(en, 8, want.iter().filter(|n| **n >= first && **n < first + 8).fold(0, |a, n| a | 1 << (n - first)));
         }
         drop(saved);
-        core::arch::asm!("wbinvd");
+        crate::arch::cpu::flush_caches();
         sleep_now(SLP3_A.load(Relaxed), SLP3_B.load(Relaxed));
         // it takes a moment
         let t = crate::arch::pit::uptime_us();
@@ -662,9 +662,7 @@ pub fn reboot() -> ! {
         crate::arch::pit::udelay(50_000);
         outb(0xCF9, 0x0E);
         crate::arch::pit::udelay(50_000);
-        // triple fault
-        let null: [u8; 10] = [0; 10];
-        core::arch::asm!("lidt [{}]", "int3", in(reg) &null);
+        crate::arch::cpu::reset();
     }
     crate::arch::cpu::halt_forever()
 }

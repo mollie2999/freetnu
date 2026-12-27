@@ -9,7 +9,9 @@ Script lines:
   SLEEP <seconds>  pause
   MON <command>    send a QEMU monitor command (sendkey, mouse_move, screendump ...)
 
-Environment: QS_WAIT (seconds), QS_PORT (serial port, monitor = +1), QS_MONOUT.
+Environment: QS_WAIT (seconds), QS_PORT (serial port, monitor = +1), QS_MONOUT,
+QS_ARCH=aarch64 (also from the ISO's name): a 64-bit ARM computer with UEFI, the
+ISO on a USB stick; the processor is -cpu in --qemu-args.
   # comment
 
 The whole serial transcript is written to --out (default: serial_out.txt).
@@ -29,7 +31,16 @@ def main():
     cmd = [os.environ.get("QEMU", "qemu-system-x86_64"), "-M", "q35", "-m", "2G", "-display", "none", "-no-reboot",
            "-serial", f"tcp:127.0.0.1:{sport},server=on,wait=on",
            "-monitor", f"tcp:127.0.0.1:{mport},server=on,wait=off"]
-    if iso != "none": cmd += ["-cdrom", iso]
+    if os.environ.get("QS_ARCH") == "aarch64" or "-aarch64-" in os.path.basename(iso):
+        fw = [f for f in ("/opt/homebrew/share/qemu/edk2-aarch64-code.fd", "/usr/share/AAVMF/AAVMF_CODE.fd", "/usr/share/qemu/edk2-aarch64-code.fd") if os.path.exists(f)]
+        if not fw: print("no UEFI firmware for ARM (Debian: qemu-efi-aarch64)"); return 1
+        cmd[0] = os.environ.get("QEMU", "qemu-system-aarch64")
+        cmd[cmd.index("q35")] = "virt,gic-version=3"
+        cmd += ["-drive", f"if=pflash,format=raw,readonly=on,file={fw[0]}", "-device", "qemu-xhci"]
+        if "-cpu" not in extra: cmd += ["-cpu", "cortex-a76"]
+        # (a stick that cannot be written stops this firmware: an ASSERT in edk2)
+        if iso != "none": cmd += ["-drive", f"if=none,id=stick,format=raw,snapshot=on,file={iso}", "-device", "usb-storage,drive=stick,bootindex=0"]
+    elif iso != "none": cmd += ["-cdrom", iso]
     cmd += extra
     q = subprocess.Popen(cmd)
     s = None

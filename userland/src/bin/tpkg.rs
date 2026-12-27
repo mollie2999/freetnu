@@ -293,7 +293,7 @@ fn install_archive(path: &str, origin: &str) -> Result<Pkg, String> {
     let mut h = head(path, false)?;
     if is_installed(&h.pkg.name) { h = head(path, true)?; }
     let p = h.pkg;
-    if !p.arch.is_empty() && p.arch != "x86_64" && p.arch != "all" { return Err(format!("{}: architecture {} not supported", p.name, p.arch)); }
+    if !p.arch.is_empty() && p.arch != sys::MACHINE && p.arch != "all" { return Err(format!("{}: architecture {} not supported", p.name, p.arch)); }
     let app_dir = format!("/apps/{}", if p.app_name.is_empty() { cap(&p.name) } else { p.app_name.clone() });
     let root = if p.kind == "app" { app_dir.clone() } else { String::new() };
     // configuration the administrator changed stays (the package's own version

@@ -2,7 +2,7 @@
 //!
 //! A subsystem is a complete Linux distribution root filesystem (Alpine,
 //! Ubuntu, or any rootfs tarball) under /var/lib/tuxjail/<name>. Its
-//! programs are ordinary Linux x86_64 ELF binaries that run natively on the
+//! programs are ordinary Linux ELF binaries for this processor that run natively on the
 //! FreeTNU kernel's Linux syscall ABI — no VM, no emulation. Each
 //! subsystem is integrated into the host:
 //!
@@ -86,7 +86,7 @@ fn rootfs_url(distro: &str) -> Result<String, String> {
     match distro {
         "alpine" | "alpine-edge" => {
             let br = if distro == "alpine" { "v3.21" } else { "edge" };
-            let base = format!("https://dl-cdn.alpinelinux.org/alpine/{}/releases/x86_64", br);
+            let base = format!("https://dl-cdn.alpinelinux.org/alpine/{}/releases/{}", br, sys::MACHINE);
             let y = curl_text(&format!("{}/latest-releases.yaml", base))?;
             let f = y.lines().filter_map(|l| l.trim().strip_prefix("file: ")).find(|f| f.starts_with("alpine-minirootfs-")).ok_or("no minirootfs in release list")?;
             Ok(format!("{}/{}", base, f.trim()))
@@ -95,8 +95,9 @@ fn rootfs_url(distro: &str) -> Result<String, String> {
             let base = "https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release";
             let html = curl_text(&format!("{}/", base))?;
             let mut best = String::new();
+            let end = format!("-base-{}.tar.gz", if sys::MACHINE == "aarch64" { "arm64" } else { "amd64" });
             for part in html.split('"') {
-                if part.starts_with("ubuntu-base-24.04") && part.ends_with("-base-amd64.tar.gz") && part.as_bytes().len() > best.len() || (part.starts_with("ubuntu-base-24.04") && part.ends_with("-base-amd64.tar.gz") && part > best.as_str()) { best = String::from(part); }
+                if part.starts_with("ubuntu-base-24.04") && part.ends_with(&end) && (part.len(), part) > (best.len(), best.as_str()) { best = String::from(part); }
             }
             if best.is_empty() { return Err(String::from("no ubuntu-base tarball found")); }
             Ok(format!("{}/{}", base, best))
@@ -406,7 +407,7 @@ fn list() -> i32 {
 }
 
 fn status() -> i32 {
-    println!("tuxjail: Linux binaries run natively on the FreeTNU kernel (Linux x86_64 syscall ABI).");
+    println!("tuxjail: Linux binaries run natively on the FreeTNU kernel (Linux {} syscall ABI).", sys::MACHINE);
     let u = sys::uname();
     println!("  host kernel:     {} {} — inside a subsystem uname reports Linux", u.sysname, u.release);
     for (what, path, hint) in [

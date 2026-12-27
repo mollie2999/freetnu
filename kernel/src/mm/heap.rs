@@ -12,6 +12,7 @@
 //! flushed its TLB since the range was unmapped. No interrupt is sent for
 //! that: a CPU looks when it takes the kernel lock (`cpu_sync`).
 use super::paging::{self, P, W};
+use super::pte::Pte;
 use super::{align_up, phys_to_virt, pmm, PAGE_SIZE};
 use core::alloc::{GlobalAlloc, Layout};
 use core::ptr::null_mut;
@@ -119,7 +120,7 @@ pub fn cpu_sync(id: usize) {
     CPU_GEN[id].store(g, Ordering::Release);
 }
 
-fn pte(va: u64) -> Option<&'static mut u64> { paging::kernel_pte(va) }
+fn pte(va: u64) -> Option<&'static mut Pte> { paging::kernel_pte(va) }
 
 impl Heap {
     // -------- slabs
@@ -194,8 +195,8 @@ impl Heap {
 
     fn put(r: &mut Ranges, k: usize, va: u64) {
         let Some(e) = pte(va) else { return };
-        *e = link(0);
-        if r.tail[k] == 0 { r.head[k] = va; } else if let Some(t) = pte(r.tail[k]) { *t = link(va); }
+        e.set(link(0));
+        if r.tail[k] == 0 { r.head[k] = va; } else if let Some(t) = pte(r.tail[k]) { t.set(link(va)); }
         r.tail[k] = va;
     }
 
@@ -204,8 +205,8 @@ impl Heap {
         let va = self.clean.head[k];
         if va != 0 {
             let e = pte(va)?;
-            let next = unlink(*e);
-            *e = 0;
+            let next = unlink(e.get());
+            e.set(0);
             self.clean.head[k] = next;
             if next == 0 { self.clean.tail[k] = 0; }
             return Some(va);
@@ -239,7 +240,7 @@ impl Heap {
         for k in 0..ORDERS {
             let (h, t) = (self.wait.head[k], self.wait.tail[k]);
             if h == 0 { continue; }
-            if self.clean.tail[k] == 0 { self.clean.head[k] = h; } else if let Some(e) = pte(self.clean.tail[k]) { *e = link(h); }
+            if self.clean.tail[k] == 0 { self.clean.head[k] = h; } else if let Some(e) = pte(self.clean.tail[k]) { e.set(link(h)); }
             self.clean.tail[k] = t;
         }
         self.wait = Ranges::new();
@@ -263,7 +264,7 @@ impl Heap {
             let f = pmm::alloc_reserve();
             let e = if f.is_some() { paging::kernel_pte_create(va + i as u64 * PAGE_SIZE) } else { None };
             match (f, e) {
-                (Some(f), Some(e)) => { *e = f | P | W | nx; self.pages += 1; }
+                (Some(f), Some(e)) => { e.set(f | P | W | nx); self.pages += 1; }
                 (f, _) => {
                     if let Some(f) = f { pmm::free_reserve(f); }
                     self.drain(va, from, i);
@@ -280,7 +281,7 @@ impl Heap {
             let Some(e) = pte(va + i as u64 * PAGE_SIZE) else { continue };
             if *e & P == 0 { panic!("heap: page {} of {:#x} is not mapped", i, va); }
             pmm::free_reserve(*e & paging::ADDR);
-            *e = 0;
+            e.set(0);
             self.pages -= 1;
         }
     }
@@ -320,7 +321,7 @@ impl Heap {
         if m > n && !self.fill(to, n, m) { self.give_back(j, to); return null_mut(); }
         for i in 0..keep {
             let o = i as u64 * PAGE_SIZE;
-            if let (Some(a), Some(b)) = (pte(va + o), pte(to + o)) { *b = *a; *a = 0; }
+            if let (Some(a), Some(b)) = (pte(va + o), pte(to + o)) { b.set(a.get()); a.set(0); }
         }
         if n > keep { self.drain(va, keep, n); }
         self.range_free(k, va);

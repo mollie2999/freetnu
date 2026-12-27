@@ -53,6 +53,14 @@ pub fn _log(args: fmt::Arguments) {
     let _ = w.write_str("\n");
 }
 
+/// The last whole lines, `max` bytes at most.
+pub fn tail(max: usize) -> Vec<u8> {
+    let d = DMESG.lock();
+    let mut v: Vec<u8> = d.iter().skip(d.len().saturating_sub(max)).copied().collect();
+    if d.len() > max { let n = v.iter().position(|b| *b == b'\n').map_or(0, |n| n + 1); v.drain(..n); }
+    v
+}
+
 pub fn dmesg(out: &mut [u8]) -> usize {
     let d = DMESG.lock();
     let n = out.len().min(d.len()).min((TOTAL.load(Ordering::Relaxed) - CLEARED.load(Ordering::Relaxed)) as usize);

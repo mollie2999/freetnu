@@ -48,7 +48,7 @@ pub fn temp_file(what: &str, mode: u32) -> Result<String, i64> {
         let r = File::open("/dev/urandom")?;
         if sys::read(r.fd, &mut b) != 8 { return Err(-5); }
         let p = alloc::format!("/tmp/.{}-{:016x}", what, u64::from_le_bytes(b));
-        let fd = sys::open(&p, sys::O_WRONLY | sys::O_CREAT | sys::O_CLOEXEC | 0o200 | 0o400000, mode); // O_EXCL, O_NOFOLLOW
+        let fd = sys::open(&p, sys::O_WRONLY | sys::O_CREAT | sys::O_CLOEXEC | 0o200 | sys::O_NOFOLLOW, mode); // O_EXCL
         if fd >= 0 { sys::close(fd as i32); return Ok(p); }
         if fd != -17 { return Err(fd); }
     }

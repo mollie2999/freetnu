@@ -62,7 +62,7 @@ pub fn unmap(va: u64, len: u64) {
     let mut any = false;
     let mut v = va;
     while v < va + len {
-        if let Some(e) = paging::kernel_pte(v) { if *e != 0 { *e = 0; any = true; } }
+        if let Some(e) = paging::kernel_pte(v) { if *e != 0 { e.set(0); any = true; } }
         v += PAGE;
     }
     if any { crate::arch::smp::flush_tlb_kernel(); }

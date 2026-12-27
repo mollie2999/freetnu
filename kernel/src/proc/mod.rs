@@ -78,20 +78,7 @@ impl Files {
     pub fn duplicate(&self) -> FilesRef { Arc::new(Mutex::new(Files { fds: self.fds.clone(), cloexec: self.cloexec.clone() })) }
 }
 
-/// User FPU/vector state: the fxsave image, or the XSAVE area (AVX, AVX-512)
-/// when the CPU has it. FPU_MAX covers x87..AVX-512 (AMX is left off).
-pub const FPU_MAX: usize = 4096;
-#[repr(C, align(64))]
-#[derive(Clone)]
-pub struct Fpu(pub [u8; FPU_MAX]);
-impl Fpu { pub fn zeroed() -> Box<Fpu> { unsafe { Box::new_zeroed().assume_init() } } }
-static XSAVE_ON: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-static XSAVE_SIZE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(512);
-static XCR0: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(3);
-/// Bytes of user FPU state (512 without XSAVE).
-pub fn fpu_size() -> usize { XSAVE_SIZE.load(Ordering::Relaxed) }
-pub fn xcr0() -> u64 { XCR0.load(Ordering::Relaxed) }
-pub fn xsave_on() -> bool { XSAVE_ON.load(Ordering::Relaxed) }
+pub use crate::arch::fpu::*;
 
 pub struct Process {
     pub pid: u32,
@@ -144,6 +131,8 @@ pub struct Process {
     pub robust: u64,
     /// where its arguments start, its environment starts and ends
     pub args_at: (u64, u64, u64),
+    /// the words for its C library: where, how many bytes
+    pub aux_at: (u64, u64),
     /// somebody looks into it (ptrace)
     pub trace: Option<Box<crate::ptrace::Trace>>,
     /// tasks with the same number share directory, root and umask (CLONE_FS)
@@ -289,7 +278,6 @@ pub use runq::{mark, stamp};
 
 pub static PROCS: Mutex<BTreeMap<u32, Process>> = Mutex::new(BTreeMap::new());
 static NEXT_PID: AtomicU32 = AtomicU32::new(1);
-static FPU_INIT: Mutex<Option<Box<Fpu>>> = Mutex::new(None);
 
 pub fn current_pid() -> u32 { crate::arch::smp::this().current.load(Ordering::Relaxed) }
 
@@ -325,87 +313,6 @@ extern "C" fn idle_loop() -> ! {
     loop { crate::arch::cpu::cli(); crate::drivers::power::rest(); }
 }
 
-// ------------------------------------------------------------ FPU / SSE
-
-#[inline] fn fxsave(f: &mut Fpu) {
-    unsafe {
-        if xsave_on() { core::arch::asm!("xsave64 [{}]", in(reg) f.0.as_mut_ptr(), in("eax") u32::MAX, in("edx") u32::MAX, options(nostack)); }
-        else { core::arch::asm!("fxsave64 [{}]", in(reg) f.0.as_mut_ptr(), options(nostack)); }
-    }
-}
-#[inline] fn fxrstor(f: &Fpu) {
-    unsafe {
-        if xsave_on() { core::arch::asm!("xrstor64 [{}]", in(reg) f.0.as_ptr(), in("eax") u32::MAX, in("edx") u32::MAX, options(nostack)); }
-        else { core::arch::asm!("fxrstor64 [{}]", in(reg) f.0.as_ptr(), options(nostack)); }
-    }
-}
-/// Make an XSAVE image from user memory safe for xrstor (a bad header or
-/// reserved MXCSR bits would fault in the kernel).
-pub fn sanitize_fpu(f: &mut Fpu) {
-    let mx = u32::from_le_bytes(f.0[24..28].try_into().unwrap()) & 0xFFFF;
-    f.0[24..28].copy_from_slice(&mx.to_le_bytes());
-    if xsave_on() {
-        let bv = u64::from_le_bytes(f.0[512..520].try_into().unwrap()) & xcr0();
-        f.0[512..520].copy_from_slice(&bv.to_le_bytes());
-        for b in &mut f.0[520..576] { *b = 0; } // XCOMP_BV (standard format) and reserved
-    }
-}
-pub fn fxsave_current(f: &mut Fpu) { fxsave(f); }
-pub fn fxrstor_current(f: &Fpu) { fxrstor(f); }
-pub fn fxrstor_from(f: &Fpu) { fxrstor(f); }
-
-/// The registers of SSE, which the AES instructions use. (An encrypted root is
-/// opened before there are programs.)
-pub fn sse_on() {
-    unsafe {
-        let mut cr0 = crate::arch::cpu::read_cr0();
-        cr0 &= !(1 << 2); // EM
-        cr0 |= 1 << 1;    // MP
-        cr0 &= !(1 << 3); // TS
-        crate::arch::cpu::write_cr0(cr0);
-        crate::arch::cpu::write_cr4(crate::arch::cpu::read_cr4() | (1 << 9) | (1 << 10)); // OSFXSR, OSXMMEXCPT
-    }
-}
-
-/// Enable SSE for user mode (the kernel itself is soft-float and never
-/// touches vector registers) and capture a clean initial FPU image.
-pub fn fpu_init() {
-    sse_on();
-    unsafe {
-        // XSAVE: AVX/AVX2 (and AVX-512) for user programs, llvmpipe above all
-        let c1 = crate::arch::cpu::cpuid(1, 0);
-        if c1.ecx & (1 << 26) != 0 && crate::arch::cpu::cpuid(0, 0).eax >= 0xD {
-            let supported = { let d = crate::arch::cpu::cpuid(0xD, 0); d.eax as u64 | (d.edx as u64) << 32 };
-            let mut want = 3u64; // x87, SSE
-            if c1.ecx & (1 << 28) != 0 { want |= 4; } // AVX
-            if crate::arch::cpu::cpuid(7, 0).ebx & (1 << 16) != 0 && supported & 0xE0 == 0xE0 { want |= 0xE0; } // AVX-512
-            want &= supported;
-            crate::arch::cpu::write_cr4(crate::arch::cpu::read_cr4() | (1 << 18)); // OSXSAVE
-            core::arch::asm!("xsetbv", in("ecx") 0u32, in("eax") want as u32, in("edx") (want >> 32) as u32, options(nostack));
-            let size = crate::arch::cpu::cpuid(0xD, 0).ebx as usize;
-            if size <= FPU_MAX && size >= 576 {
-                XCR0.store(want, Ordering::Relaxed);
-                XSAVE_SIZE.store(size, Ordering::Relaxed);
-                XSAVE_ON.store(true, Ordering::Relaxed);
-                crate::klog!("cpu: XSAVE on, {} bytes of state{}{}", size, if want & 4 != 0 { ", AVX" } else { "" }, if want & 0xE0 != 0 { ", AVX-512" } else { "" });
-            } else {
-                core::arch::asm!("xsetbv", in("ecx") 0u32, in("eax") 3u32, in("edx") 0u32, options(nostack));
-            }
-        }
-        core::arch::asm!("fninit", options(nostack));
-        let mxcsr: u32 = 0x1F80;
-        core::arch::asm!("ldmxcsr [{}]", in(reg) &mxcsr, options(nostack));
-    }
-    let mut f = Fpu::zeroed();
-    fxsave(&mut f);
-    *FPU_INIT.lock() = Some(f);
-}
-
-pub fn fresh_fpu() -> Box<Fpu> {
-    let g = FPU_INIT.lock();
-    match g.as_ref() { Some(f) => f.clone(), None => Fpu::zeroed() }
-}
-
 // ------------------------------------------------------------ creation
 
 fn blank(pid: u32, name: &str, kstack: Box<[u8]>, frame: u64) -> Process {
@@ -413,7 +320,7 @@ fn blank(pid: u32, name: &str, kstack: Box<[u8]>, frame: u64) -> Process {
         pid, tgid: pid, ppid: 0, pgid: pid, sid: pid, uid: 0, ruid: 0, suid: 0, gid: 0, rgid: 0, groups: Vec::new(),
         name: String::from(name), exe: String::new(), cmdline: Vec::new(),
         state: State::Ready, gate: Mutex::new(Gate::default()), kstack, frame, space: None, files: Files::new(), cwd: String::from("/"), view: None, cwd_at: None, exe_at: None, exe_node: None,
-        umask: 0o022, nofile: (DEF_FDS, 65536), start_ms: pit::uptime_ms(), cpu_us: 0, child_us: 0, dead_us: 0, stop: 0, report: 0, done: None, robust: 0, args_at: (0, 0, 0), trace: None, fs_group: 0, pidfd: None, nice: 0, policy: 0, rtprio: 0, plain_heirs: false, cpus: !0, persona: 0, limits: LIMITS, seccomp: None, deadline: 0, opening: None,
+        umask: 0o022, nofile: (DEF_FDS, 65536), start_ms: pit::uptime_ms(), cpu_us: 0, child_us: 0, dead_us: 0, stop: 0, report: 0, done: None, robust: 0, args_at: (0, 0, 0), aux_at: (0, 0), trace: None, fs_group: 0, pidfd: None, nice: 0, policy: 0, rtprio: 0, plain_heirs: false, cpus: !0, persona: 0, limits: LIMITS, seccomp: None, deadline: 0, opening: None,
         fpu: fresh_fpu(), fs_base: 0, sig: signal::SigState::new(), clear_tid: 0, futex_woken: 0, saving: (0, 0, 0), uring: Default::default(), interrupted: false,
         autoreap: false, exit_signal: 17, vfork_parent: 0, on_cpu: 0, home: 0, c32: Compat::default(),
         cred: cred::Cred::root(), userns: None, ns: ns::Set::default(), cgroup: 0, numbers: ns::Numbers::none(), pdeath: 0, dumpable: 1, exec_ns: None, oom_adj: 0, oom_min: 0, subreaper: false,
@@ -425,11 +332,7 @@ fn blank(pid: u32, name: &str, kstack: Box<[u8]>, frame: u64) -> Process {
 pub fn init() {
     fpu_init();
     let mut kstack = new_kstack();
-    let mut tf = TrapFrame {
-        rip: idle_loop as *const () as u64, cs: gdt::KERNEL_CS as u64, ss: gdt::KERNEL_DS as u64,
-        rflags: 0x202, rsp: 0, ..Default::default()
-    };
-    tf.rsp = (kstack.as_ptr() as u64 + KSTACK_SIZE as u64 - 0x1000) & !0xF;
+    let tf = TrapFrame::kernel(idle_loop as *const () as u64, (kstack.as_ptr() as u64 + KSTACK_SIZE as u64 - 0x1000) & !0xF, true);
     let frame = push_frame(&mut kstack, &tf);
     let mut idle = blank(0, "idle", kstack, frame);
     idle.state = State::Running;
@@ -449,16 +352,14 @@ pub fn spawn_init(path: &str, args: &[&str]) -> Result<u32, i64> {
     let img = elf::load(&space, &data, &argv, &envp, path, &cr, &read)?;
     let pid = NEXT_PID.fetch_add(1, Ordering::Relaxed);
     let mut kstack = new_kstack();
-    let tf = TrapFrame {
-        rip: img.entry, cs: if img.compat { gdt::USER32_CS } else { gdt::USER_CS } as u64, ss: gdt::USER_DS as u64, rflags: 0x202, rsp: img.rsp,
-        rdi: img.rsp, ..Default::default()
-    };
+    let tf = TrapFrame::user(img.entry, img.rsp, img.compat);
     let frame = push_frame(&mut kstack, &tf);
     let con = crate::fs::file::console();
     let mut p = blank(pid, path.rsplit('/').next().unwrap_or(path), kstack, frame);
     p.space = Some(Arc::new(space));
     p.files = Arc::new(Mutex::new(Files { fds: vec![Some(con.clone()), Some(con.clone()), Some(con)], cloexec: vec![false; 3] }));
     p.args_at = img.args;
+    p.aux_at = img.aux;
     p.c32.on = img.compat; p.c32.glibc = img.glibc;
     p.exe = String::from(path);
     p.cmdline = argv;
@@ -496,23 +397,6 @@ pub const CLONE_THREAD: u64 = 0x10000;
 pub const CLONE_SETTLS: u64 = 0x80000;
 pub const CLONE_PARENT_SETTID: u64 = 0x100000;
 pub const CLONE_CHILD_CLEARTID: u64 = 0x200000;
-/// A 32-bit task was cloned: the child gets the caller's i386 registers
-/// (the native call clobbered some), eax 0, the new stack, and the TLS
-/// descriptor of CLONE_SETTLS (`struct user_desc`).
-pub fn compat_child(pid: u32, regs: &TrapFrame, stack: u32, tls: Option<(usize, u64)>) {
-    let mut procs = PROCS.lock();
-    let fs_base = procs.get(&current_pid()).map_or(0, |p| p.fs_base);
-    let Some(c) = procs.get_mut(&pid) else { return };
-    let f = unsafe { &mut *(c.frame as *mut TrapFrame) };
-    let (rip, cs, ss) = (f.rip, f.cs, f.ss);
-    *f = TrapFrame { rax: 0, rip, cs, ss, ..*regs };
-    if stack != 0 { f.rsp = stack as u64; }
-    if let Some((i, d)) = tls { c.c32.tls[i] = d; }
-    // here CLONE_SETTLS set a descriptor, not the FS base: %fs is the parent's
-    c.c32.fs = gdt::user_segs().0;
-    c.fs_base = if gdt::is_null(c.c32.fs) { fs_base } else { 0 };
-}
-
 pub const CLONE_CHILD_SETTID: u64 = 0x1000000;
 
 /// fork()/vfork()/clone(). `tf` is the parent's syscall frame.
@@ -540,7 +424,7 @@ pub fn clone(tf: &TrapFrame, flags: u64, stack: u64, ptid: u64, ctid: u64, tls: 
     let (known, own) = (ns::inner(&parent.ns.pid, pid), ns::inner(&birth, pid));
     let mut kstack = new_kstack();
     let mut ctf = *tf;
-    ctf.rax = 0;
+    ctf.set_ret(0);
     if stack != 0 { ctf.rsp = stack; }
     let frame = push_frame(&mut kstack, &ctf);
     // live segment registers: the parent is current. A 64-bit TLS is an FS
@@ -550,7 +434,7 @@ pub fn clone(tf: &TrapFrame, flags: u64, stack: u64, ptid: u64, ctid: u64, tls: 
     let (ds, es) = gdt::user_ds_es();
     let fs = if settls { 0 } else { fs };
     let c32 = Compat { fs, gs, ds, es, scratch: 0, gs_base: if gdt::is_null(gs) { parent.c32.gs_base } else { 0 }, ..parent.c32 };
-    let fs_base = if settls { tls } else if gdt::is_null(fs) { parent.fs_base } else { 0 };
+    let fs_base = if settls { tls } else if gdt::is_null(fs) { gdt::thread_pointer().unwrap_or(parent.fs_base) } else { 0 };
     let mut fpu = Fpu::zeroed();
     fxsave(&mut fpu); // parent is current: live registers are its state
     let mut child = Process {
@@ -561,7 +445,7 @@ pub fn clone(tf: &TrapFrame, flags: u64, stack: u64, ptid: u64, ctid: u64, tls: 
         state: State::Ready, gate: Mutex::new(Gate::default()), kstack, frame, space,
         files: if flags & CLONE_FILES != 0 { parent.files.clone() } else { parent.files.lock().duplicate() },
         cwd: parent.cwd.clone(), view: parent.view.clone(), cwd_at: parent.cwd_at.clone(), exe_at: parent.exe_at.clone(), exe_node: parent.exe_node.clone(), umask: parent.umask, nofile: parent.nofile,
-        start_ms: pit::uptime_ms(), cpu_us: 0, child_us: 0, dead_us: 0, stop: 0, report: 0, done: None, robust: 0, args_at: parent.args_at, trace: None, fs_group: if flags & CLONE_FS != 0 { parent.fs_group } else { new_fs_group() }, pidfd: None, nice: if parent.plain_heirs { parent.nice.max(0) } else { parent.nice }, policy: if parent.plain_heirs { 0 } else { parent.policy }, rtprio: if parent.plain_heirs { 0 } else { parent.rtprio }, plain_heirs: false, cpus: parent.cpus, persona: parent.persona, limits: parent.limits, seccomp: parent.seccomp.clone(), deadline: 0, opening: None,
+        start_ms: pit::uptime_ms(), cpu_us: 0, child_us: 0, dead_us: 0, stop: 0, report: 0, done: None, robust: 0, args_at: parent.args_at, aux_at: parent.aux_at, trace: None, fs_group: if flags & CLONE_FS != 0 { parent.fs_group } else { new_fs_group() }, pidfd: None, nice: if parent.plain_heirs { parent.nice.max(0) } else { parent.nice }, policy: if parent.plain_heirs { 0 } else { parent.policy }, rtprio: if parent.plain_heirs { 0 } else { parent.rtprio }, plain_heirs: false, cpus: parent.cpus, persona: parent.persona, limits: parent.limits, seccomp: parent.seccomp.clone(), deadline: 0, opening: None,
         fpu, fs_base,
         sig: parent.sig.inherit(share_vm && flags & CLONE_VFORK == 0), clear_tid: if flags & CLONE_CHILD_CLEARTID != 0 { ctid } else { 0 },
         futex_woken: 0, saving: (0, 0, 0), uring: Default::default(), interrupted: false, autoreap: thread,
@@ -1102,7 +986,7 @@ fn runnable(p: &Process, procs: &BTreeMap<u32, Process>) -> bool {
 
 /// Block the current task; the syscall will be restarted.
 pub fn block_current(tf: &mut TrapFrame, b: Block) {
-    tf.rip -= 2; // re-execute `syscall`
+    tf.again();
     with_current(|p| { p.state = State::Blocked(b); p.gate.get_mut().events = 0; });
 }
 
@@ -1301,6 +1185,7 @@ pub fn schedule(frame: *mut TrapFrame) -> *mut TrapFrame {
         (p.c32.fs, p.c32.gs) = gdt::user_segs();
         (p.c32.ds, p.c32.es) = gdt::user_ds_es();
         if !gdt::is_null(p.c32.fs) { p.fs_base = 0; }
+        if let Some(t) = gdt::thread_pointer() { p.fs_base = t; }
         if !gdt::is_null(p.c32.gs) { p.c32.gs_base = 0; }
         // still on its stack until the switch, but the kernel lock is only
         // released after it: no other CPU can pick or reap it before

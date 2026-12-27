@@ -105,7 +105,7 @@ int main(int argc, char **argv)
     if (!c) {
         if (setgid(1000) || setuid(1000)) _exit(1);
         if (wr(T "/t1/in/cgroup.procs", "0") != -EACCES) _exit(2);
-        if (!mkdir(T "/mine", 0755)) _exit(3);
+        if (!mkdir(T "/t1/mine", 0755)) _exit(3); /* (the top is open to all, like /tmp) */
         _exit(0);
     }
     waitpid(c, &st, 0);

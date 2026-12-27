@@ -135,7 +135,7 @@ pub fn enter(tf: &mut TrapFrame) -> bool {
         t.entered = true;
         let s = t.calls_sig();
         t.push(s, 0, Stop::Entry, 0);
-        tf.rip -= 2;
+        tf.again();
         true
     })
 }
@@ -204,81 +204,31 @@ pub fn tracer_gone(procs: &mut BTreeMap<u32, Process>, by: u32) -> Vec<u32> {
 
 // ------------------------------------------------------------ registers
 
-fn frame(p: &Process) -> &'static mut TrapFrame { unsafe { &mut *(p.frame as *mut TrapFrame) } }
+pub fn frame(p: &Process) -> &'static mut TrapFrame { unsafe { &mut *(p.frame as *mut TrapFrame) } }
 
 /// A call that will be made again: the frame points at the instruction, the
 /// tracer sees the state after it, as elsewhere.
-fn again(p: &Process) -> Option<i64> {
+pub fn again(p: &Process) -> Option<i64> {
     let t = p.trace.as_ref()?;
     match t.kind { Stop::Entry => Some(ENOSYS), Stop::Exit(true) => Some(-512), Stop::Signal if p.interrupted => Some(-512), _ => None }
 }
 
-/// struct user_regs_struct.
-fn regs(p: &Process) -> [u64; 27] {
-    let f = frame(p);
-    let (rax, orig, rip) = match again(p) {
-        Some(r) => (r as u64, f.rax, f.rip + 2),
-        None => (f.rax, u64::MAX, f.rip),
-    };
-    [f.r15, f.r14, f.r13, f.r12, f.rbp, f.rbx, f.r11, f.r10, f.r9, f.r8, rax, f.rcx, f.rdx, f.rsi, f.rdi, orig, rip, f.cs, f.rflags & !0x100, f.rsp, f.ss,
-        p.fs_base, p.c32.gs_base, p.c32.ds as u64, p.c32.es as u64, p.c32.fs as u64, p.c32.gs as u64]
-}
+use crate::arch::user::{self, fpu_out, regs_of, set_regs, Regs};
 
-fn set_regs(p: &mut Process, r: &[u64; 27]) -> i64 {
-    let top = crate::mm::paging::USER_TOP;
-    if r[21] >= top || r[22] >= top || r[16] >= top { return EIO; }
-    let was = regs(p);
-    let f = frame(p);
-    [f.r15, f.r14, f.r13, f.r12, f.rbp, f.rbx, f.r11, f.r10, f.r9, f.r8] = r[..10].try_into().unwrap();
-    [f.rcx, f.rdx, f.rsi, f.rdi] = r[11..15].try_into().unwrap();
-    // IRETQ judges the selectors; ring 3 and the flags a program may change
-    (f.cs, f.ss) = (r[17] & 0xffff | 3, r[20] & 0xffff | 3);
-    f.rflags = r[18] & 0x24_0dd5 | 0x202;
-    f.rsp = r[19];
-    let entry = p.trace.as_ref().is_some_and(|t| t.kind == Stop::Entry);
-    match again(p) {
-        // the call is made as the tracer wants it, or not at all
-        Some(_) if entry => f.rax = r[15],
-        Some(_) if r[15] as i64 >= 0 && r[16] == was[16] && r[10] == was[10] => f.rax = r[15],
-        _ => { f.rax = r[10]; f.rip = r[16]; p.interrupted = false; if let Some(t) = p.trace.as_mut() { if t.kind == Stop::Exit(true) { t.kind = Stop::Exit(false); } } }
-    }
-    p.fs_base = r[21];
-    p.c32.gs_base = r[22];
-    0
-}
-
-/// The registers of a 32-bit program: ebx ecx edx esi edi ebp eax ds es fs
-/// gs orig_eax eip cs eflags esp ss.
-const NARROW: [usize; 17] = [5, 11, 12, 13, 14, 4, 10, 23, 24, 25, 26, 15, 16, 17, 18, 19, 20];
-
-fn fpu_out(p: &Process, n: usize) -> Vec<u8> {
-    let mut b = p.fpu.0[..n].to_vec();
-    if n > 512 { b[464..472].copy_from_slice(&proc::xcr0().to_le_bytes()); } // which parts there are
-    b
-}
+/// The registers have been set, the call that was about to be made (again) is not made.
+pub fn no_call(p: &mut Process) { p.interrupted = false; if let Some(t) = p.trace.as_mut() { if t.kind == Stop::Exit(true) { t.kind = Stop::Exit(false); } } }
+/// Is it stopped where a call begins?
+pub fn at_entry(p: &Process) -> bool { p.trace.as_ref().is_some_and(|t| t.kind == Stop::Entry) }
 
 fn regset(p: &mut Process, kind: u64, iov: u64, set: bool) -> i64 {
     let [at, len]: [u64; 2] = match get(iov) { Ok(v) => v, Err(e) => return e };
-    let have = match kind { 1 if p.c32.on => 68, 1 => 216, 2 => 512, 0x202 if proc::xsave_on() => proc::fpu_size() as u64, _ => return EINVAL };
+    let Some(have) = user::set_size(p, kind) else { return EINVAL };
     let n = len.min(have);
     let r = if set {
         let b = match uslice(at, n as usize) { Ok(b) => b.to_vec(), Err(e) => return e };
-        match kind {
-            1 => {
-                let mut r = regs(p);
-                if p.c32.on { for (i, c) in b.chunks_exact(4).enumerate() { let v = u32::from_le_bytes(c.try_into().unwrap()); r[NARROW[i]] = if i == 6 || i == 11 { v as i32 as i64 as u64 } else { v as u64 }; } }
-                else { for (i, c) in b.chunks_exact(8).enumerate() { r[i] = u64::from_le_bytes(c.try_into().unwrap()); } }
-                set_regs(p, &r)
-            }
-            _ => { p.fpu.0[..n as usize].copy_from_slice(&b); proc::sanitize_fpu(&mut p.fpu); 0 }
-        }
+        user::put_set(p, kind, &b)
     } else {
-        let b: Vec<u8> = match kind {
-            1 if p.c32.on => { let r = regs(p); NARROW.iter().flat_map(|i| (r[*i] as u32).to_le_bytes()).collect() }
-            1 => regs(p).iter().flat_map(|v| v.to_le_bytes()).collect(),
-            _ => fpu_out(p, have as usize),
-        };
-        match put_bytes(at, &b[..n as usize]) { Ok(()) => 0, Err(e) => e }
+        match put_bytes(at, &user::get_set(p, kind, have as usize)[..n as usize]) { Ok(()) => 0, Err(e) => e }
     };
     if r != 0 { return r; }
     match put(iov + 8, n) { Ok(()) => 0, Err(e) => e }
@@ -286,24 +236,21 @@ fn regset(p: &mut Process, kind: u64, iov: u64, set: bool) -> i64 {
 
 /// struct ptrace_syscall_info.
 fn call_info(p: &Process, size: u64, at: u64) -> i64 {
-    let r = regs(p);
-    let f = frame(p);
+    let (arch, pc, sp, nr, args, ret) = user::call(p);
     let mut b = [0u8; 88];
-    let arch: u32 = if p.c32.on { 0x4000_0003 } else { 0xc000_003e };
     b[4..8].copy_from_slice(&arch.to_le_bytes());
     let mut w = |o: usize, v: u64| b[o..o + 8].copy_from_slice(&v.to_le_bytes());
-    w(8, r[16]); w(16, r[19]);
+    w(8, pc); w(16, sp);
     let (op, n) = match p.trace.as_ref().map(|t| t.kind) {
         Some(Stop::Entry) => {
-            w(24, r[15]);
-            let a = if p.c32.on { [f.rbx, f.rcx, f.rdx, f.rsi, f.rdi, f.rbp] } else { [f.rdi, f.rsi, f.rdx, f.r10, f.r8, f.r9] };
-            for (i, v) in a.iter().enumerate() { w(32 + 8 * i, *v); }
+            w(24, nr);
+            for (i, v) in args.iter().enumerate() { w(32 + 8 * i, *v); }
             (1, 80)
         }
-        Some(Stop::Exit(_)) => { w(24, r[10]); (2, 33) }
+        Some(Stop::Exit(_)) => { w(24, ret); (2, 33) }
         _ => (0, 24),
     };
-    if op == 2 { b[32] = (r[10] as i64 >= -4095 && (r[10] as i64) < 0) as u8; }
+    if op == 2 { b[32] = (ret as i64 >= -4095 && (ret as i64) < 0) as u8; }
     b[0] = op;
     match put_bytes(at, &b[..(n as u64).min(size) as usize]) { Ok(()) => n, Err(e) => e }
 }
@@ -373,15 +320,15 @@ pub fn sys_ptrace(req: u64, pid: u32, addr: u64, data: u64) -> i64 {
         // memory; the C library passes a place for the word
         1 | 2 => { drop(procs); let mut b = [0u8; 8]; if space.read(addr, &mut b) { ok(put_bytes(data, &b)) } else { EIO } }
         4 | 5 => { drop(procs); if poke(&space, addr, &data.to_le_bytes()) { 0 } else { EIO } }
-        3 => { if addr & 7 != 0 || addr > 920 { return EIO; } let v = regs(p).get(addr as usize / 8).copied().unwrap_or(0); ok(put(data, v)) }
+        3 => { if addr & 7 != 0 || addr > 920 { return EIO; } let v = regs_of(p).get(addr as usize / 8).copied().unwrap_or(0); ok(put(data, v)) }
         6 => {
             if addr & 7 != 0 || addr > 920 { return EIO; }
             // (no debug registers to set)
-            let mut r = regs(p);
+            let mut r = regs_of(p);
             match r.get_mut(addr as usize / 8) { Some(x) => { *x = data; set_regs(p, &r) } None => if data == 0 { 0 } else { EINVAL } }
         }
-        12 => { let b: Vec<u8> = regs(p).iter().flat_map(|v| v.to_le_bytes()).collect(); ok(put_bytes(data, &b)) }
-        13 => match get::<[u64; 27]>(data) { Ok(r) => set_regs(p, &r), Err(e) => e },
+        12 => { let b: Vec<u8> = regs_of(p).iter().flat_map(|v| v.to_le_bytes()).collect(); ok(put_bytes(data, &b)) }
+        13 => match get::<Regs>(data) { Ok(r) => set_regs(p, &r), Err(e) => e },
         14 => { let b = fpu_out(p, 512); ok(put_bytes(data, &b)) }
         15 => match uslice(data, 512) { Ok(b) => { p.fpu.0[..512].copy_from_slice(b); proc::sanitize_fpu(&mut p.fpu); 0 } Err(e) => e },
         7 | 9 | 17 | 24 => {
@@ -395,7 +342,7 @@ pub fn sys_ptrace(req: u64, pid: u32, addr: u64, data: u64) -> i64 {
             t.how = match req { 24 => How::Calls, 9 => How::Step, _ => How::Go };
             (t.stopped, t.listening) = (None, false);
             let f = frame(p);
-            if req == 9 { f.rflags |= 0x100; } else { f.rflags &= !0x100; }
+            f.step(req == 9);
             if req == 17 {
                 let last = p.trace.take().and_then(|t| t.inject);
                 if let Some(i) = last { signal::send_info(&mut procs, pid, i); }

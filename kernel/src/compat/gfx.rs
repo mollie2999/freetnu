@@ -187,26 +187,6 @@ extern "C" fn memory(total: *mut usize, free: *mut usize) {
 }
 extern "C" fn set_page_fill(f: extern "C" fn(u64)) { kva::set_page_fill(f); }
 
-/// For kern_malloc.c and uvm_glue.c, which are in the kernel itself.
-#[no_mangle]
-pub extern "C" fn freetnu_kva_alloc(pages: usize) -> u64 { kva::alloc(pages as u64).unwrap_or(0) }
-#[no_mangle]
-pub extern "C" fn freetnu_kva_free(va: u64, pages: usize) { kva::unmap(va, pages as u64 * 4096); kva::free(va, pages as u64); }
-#[no_mangle]
-pub extern "C" fn freetnu_kva_map(va: u64, pa: u64, write: c_int, c: c_int) -> c_int { kva::map(va, pa, write != 0, cache(c)) as c_int }
-#[no_mangle]
-pub extern "C" fn freetnu_kva_unmap(va: u64, len: usize) { kva::unmap(va, len as u64); }
-#[no_mangle]
-pub extern "C" fn freetnu_contig_alloc(pages: usize, align: usize, high: u64) -> u64 { contig_alloc(pages, align, high) }
-/// 1 if the run was from `freetnu_contig_alloc` (and is free now), 0 if it
-/// is from the arena below 4 GiB.
-#[no_mangle]
-pub extern "C" fn freetnu_contig_free(pa: u64, pages: usize) -> c_int {
-    if pmm::low_owns(pa) { return 0; }
-    for i in 0..pages as u64 { contig::free_page(pa + i * 4096); }
-    1
-}
-
 // ------------------------------------------------------------ processor
 
 static FPU: Mutex<Option<alloc::boxed::Box<crate::proc::Fpu>>> = Mutex::new(None);

@@ -138,6 +138,10 @@ pub fn graphics() -> bool { GRAPHICS.load(core::sync::atomic::Ordering::Relaxed)
 pub static FB_OWNER: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
 pub fn claim_display(tgid: u32) {
+    super::fb::MAPPED.store(true, AO::SeqCst);
+    own(tgid);
+}
+fn own(tgid: u32) {
     FB_OWNER.store(tgid, core::sync::atomic::Ordering::SeqCst);
     set_graphics(true);
 }
@@ -148,13 +152,15 @@ pub fn claim_display(tgid: u32) {
 pub static KBD_TO_COMPOSITOR: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 pub fn claim_display_drm(tgid: u32) {
     KBD_TO_COMPOSITOR.store(true, core::sync::atomic::Ordering::SeqCst);
-    claim_display(tgid);
+    super::fb::MAPPED.store(false, AO::SeqCst);
+    own(tgid);
 }
 
 /// Called when a thread group exits.
 pub fn release_display(tgid: u32) {
     if tgid != 0 && FB_OWNER.compare_exchange(tgid, 0, core::sync::atomic::Ordering::SeqCst, core::sync::atomic::Ordering::SeqCst).is_ok() {
         KBD_TO_COMPOSITOR.store(false, core::sync::atomic::Ordering::SeqCst);
+        super::fb::MAPPED.store(false, AO::SeqCst);
         set_graphics(false);
     }
 }

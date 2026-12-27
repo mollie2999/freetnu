@@ -4,8 +4,15 @@ use std::process::Command;
 
 fn main() {
     let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
-    compat::build(Path::new(&dir));
-    println!("cargo:rustc-link-arg=-T{dir}/linker.ld");
+    let arm = std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("aarch64");
+    compat::build(Path::new(&dir), arm);
+    // one linker script for all; only the first lines differ
+    let out = std::env::var("OUT_DIR").unwrap();
+    let script = std::fs::read_to_string("linker.ld").unwrap();
+    let script = if arm { script.replace("elf64-x86-64", "elf64-littleaarch64").replace("ENTRY(kmain)", "ENTRY(start)") } else { script };
+    std::fs::write(Path::new(&out).join("linker.ld"), script).unwrap();
+    println!("cargo:rustc-link-arg=-T{out}/linker.ld");
+    if arm { println!("cargo:rustc-link-arg=-zmax-page-size=4096"); }
     println!("cargo:rustc-link-arg=-pie");
     println!("cargo:rustc-link-arg=--no-dynamic-linker");
     println!("cargo:rustc-link-arg=-znotext");
@@ -53,11 +60,19 @@ mod compat {
     /// with the kernel's own guard value (OpenBSD's ABI names it
     /// __guard_local; hardening.rs seeds it), no common symbols. The target
     /// is OpenBSD's because its headers ask the compiler what it is.
+    const PC: &[&str] = &[
+        "--target=x86_64-unknown-openbsd", "-mcmodel=kernel", "-mno-red-zone", "-mno-sse", "-mno-sse2", "-mno-mmx", "-mno-3dnow", "-mno-avx", "-msoft-float", "-fcf-protection=none",
+    ];
+    /// 64-bit ARM: any since the first, `char` as on x86 (drivers count on it).
+    /// Not OpenBSD's target: clang 18 crashes over its stack canaries for ARM.
+    /// Those of the plain one are the Rust kernel's.
+    const ARM: &[&str] = &[
+        "--target=aarch64-unknown-none-elf", "-D__OpenBSD__", "-D__unix__", "-march=armv8-a", "-mgeneral-regs-only", "-mno-outline-atomics", "-mstrict-align", "-fsigned-char", "-mbranch-protection=none",
+    ];
     const CFLAGS: &[&str] = &[
-        "--target=x86_64-unknown-openbsd", "-c", "-O2", "-ffreestanding", "-fno-builtin", "-nostdinc",
-        "-mcmodel=kernel", "-mno-red-zone", "-mno-sse", "-mno-sse2", "-mno-mmx", "-mno-3dnow", "-mno-avx", "-msoft-float",
+        "-c", "-O2", "-ffreestanding", "-fno-builtin", "-nostdinc",
         "-fno-omit-frame-pointer", "-fPIE", "-fvisibility=hidden", "-fno-common", "-fno-strict-aliasing", "-fwrapv", "-fno-delete-null-pointer-checks",
-        "-fstack-protector-strong", "-fcf-protection=none", "-fno-asynchronous-unwind-tables", "-fno-unwind-tables",
+        "-fstack-protector-strong", "-fno-asynchronous-unwind-tables", "-fno-unwind-tables",
         "-ffunction-sections", "-fdata-sections", "-g0",
         "-D_KERNEL", "-DMULTIPROCESSOR", "-DDIAGNOSTIC", "-D__FreeTNU__",
     ];
@@ -78,7 +93,8 @@ mod compat {
         deps.replace("\\\n", " ").split_whitespace().skip(1).any(|f| newer(Path::new(f), made))
     }
 
-    pub fn build(kernel: &Path) {
+    pub fn build(kernel: &Path, arm: bool) {
+        let target = if arm { ARM } else { PC };
         let bsd = kernel.join("compat/bsd");
         if !bsd.join("freetnu").is_dir() { panic!("kernel/compat/bsd is empty: it is a repository of its own (git submodule update --init)"); }
         println!("cargo:rerun-if-changed=compat");
@@ -101,11 +117,12 @@ mod compat {
         glue.sort();
         sources.extend(glue.into_iter().map(|p| (p, true)));
 
-        let include = [bsd.join("freetnu/gen/opt"), bsd.join("freetnu/include"), bsd.clone()];
+        let mut include = vec![bsd.join("freetnu/gen/opt"), bsd.join("freetnu/include"), bsd.clone()];
+        if arm { include.insert(0, bsd.join("arm")); }
         let jobs: Vec<(PathBuf, PathBuf, Vec<String>)> = sources.iter().map(|(src, ours)| {
             let rel = src.strip_prefix(&bsd).unwrap().to_string_lossy().replace(['/', '\\'], "_");
             let obj = out.join(&rel).with_extension("o");
-            let mut args: Vec<String> = CFLAGS.iter().map(|s| s.to_string()).collect();
+            let mut args: Vec<String> = target.iter().chain(CFLAGS).map(|s| s.to_string()).collect();
             args.extend(if *ours { OWN } else { VENDORED }.iter().map(|s| s.to_string()));
             args.extend(defs.iter().cloned());
             for i in &include { args.push(format!("-I{}", i.display())); }
@@ -159,7 +176,7 @@ mod compat {
         if std::fs::read_to_string(&ksyms).ok().as_deref() != Some(asm.as_str()) { std::fs::write(&ksyms, &asm).unwrap(); }
         let kobj = out.join("ksyms.o");
         if newer(&ksyms, kobj.metadata().and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH)) {
-            let o = Command::new(&cc).args(["--target=x86_64-unknown-openbsd", "-c", "-o"]).arg(&kobj).arg(&ksyms).output().expect("C compiler");
+            let o = Command::new(&cc).args([target[0], "-c", "-o"]).arg(&kobj).arg(&ksyms).output().expect("C compiler");
             if !o.status.success() { panic!("ksyms.S: {}", String::from_utf8_lossy(&o.stderr)); }
         }
         // the objects go to the linker as a response file: there are

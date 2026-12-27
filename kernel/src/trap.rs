@@ -36,7 +36,7 @@ pub fn dispatch(frame: *mut TrapFrame) -> *mut TrapFrame {
     }
     // (what a device has to say is short, and somebody waits for it)
     crate::arch::smp::bkl_enter_for(crate::arch::smp::this().hurry || v == 33 || v == 44 || (0x90..=0xEF).contains(&v));
-    { let c = crate::arch::smp::this(); if c.bkl_depth == 1 { c.why = if v == 0x80 { crate::arch::smp::why_call(tf.rax) } else { crate::arch::smp::why_trap(v) }; } }
+    { let c = crate::arch::smp::this(); if c.bkl_depth == 1 { c.why = if v == 0x80 { crate::arch::smp::why_call(tf.nr()) } else { crate::arch::smp::why_trap(v) }; } }
     // a task killed from another CPU while it ran: no more kernel work for it
     if (v < 32 || v == 0x80) && tf.from_user() && proc::current_dead() { return finish(frame); }
     let bsp = crate::arch::smp::id() == 0;
@@ -94,7 +94,7 @@ pub fn dispatch(frame: *mut TrapFrame) -> *mut TrapFrame {
             } else if crate::kmod::give_up(&alloc::format!("{} (address {:#x})", EXC_NAMES[v as usize], cpu::read_cr2()), tf.rip) {
                 backtrace(tf.rbp);
                 tf.rip = crate::kmod::abandon as usize as u64;
-                tf.rsp = (tf.rsp & !15) - 8;
+                tf.rsp = (tf.rsp & !15) - crate::arch::idt::CALL_PUSH;
             } else {
                 kernel_fault(tf);
             }
@@ -201,8 +201,8 @@ pub fn paranoid(tf: &mut TrapFrame) {
         // The kernel sets no breakpoints and never single-steps: disarm
         // whatever is left (from the firmware) and go on
         1 => {
-            unsafe { core::arch::asm!("mov dr7, {0}", "mov dr6, {0}", in(reg) 0u64, options(nomem, nostack)); }
-            tf.rflags &= !(1 << 8);
+            cpu::disarm();
+            tf.step(false);
         }
         _ => kernel_fault(tf),
     }
@@ -212,16 +212,14 @@ fn kernel_fault(tf: &TrapFrame) -> ! {
     crate::arch::smp::halt_others();
     unsafe { crate::drivers::console::force_unlock(); }
     kprintln!("\n\x1b[41;97m KERNEL PANIC \x1b[0m CPU exception: {} (vector {})", EXC_NAMES[tf.vector as usize], tf.vector);
-    kprintln!("  RIP={:#018x} CS={:#x} RFLAGS={:#x} ERR={:#x}", tf.rip, tf.cs, tf.rflags, tf.error);
-    kprintln!("  RSP={:#018x} SS={:#x} CR2={:#018x} CR3={:#018x}", tf.rsp, tf.ss, cpu::read_cr2(), cpu::read_cr3());
-    kprintln!("  RAX={:#018x} RBX={:#018x} RCX={:#018x} RDX={:#018x}", tf.rax, tf.rbx, tf.rcx, tf.rdx);
-    kprintln!("  RSI={:#018x} RDI={:#018x} RBP={:#018x} R8 ={:#018x}", tf.rsi, tf.rdi, tf.rbp, tf.r8);
+    kprintln!("  at {:#018x}, error {:#x}, address {:#018x}, table {:#018x}", tf.rip, tf.error, cpu::read_cr2(), cpu::read_cr3());
+    kprintln!("  {}", tf.text());
     kprintln!("  current pid={}", proc::current_pid());
     let trace = backtrace(tf.rbp);
     let (name, code) = crate::drivers::bsod::stop_name(tf.vector);
     let detail = alloc::vec![
-        alloc::format!("{} at RIP {:#x}, CR2 {:#x}", EXC_NAMES[tf.vector as usize], tf.rip, cpu::read_cr2()),
-        alloc::format!("RAX {:x} RBX {:x} RCX {:x} RDX {:x}", tf.rax, tf.rbx, tf.rcx, tf.rdx),
+        alloc::format!("{} at {:#x}, address {:#x}", EXC_NAMES[tf.vector as usize], tf.rip, cpu::read_cr2()),
+        tf.text().chars().take(70).collect(),
         alloc::format!("pid {} - call trace {}", proc::current_pid(), trace),
     ];
     crate::drivers::bsod::show(name, code, [cpu::read_cr2(), tf.error, tf.rip, tf.vector], &detail);
@@ -233,7 +231,7 @@ pub fn backtrace(mut rbp: u64) -> alloc::string::String {
     kprintln!("  Call trace:");
     let mut short = alloc::string::String::new();
     for i in 0..16 {
-        if rbp < 0xffff_8000_0000_0000 || rbp & 7 != 0 { break; }
+        if rbp < crate::mm::paging::KERNEL_BASE || rbp & 7 != 0 { break; }
         let ret = unsafe { *((rbp + 8) as *const u64) };
         if ret == 0 { break; }
         match crate::kmod::image_of(ret) {
@@ -288,8 +286,7 @@ fn report_fault(tf: &TrapFrame, sig: u32, addr: u64, killed: bool) {
     });
     crate::klog!("{}[{}]: {} at rip={:#x}{} err={:#x} (signal {}{})", name, pid, EXC_NAMES[v as usize], tf.rip, extra, tf.error, sig, if killed { ", killed" } else { "" });
     if !bt.is_empty() { crate::klog!("{}[{}]: stack: {}", name, pid, bt.join(" < ")); }
-    crate::klog!("{}[{}]: rax={:x} rbx={:x} rcx={:x} rdx={:x} rsi={:x} rdi={:x} rbp={:x} rsp={:x} r8={:x} r9={:x} r10={:x} r11={:x} r12={:x} r13={:x} r14={:x} r15={:x}",
-        name, pid, tf.rax, tf.rbx, tf.rcx, tf.rdx, tf.rsi, tf.rdi, tf.rbp, tf.rsp, tf.r8, tf.r9, tf.r10, tf.r11, tf.r12, tf.r13, tf.r14, tf.r15);
+    crate::klog!("{}[{}]: {}", name, pid, tf.text());
     // what lies around a bad address: just past the end of a mapping, or nowhere near one
     if v == 14 {
         let addr = cpu::read_cr2();

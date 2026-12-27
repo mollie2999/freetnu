@@ -1,5 +1,9 @@
-//! PCI enumeration through the legacy configuration mechanism (0xCF8/0xCFC).
+//! PCI enumeration through the legacy configuration mechanism (0xCF8/0xCFC),
+//! or where there are no ports through memory.
+#[cfg(target_arch = "x86_64")]
 use crate::arch::cpu::{inl, outl};
+#[cfg(not(target_arch = "x86_64"))]
+use crate::arch::cpu::{mmio_read, mmio_write};
 use alloc::vec::Vec;
 use spin::Mutex;
 
@@ -12,14 +16,22 @@ pub struct PciDevice {
 
 pub static DEVICES: Mutex<Vec<PciDevice>> = Mutex::new(Vec::new());
 
+#[cfg(target_arch = "x86_64")]
 fn raw_read(bus: u8, dev: u8, func: u8, off: u8) -> u32 {
     let addr = 0x8000_0000u32 | (bus as u32) << 16 | (dev as u32) << 11 | (func as u32) << 8 | (off as u32 & 0xFC);
     unsafe { outl(0xCF8, addr); inl(0xCFC) }
 }
+#[cfg(target_arch = "x86_64")]
 fn raw_write(bus: u8, dev: u8, func: u8, off: u8, v: u32) {
     let addr = 0x8000_0000u32 | (bus as u32) << 16 | (dev as u32) << 11 | (func as u32) << 8 | (off as u32 & 0xFC);
     unsafe { outl(0xCF8, addr); outl(0xCFC, v) }
 }
+
+/// (without a PC's ports all of them are in memory)
+#[cfg(not(target_arch = "x86_64"))]
+fn raw_read(bus: u8, dev: u8, func: u8, off: u8) -> u32 { ecam(bus, dev, func).map_or(!0, |p| unsafe { mmio_read(crate::mm::phys_to_virt(p + (off & 0xFC) as u64) as *const u32) }) }
+#[cfg(not(target_arch = "x86_64"))]
+fn raw_write(bus: u8, dev: u8, func: u8, off: u8, v: u32) { if let Some(p) = ecam(bus, dev, func) { unsafe { mmio_write(crate::mm::phys_to_virt(p + (off & 0xFC) as u64) as *mut u32, v) } } }
 
 pub fn read32(bus: u8, dev: u8, func: u8, off: u8) -> u32 {
     if let Some(m) = masked(bus, dev, func, off) {
@@ -55,6 +67,8 @@ fn find_ecam() -> Option<(u64, u8, u8)> {
     for e in (44..len.saturating_sub(15)).step_by(16) {
         let (base, segment, first, last) = (n(e, 8), n(e + 8, 2), n(e + 10, 1) as u8, n(e + 11, 1) as u8);
         if base == 0 || segment != 0 || first != 0 { continue; }
+        #[cfg(not(target_arch = "x86_64"))]
+        return Some((base, first, last));
         // it must show the same device as the ports do
         crate::mm::paging::map_phys(base, 4096, true);
         let v = unsafe { core::ptr::read_volatile(crate::mm::phys_to_virt(base) as *const u32) };

@@ -283,3 +283,5 @@ pub fn tls_desc(base: u32, limit: u32, flags: u32) -> Option<u64> {
     if d != 0 && ((flags >> 1) & 3 > 1 || flags & 32 != 0) { return None; }
     Some(d)
 }
+/// (programs set it through arch_prctl: the kernel knows it already)
+pub fn thread_pointer() -> Option<u64> { None }

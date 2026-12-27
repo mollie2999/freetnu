@@ -44,7 +44,7 @@ impl Watch {
     /// Every few thousand rounds of waiting; `owner` is what the lock says
     /// (processor + 1, 0: free just now).
     pub fn look(&mut self, owner: u32) {
-        let now = unsafe { core::arch::x86_64::_rdtsc() };
+        let now = crate::arch::cpu::rdtsc();
         let turn = if owner == 0 { 0 } else { smp::cpu(owner as usize - 1).bkl_turn.load(Relaxed) };
         if owner == 0 || owner != self.owner || turn != self.turn {
             *self = Watch { owner, turn, last: now, spent: 0, asked: 0 };
@@ -133,8 +133,8 @@ pub fn nmi(tf: &mut TrapFrame) -> bool {
     if may && crate::kmod::with_image(tf.rip, |p| p.is_some()) {
         ENDED.store(c.current.load(Relaxed), Relaxed);
         tf.rip = leave as *const () as u64;
-        tf.rsp = (tf.rsp - 512 & !15) - 8;
-        tf.rflags &= !(1 << 10);
+        tf.rsp = (tf.rsp - 512 & !15) - crate::arch::idt::CALL_PUSH;
+        tf.plain();
         STATE.store(IDLE, Release);
     } else {
         STATE.store(REPORTED, Release);

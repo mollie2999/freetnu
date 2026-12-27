@@ -2,7 +2,7 @@
 
 # FreeTNU
 
-**A Unix-like operating system for x86_64, written from scratch in Rust.**
+**A Unix-like operating system for x86_64 and 64-bit ARM, written from scratch in Rust.**
 
 Its own kernel speaks the Linux system call ABI, so unmodified Linux programs
 run on it, from `bash` and `curl` to KDE Plasma 6 and Firefox.
@@ -11,7 +11,7 @@ run on it, from `bash` and `curl` to KDE Plasma 6 and Firefox.
 [![Latest release](https://img.shields.io/github/v/release/tnuproject/freetnu?sort=semver)](https://github.com/tnuproject/freetnu/releases)
 [![License: BSD-2-Clause](https://img.shields.io/badge/license-BSD--2--Clause-blue.svg)](LICENSE)
 ![Rust](https://img.shields.io/badge/kernel-Rust%20no__std-orange)
-![Arch](https://img.shields.io/badge/arch-x86__64-lightgrey)
+![Arch](https://img.shields.io/badge/arch-x86__64%20%7C%20aarch64-lightgrey)
 
 [Website](https://tnuproject.github.io/freetnu/) ·
 [Documentation](https://tnuproject.github.io/freetnu/docs/) ·
@@ -54,7 +54,9 @@ run on it, from `bash` and `curl` to KDE Plasma 6 and Firefox.
    | `server` | minimal + OpenSSH (sshd on at boot), nginx, rsync, tmux, htop, git, cron… | ~120 MB |
    | `kde-desktop` | minimal + KDE Plasma on Wayland, SDDM, Firefox, PipeWire, graphical installer | ~1 GB |
 
-   They are hybrid BIOS/UEFI images.
+   They are hybrid BIOS/UEFI images. For 64-bit ARM (new, UEFI only) there are
+   `minimal` and `server`, `FreeTNU-<version>-aarch64-<edition>.iso`: see
+   [FreeTNU on ARM](docs/arm64.md).
 2. **Write it to a USB stick.** On macOS use `/dev/rdiskN` (find it with
    `diskutil list`). Turn Secure Boot off in the firmware.
    ```bash
@@ -103,7 +105,7 @@ run on it, from `bash` and `curl` to KDE Plasma 6 and Firefox.
 
 | Area | Supported |
 |---|---|
-| **CPU** | x86_64 with SSE2. AVX/AVX-512 state is saved with XSAVE. SMP: every CPU runs user programs (the kernel itself is serialized by one lock). |
+| **CPU** | x86_64 with SSE2. AVX/AVX-512 state is saved with XSAVE. SMP: every CPU runs user programs (the kernel itself is serialized by one lock). 64-bit ARM with UEFI and ACPI: tried in virtual machines only, no graphics drivers and no desktop yet ([what works](docs/arm64.md)). |
 | **Firmware** | BIOS and UEFI (Limine). ACPI: poweroff, reboot, AML namespace, EC queries. |
 | **Graphics** | Native resolution through the firmware framebuffer, drawn by the CPU (Mesa llvmpipe/lavapipe). The kde-desktop edition also has the Intel (i915), Radeon and AMDGPU kernel drivers, from OpenBSD's port of Linux's: they are **new and not tested on real hardware yet**. If one hangs, or nobody logs in after its first start, the next boot leaves it off; *Safe graphics* in the boot menu does too. For NVIDIA GPUs from Turing (GTX 16, RTX 20) on there are NVIDIA's open kernel modules, installed by invidio together with NVIDIA's libraries: they load and look for the card in a simulation, and have **never run on a real one**; drawing on the laptop's panel through them (PRIME) is not there yet. See [invidio](https://github.com/tnuproject/invidio). |
 | **Backlight** | Intel PCH PWM (LCD) and eDP AUX DPCD (OLED). ACPI `_BCM` and brightness hotkeys. |
@@ -118,7 +120,7 @@ run on it, from `bash` and `curl` to KDE Plasma 6 and Firefox.
 | **Input** | PS/2 keyboard and mouse, USB HID, I2C HID touchpads (Windows Precision → Linux multitouch). All FreeBSD console keymaps (`keymap=`, chosen in the installer). |
 | **Wi-Fi** | OpenBSD's drivers: Intel (iwx, iwm, iwn, wpi…), Realtek (rtwn, urtwn…), Atheros (athn, ath), Ralink and MediaTek (ral, run, mwx), Broadcom (bwfm) and more, PCI and USB. WPA2 and WPA3 (which cards: below). Only Intel AX201 has been used on a real computer so far. Not covered: recent Realtek chips (rtw88/rtw89), ath10k and later. |
 | **Ethernet** | All PCI Ethernet drivers of OpenBSD (Intel, Realtek, Broadcom, Marvell, Aquantia…), 30 USB adapters' drivers, virtio-net. |
-| **Virtual machines** | KVM/QEMU guests with VirtIO devices only: virtio-blk, virtio-scsi, virtio-net, virtio-rng, on the VirtIO 1.x and the legacy PCI transport ([details and limits](docs/virtual-machines.md)). |
+| **Virtual machines** | KVM/QEMU guests with VirtIO devices only: virtio-blk, virtio-scsi, virtio-net, virtio-rng, virtio-gpu (2D), on the VirtIO 1.x and the legacy PCI transport ([details and limits](docs/virtual-machines.md)). |
 | **Audio** | Intel HD Audio (Realtek/Conexant/… codecs, speaker/headphone jack switching, analog microphone and line-in capture), exposed through ALSA (`/dev/snd/*`). Digital microphones behind Intel's audio DSP: see **Sound**. |
 | **Laptop** | Batteries and AC (`/sys/class/power_supply`), charge limit, `platform_profile`, lid switch, power and sleep buttons, ASUS WMI hotkeys, keyboard backlight (`/sys/class/leds`). |
 | **Power** | Suspend-to-idle (`/sys/power/state`, Sleep in Plasma): tasks frozen, panel off, idle CPUs without a tick; wakes on a key, the touchpad, the power button or the lid. Intel HWP frequency scaling with energy/performance preferences (`/sys/devices/system/cpu/cpufreq`); Power-saver / Balanced / Performance profiles in Plasma (power-profiles-daemon API). S3 where the firmware has it. |
@@ -138,7 +140,7 @@ flowchart TB
         Base["FreeTNU base: bootd (PID 1) · tsh · coreutils · tpkg · tnu-update<br/>wifi · sysinstall · tnu-logind · tnu-nmd · tnu-upowerd · invidio"]
     end
     subgraph Kernel["FreeTNU kernel (Rust, no_std)"]
-        Sys["Linux x86_64 syscall layer"]
+        Sys["Linux syscall layer (x86_64, aarch64)"]
         Core["Scheduler · VM (COW, mmap, shm) · signals · futex · epoll · IPC"]
         FS["VFS · page cache · ext3/ext4 root · FAT/ext volumes · procfs/sysfs/devfs"]
         Net["TCP/IP (BSD-style) · net80211 WLAN · Unix sockets"]
@@ -213,6 +215,7 @@ sudo mount -t vfat -o uid=1000 /dev/sdb1 /mnt   # manual mount (FAT read-write, 
 - [Root filesystem](docs/rootfs.md): the on-disk ext3/ext4 root, journaling, page cache, xattrs/ACLs, crash safety
 - [OTA updates and releases](docs/ota.md): bundles, signing, the release workflow
 - [Mail](docs/mail.md): local delivery, SMTP and IMAP
+- [64-bit ARM](docs/arm64.md): virtual machines on a Mac, which computers, what is missing
 - [Virtual machines](docs/virtual-machines.md): VirtIO devices, a QEMU/libvirt machine without emulated hardware, limits
 - [Testing with QEMU](docs/testing.md): scripted VM tests (`tools/qemu_script.py`)
 - [maketnu](https://github.com/tnuproject/maketnu): make a distribution of your own from FreeTNU
@@ -223,7 +226,7 @@ sudo mount -t vfat -o uid=1000 /dev/sdb1 /mnt   # manual mount (FAT read-write, 
 Requirements (macOS/Homebrew or Linux):
 
 - Rust stable with the `x86_64-unknown-none` target
-- `qemu`, `xorriso`, `python3`, `git`, `make`
+- `qemu`, `xorriso`, `python3`, `git`, `make`, and `clang` (18 or later) for the C drivers
 - `zig`, used as a cross C compiler for a few helper tools
 
 ```bash
@@ -234,12 +237,13 @@ make iso            # minimal edition -> build/FreeTNU-<version>-x86_64-minimal.
 make iso-server     # server edition
 make iso-desktop    # kde-desktop edition (Plasma, SDDM, Firefox; the root is gzip-compressed)
 make isos           # all three (build/freetnu.iso links to the last one built)
+make iso-arm        # 64-bit ARM (docs/arm64.md has what it needs)
 make run            # QEMU, BIOS, serial console on stdio
 make run-uefi       # QEMU, UEFI (OVMF)
 ```
 
 Releases are built by GitHub Actions from every `vX.Y.Z` tag. Each release
-contains the three ISOs and a signed OTA bundle (see [docs/ota.md](docs/ota.md)).
+contains the three ISOs for PCs, two for ARM, and signed OTA bundles (see [docs/ota.md](docs/ota.md)).
 
 ### Repository layout
 
@@ -283,6 +287,9 @@ are still simpler than Linux's:
 - **Containers.** Podman runs, pulls and builds containers, for the administrator
   and for ordinary users, with limits of memory, processors, processes and disk
   traffic. Docker works for the administrator; Kubernetes has not been tried.
+- **64-bit ARM** has run in virtual machines only. Devices that are not on PCI have
+  no driver: a Raspberry Pi has no USB and no network, a laptop with a Snapdragon
+  processor no keyboard. There is no desktop for it yet.
 - **Untested hardware paths.** These are tested in QEMU and only partly on the
   reference laptop: HDA codecs other than QEMU's, touchpads, and other vendors'
   ACPI quirks. Please report problems with the file that `sudo tnu-report`
