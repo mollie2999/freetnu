@@ -76,7 +76,8 @@ fn boot_files(c: &Config, d: &Disk) -> Result<Boot, String> {
         tree.add_copy(to, from)
     };
     add(&mut tree, "boot/freetnu", "/boot/freetnu")?;
-    add(&mut tree, "EFI/BOOT/BOOTX64.EFI", &format!("{}/BOOTX64.EFI", LIMINE))?;
+    let loader = if crate::config::PC { "BOOTX64.EFI" } else { "BOOTAA64.EFI" };
+    add(&mut tree, &format!("EFI/BOOT/{}", loader), &format!("{}/{}", LIMINE, loader))?;
     // for the few 64-bit PCs whose firmware is 32-bit
     if fs::exists(&format!("{}/BOOTIA32.EFI", LIMINE)) { add(&mut tree, "EFI/BOOT/BOOTIA32.EFI", &format!("{}/BOOTIA32.EFI", LIMINE))?; }
     if c.bios {

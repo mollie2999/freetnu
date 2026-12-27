@@ -9,8 +9,8 @@
 import glob, gzip, hashlib, io, os, re, shutil, subprocess, sys, tarfile, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-# FREETNU_ARCH=aarch64: for 64-bit ARM (the base system only: universev2 has
-# no packages for it yet)
+# FREETNU_ARCH=aarch64: for 64-bit ARM (minimal and server: universev2 has no
+# desktop for it yet)
 ARCH = os.environ.get("FREETNU_ARCH", "x86_64")
 PC = ARCH == "x86_64"
 SUFFIX = "" if PC else "-" + ARCH
@@ -588,8 +588,6 @@ def main():
     else:
         for f in ("services/35-invidio.service", "scripts/invidio.sh"): os.remove(f"{STAGE}/etc/bootd/{f}")
     install("sndtest", f"{STAGE}/usr/bin/sndtest")
-    # a package elsewhere; where there are none yet it is how one gets programs
-    if not PC: install("tuxjail", f"{STAGE}/usr/bin/tuxjail")
     install("tnufw", f"{STAGE}/usr/sbin/tnufw")
     install("sysinstall", f"{STAGE}/usr/sbin/sysinstall")
     install("tnu-setup", f"{STAGE}/usr/sbin/tnu-setup")
@@ -632,6 +630,12 @@ def main():
     os.makedirs(f"{STAGE}/etc/tpkg/keys", exist_ok=True)
     pub = os.path.join(UNIVERSE, "keys/universev2.pub")
     if os.path.exists(pub): shutil.copyfile(pub, f"{STAGE}/etc/tpkg/keys/universev2.pub")
+    if not PC:
+        # the packages for this processor
+        p = f"{STAGE}/etc/tpkg/sources.list"
+        t = open(p).read(); line = "https://github.com/tnuproject/universev2 stable\n"
+        assert line in t
+        open(p, "w").write(t.replace(line, line.replace(" stable", " stable" + SUFFIX)))
     stamp_version()
     open(f"{STAGE}/usr/share/freetnu/ota-edition", "w").write(f"{EDITION} {VERSION}\n")
     # what /etc looks like before anybody changes it (tnu-update.rs, ETC_SUMS)

@@ -12,7 +12,7 @@ KERNEL    := kernel/target/x86_64-unknown-none/release/freetnu
 QEMU_ARGS := -M q35 -m $(QEMU_MEM) -cdrom $(ISO) -serial stdio -no-reboot \
              -device qemu-xhci -device usb-kbd
 
-.PHONY: all kernel kmods userland rootfs iso iso-server iso-desktop isos release universe run run-uefi run-headless clean limine check-man
+.PHONY: all kernel kmods userland rootfs iso iso-server iso-desktop iso-arm isos release universe run run-uefi run-headless clean limine check-man
 
 all: iso
 
@@ -44,6 +44,14 @@ iso-server:
 # KDE Plasma (Wayland), SDDM, PipeWire and the base applications preinstalled
 iso-desktop:
 	$(MAKE) iso EDITION=kde-desktop
+
+# 64-bit ARM (UEFI) -> build/FreeTNU-<ver>-aarch64-<edition>.iso; needs rustup's
+# rust-src and the target aarch64-unknown-none
+iso-arm: third_party/limine/limine
+	tools/karm.sh
+	cd userland && cargo build --release --target aarch64-unknown-none
+	FREETNU_ARCH=aarch64 FREETNU_EDITION=$(EDITION) python3 tools/build_rootfs.py
+	FREETNU_ARCH=aarch64 tools/mkiso.sh
 
 # all three editions (the release set)
 isos:

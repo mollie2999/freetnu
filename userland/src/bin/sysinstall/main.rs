@@ -111,7 +111,7 @@ fn auto(args: &[String]) -> i32 {
     if let Some(v) = get("--hostname") { c.hostname = v; }
     if let Some(v) = get("--keymap") { c.keymap = v; }
     if let Some(v) = get("--timezone") { c.timezone = v; }
-    c.bios = !has("--uefi-only");
+    c.bios = config::PC && !has("--uefi-only");
     c.repo = has("--offline-repo");
     c.src = has("--src");
     // this form never had a firewall: scripts that use it expect open ports

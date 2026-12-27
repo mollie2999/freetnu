@@ -5,6 +5,9 @@ use tnu::setup::{self, Kind};
 use tnu::{fs, net, sys, users};
 use crate::locale;
 
+/// An ordinary PC, which may have a BIOS? The others start with UEFI only.
+pub const PC: bool = cfg!(target_arch = "x86_64");
+
 #[derive(Clone)]
 pub struct Config {
     /// a device, or `preview`: only the configuration, written to /mnt/target
@@ -59,7 +62,7 @@ pub fn has_firewall() -> bool { tnu::process::find_in_path("tnufw").is_some() }
 impl Config {
     pub fn new() -> Config {
         Config {
-            disk: String::new(), bios: true, passphrase: String::new(), keymap: sys::get_keymap(), xkb_layout: String::new(), xkb_variant: String::new(), xkb_options: String::new(),
+            disk: String::new(), bios: PC, passphrase: String::new(), keymap: sys::get_keymap(), xkb_layout: String::new(), xkb_variant: String::new(), xkb_options: String::new(),
             lang: String::from("en_US.UTF-8"), timezone: String::from("UTC"), hostname: String::from("freetnu"),
             user: String::new(), fullname: String::new(), user_password: String::new(), no_password: false, admin: true, root_password: String::new(), autologin: false,
             profile: String::from("keep"), roles: None, apps: Vec::new(),
@@ -89,7 +92,7 @@ pub fn parse(text: &str) -> Result<Config, String> {
         if v.is_empty() && !may_be_empty { return Err(bad(format!("{} is empty", k))); }
         match k {
             "disk" => c.disk = s,
-            "boot" => c.bios = match v { "both" => true, "uefi" => false, _ => return Err(bad(format!("boot={}: must be both or uefi", v))) },
+            "boot" => c.bios = match v { "both" => PC, "uefi" => false, _ => return Err(bad(format!("boot={}: must be both or uefi", v))) },
             "encrypt_password" => c.passphrase = s,
             "keymap" => c.keymap = s,
             "xkb_layout" => c.xkb_layout = s,

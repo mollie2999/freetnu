@@ -16,6 +16,9 @@ tnu-update downloads `<Server>/<channel>.manifest` (Server defaults to
 https://github.com/tnuproject/freetnu/releases/latest/download), checks the
 signature against /etc/tnu-update/keys/*.pub, then fetches the bundle.
 
+FREETNU_ARCH=aarch64 does the same for 64-bit ARM in build/release-aarch64/:
+FreeTNU-<ver>-aarch64-*.iso, freetnu-<ver>-aarch64*.tnuup, <channel>-aarch64*.manifest.
+
 The signing key is the hex seed in $FREETNU_OTA_KEY, or keys/freetnu-ota.key.
 """
 import argparse, glob, gzip, hashlib, io, os, shutil, sys, tarfile, time
@@ -26,10 +29,11 @@ import build_rootfs as br  # noqa: E402
 import ed25519  # noqa: E402
 
 STAGE = br.STAGE
-KERNEL = os.path.join(ROOT, "kernel/target/x86_64-unknown-none/release/freetnu")
-INITRD = os.path.join(ROOT, "build/initrd.tar")
+ARCH, S = br.ARCH, br.SUFFIX
+KERNEL = os.path.join(ROOT, f"kernel/target/{ARCH}-unknown-none{'' if br.PC else '-softfloat'}/release/freetnu")
+INITRD = br.OUT
 ISO = os.path.join(ROOT, "build/freetnu.iso")
-OUT = os.path.join(ROOT, "build/release")
+OUT = os.path.join(ROOT, "build/release" + S)
 
 # Never shipped by an update: user data, machine state and configs the
 # administrator owns (accounts, host name, network, sudoers, sources).
@@ -62,7 +66,7 @@ def owned():
 # aside right after `make iso EDITION=...` with `mkota.py --overlay`, before the
 # next edition replaces build/rootfs; the kernel and the recovery image are the
 # same for all.
-OVERLAYS = os.path.join(ROOT, "build/ota-overlay")
+OVERLAYS = os.path.join(ROOT, "build/ota-overlay" + S)
 
 
 def save_overlay():
@@ -103,7 +107,7 @@ def build_bundle(version, codename, notes, overlay=None):
             ti = tarfile.TarInfo(name); ti.size = len(data); ti.mode = mode; ti.mtime = now
             t.addfile(ti, io.BytesIO(data))
         manifest = (f"Version: {version}\nCodename: {codename}\nReleased: {time.strftime('%Y-%m-%d', time.gmtime(now))}\n"
-                    f"Notes: {notes}\n").encode()
+                    f"Architecture: {ARCH}\nNotes: {notes}\n").encode()
         add_bytes("UPDATE/manifest", manifest)
         add_bytes("UPDATE/post-update", b"/usr/sbin/tnu-update migrate\n", 0o755)
 
@@ -131,7 +135,7 @@ def main():
     ap.add_argument("--overlay", action="store_true", help="put the staged edition's system files aside for its own bundle")
     a = ap.parse_args()
     if a.overlay: return save_overlay()
-    for f in (KERNEL, INITRD, ISO, os.path.join(STAGE, "etc/os-release")):
+    for f in (KERNEL, INITRD, os.path.join(STAGE, "etc/os-release")):
         if not os.path.exists(f): sys.exit(f"mkota: {f} is missing: run 'make iso' first")
     osr = os_release()
     version = osr["VERSION_ID"]
@@ -142,10 +146,11 @@ def main():
 
     # every edition built (make isos): FreeTNU-<version>-x86_64-<edition>.iso;
     # the OTA bundle carries the base system (the minimal edition's root)
-    isos = sorted(glob.glob(os.path.join(ROOT, f"build/FreeTNU-{version}-x86_64-*.iso")))
-    if not isos: isos = [os.path.realpath(ISO)]
+    isos = sorted(glob.glob(os.path.join(ROOT, f"build/FreeTNU-{version}-{ARCH}-*.iso")))
+    if not isos and br.PC and os.path.exists(ISO): isos = [os.path.realpath(ISO)]
+    if not isos: sys.exit("mkota: there is no ISO: run 'make iso' first")
     for p in isos: shutil.copyfile(p, os.path.join(OUT, os.path.basename(p)))
-    iso = f"FreeTNU-{version}-x86_64-minimal.iso"
+    iso = f"FreeTNU-{version}-{ARCH}-minimal.iso"
     if not os.path.exists(os.path.join(OUT, iso)): iso = os.path.basename(isos[0])
     seed = signing_seed()
     if seed:
@@ -159,13 +164,13 @@ def main():
         print("warning: no signing key: the manifest is unsigned and tnu-update will refuse it online")
 
     def publish(variant, overlay):
-        tail = f"-{variant}" if variant else ""
+        tail = S + (f"-{variant}" if variant else "")
         data = build_bundle(version, codename, notes, overlay)
         bundle, channel = f"freetnu-{version}{tail}.tnuup", f"{a.channel}{tail}"
         open(os.path.join(OUT, bundle), "wb").write(data)
         digest = hashlib.sha256(data).hexdigest()
         open(os.path.join(OUT, bundle + ".sha256"), "w").write(f"{digest}  {bundle}\n")
-        own = f"FreeTNU-{version}-x86_64-{variant}.iso"
+        own = f"FreeTNU-{version}-{ARCH}-{variant}.iso"
         manifest = (f"Version: {version}\nCodename: {codename}\nReleased: {time.strftime('%Y-%m-%d', time.gmtime())}\n"
                     f"Channel: {a.channel}\nBuild: {osr.get('BUILD_ID', '')}\n" + (f"Variant: {variant}\n" if variant else "") +
                     f"Bundle: {bundle}\nSize: {len(data)}\nSHA256: {digest}\nISO: {own if variant else iso}\nNotes: {notes}\n").encode()
@@ -180,9 +185,9 @@ def main():
     for o in sorted(glob.glob(os.path.join(OVERLAYS, f"{version}-*.tar"))):
         publish(os.path.basename(o)[len(version) + 1:-4], o)
 
-    with open(os.path.join(OUT, "SHA256SUMS"), "w") as f:
+    with open(os.path.join(OUT, "SHA256SUMS" + S), "w") as f:
         for n in sorted(os.listdir(OUT)):
-            if n != "SHA256SUMS":
+            if n != "SHA256SUMS" + S:
                 f.write(f"{hashlib.sha256(open(os.path.join(OUT, n), 'rb').read()).hexdigest()}  {n}\n")
     for n in sorted(os.listdir(OUT)):
         print(f"  {n:40} {os.path.getsize(os.path.join(OUT, n)) // 1024:>8} KiB")

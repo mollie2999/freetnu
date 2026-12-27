@@ -76,7 +76,7 @@ impl Ui {
     fn pages(&self) -> Vec<Page> {
         use Page::*;
         let mut v = vec![Welcome, Profile, Language, Keyboard, Disk];
-        if !self.c.preview() { v.extend([Boot, Encrypt]); }
+        if !self.c.preview() { if config::PC { v.push(Boot); } v.push(Encrypt); }
         v.extend([Network, Hostname, Zone, User, Root]);
         match self.c.profile.as_str() { "server" => v.extend([Ssh, Roles]), "desktop" => { v.push(Apps); if self.graphics_rows().len() > 1 { v.push(Graphics); } } _ => v.push(Ssh) }
         if config::has_firewall() { v.push(Firewall); }
@@ -553,7 +553,7 @@ impl Ui {
         let mut v: Vec<(Option<Page>, &str, String)> = vec![
             (None, "Install now", String::new()),
             (Some(Page::Disk), "Disk", if c.preview() { String::from("preview in /mnt/target") } else { format!("{}, WILL BE ERASED", c.disk) }),
-            (Some(if c.preview() { Page::Summary } else { Page::Boot }), "Boot", String::from(if c.bios { "UEFI and BIOS" } else { "UEFI" })),
+            (Some(if c.preview() || !config::PC { Page::Summary } else { Page::Boot }), "Boot", String::from(if c.bios { "UEFI and BIOS" } else { "UEFI" })),
             (Some(if c.preview() { Page::Summary } else { Page::Encrypt }), "Encryption", String::from(if c.passphrase.is_empty() { "none" } else { "LUKS2, with a passphrase" })),
             (Some(Page::Profile), "System", t.want.profile.clone()),
             (Some(Page::Language), "Language", c.lang.clone()),
