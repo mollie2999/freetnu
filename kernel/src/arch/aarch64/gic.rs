@@ -6,7 +6,7 @@
 use super::cpu::{mb, sysreg};
 use super::tables;
 use crate::arch::smp::MAX_CPUS;
-use core::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering::Relaxed};
 use spin::{Mutex, Once};
 
 struct Gic {
@@ -30,6 +30,8 @@ static BIT: [AtomicU8; MAX_CPUS] = [const { AtomicU8::new(0) }; MAX_CPUS];
 static MINE: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 /// Messages that were given out.
 static GIVEN: Mutex<alloc::vec::Vec<(u8, u32)>> = Mutex::new(alloc::vec::Vec::new());
+/// Messages come through the translation service.
+static ITS: AtomicBool = AtomicBool::new(false);
 const NOTHING: u32 = 1023;
 
 fn rd(a: u64) -> u32 { unsafe { core::ptr::read_volatile(a as *const u32) } }
@@ -82,8 +84,22 @@ pub fn init() -> bool {
     TIMER.store(tables::timer_irq(), Relaxed);
     GIC.call_once(|| Gic { v3, dist, cpu, redist, lines, frame });
     init_cpu();
-    crate::klog!("gic: version {}, {} interrupts{}", if v3 { 3 } else { 2 }, lines, match frame { Some((_, f, n)) => alloc::format!(", messages from devices as {}-{}", f, f + n - 1), None => alloc::string::String::new() });
+    let text = match frame {
+        Some((_, f, n)) => alloc::format!(", messages from devices as {}-{}", f, f + n - 1),
+        None if messages(&m) => alloc::string::String::from(", messages from devices through its translation service"),
+        None => alloc::string::String::new(),
+    };
+    crate::klog!("gic: version {}, {} interrupts{}", if v3 { 3 } else { 2 }, lines, text);
     true
+}
+
+/// The translation service, for the first processor.
+fn messages(m: &tables::Madt) -> bool {
+    let mine = MINE[crate::arch::smp::id()].load(Relaxed);
+    if mine == 0 || m.its.is_empty() { return false; }
+    let on = super::its::init(mine, mine - crate::mm::hhdm());
+    ITS.store(on, Relaxed);
+    on
 }
 
 /// Every processor: its own part of the controller.
@@ -153,8 +169,9 @@ pub fn route(n: u32, vector: u8, level: bool) -> bool {
     true
 }
 
-/// A message for `vector`: what a device writes where.
-pub fn message(vector: u8) -> Option<(u64, u32)> {
+/// A message for `vector` from PCI function `rid`: what it writes where.
+pub fn message(vector: u8, rid: u32) -> Option<(u64, u32)> {
+    if ITS.load(Relaxed) { return super::its::message(vector, rid); }
     let (at, first, n) = GIC.get()?.frame?;
     let mut given = GIVEN.lock();
     let irq = match given.iter().find(|g| g.0 == vector) {
@@ -164,7 +181,7 @@ pub fn message(vector: u8) -> Option<(u64, u32)> {
     route(irq, vector, false).then_some((at + 0x40, irq))
 }
 /// Can devices send messages here?
-pub fn has_messages() -> bool { GIC.get().is_some_and(|g| g.frame.is_some()) }
+pub fn has_messages() -> bool { ITS.load(Relaxed) || GIC.get().is_some_and(|g| g.frame.is_some()) }
 
 /// An interrupt has come: which vector. None: it was nothing after all.
 pub fn take() -> Option<u64> {
@@ -177,8 +194,9 @@ pub fn take() -> Option<u64> {
     if n == TIMER.load(Relaxed) { super::lapic::timer_came(); return Some(32); }
     match n {
         0..=2 => Some(0xF0 + n as u64),
+        super::its::FIRST.. if n - super::its::FIRST < 256 => Some((n - super::its::FIRST) as u64),
         32..=1019 if VECTORS[n as usize].load(Relaxed) != 0 => Some(VECTORS[n as usize].load(Relaxed) as u64),
-        _ => { if n >= 16 { switch(n, false); crate::klog!("gic: interrupt {} is nobody's: off", n); } done(); None }
+        _ => { if (16..1020).contains(&n) { switch(n, false); crate::klog!("gic: interrupt {} is nobody's: off", n); } done(); None }
     }
 }
 

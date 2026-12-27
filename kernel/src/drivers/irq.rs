@@ -109,10 +109,13 @@ fn msix_mask_entry(table: u64, entry: u64, masked: bool) {
     unsafe { core::ptr::write_volatile((table + entry * 16 + 12) as *mut u32, masked as u32); }
 }
 
+/// The number that a function signs its messages with.
+fn rid(d: &PciDevice) -> u32 { (d.bus as u32) << 8 | (d.dev as u32) << 3 | d.func as u32 }
+
 /// MSI-X: program table entry `entry` for `vector`. The first entry set up
 /// for a function masks all the others and turns MSI-X on.
 fn setup_msix(d: &PciDevice, cap: u8, entry: u16, vector: u8, first: bool) -> bool {
-    let Some((at, what)) = crate::arch::cpu::message(vector) else { return false };
+    let Some((at, what)) = crate::arch::cpu::message(vector, rid(d)) else { return false };
     let Some((table, size)) = msix_table(d, cap) else { return false };
     if entry as u64 >= size { return false; }
     // function mask on while the table is written
@@ -250,7 +253,7 @@ pub fn establish_msi(d: &PciDevice, name: &'static str, handler: Handler, arg: u
     let vector = slot(&mut lines, Line { name, dev: *d, cap, kind: Kind::Msi, handler, arg, off: false, free: false })?;
     let ctrl = pci::read32(d.bus, d.dev, d.func, cap) >> 16;
     let is64 = ctrl & (1 << 7) != 0;
-    let Some((at, what)) = crate::arch::cpu::message(vector).filter(|m| is64 || m.0 >> 32 == 0) else {
+    let Some((at, what)) = crate::arch::cpu::message(vector, rid(d)).filter(|m| is64 || m.0 >> 32 == 0) else {
         lines[(vector - FIRST) as usize].free = true;
         return None;
     };

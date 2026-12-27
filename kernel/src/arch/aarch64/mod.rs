@@ -9,6 +9,7 @@ pub mod fpu;
 pub mod gdt;
 pub mod gic;
 pub mod idt;
+pub mod its;
 pub mod lapic;
 pub mod nr;
 pub mod pic;

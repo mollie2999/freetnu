@@ -328,5 +328,5 @@ pub fn has_aes() -> bool { false }
         _ => asm!("dmb oshst", "str {}, [{}]", in(reg) w, in(reg) at, options(nostack, preserves_flags)),
     }
 }
-/// The message with which a device raises `vector` here: where, and what.
-pub fn message(vector: u8) -> Option<(u64, u32)> { super::gic::message(vector) }
+/// The message with which PCI function `rid` raises `vector`: where, and what.
+pub fn message(vector: u8, rid: u32) -> Option<(u64, u32)> { super::gic::message(vector, rid) }

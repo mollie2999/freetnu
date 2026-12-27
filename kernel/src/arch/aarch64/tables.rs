@@ -24,8 +24,8 @@ pub struct Madt {
     pub redist: Vec<(u64, u64)>,
     /// frames that turn a write into an interrupt (GICv2m): where, first, how many
     pub frames: Vec<(u64, u32, u32)>,
-    /// interrupt translation services (GICv3)
-    pub its: Vec<u64>,
+    /// interrupt translation services (GICv3): number, where
+    pub its: Vec<(u32, u64)>,
 }
 
 pub fn madt() -> Option<Madt> {
@@ -48,12 +48,38 @@ pub fn madt() -> Option<Madt> {
                 m.frames.push((base, first, n));
             }
             0x0E => m.redist.push((u64at(e, 4), u32at(e, 12) as u64)),
-            0x0F => m.its.push(u64at(e, 8)),
+            0x0F => m.its.push((u32at(e, 4), u64at(e, 8))),
             _ => {}
         }
         at += t[at + 1] as usize;
     }
     (m.dist != 0).then_some(m)
+}
+
+/// What a PCI function is called at the interrupt translation service, and at
+/// which one (IORT: from the bridge, maybe through a memory unit, to it).
+/// Without the table the names are the same.
+pub fn translate(rid: u32) -> (Option<u32>, u32) {
+    let Some(t) = find(b"IORT") else { return (None, rid) };
+    let node = |at: usize| t.get(at..at + 16).map(|n| (n[0], u16at(n, 1) as usize, u32at(n, 8) as usize, u32at(n, 12) as usize));
+    let mut at = u32at(t, 40) as usize;
+    for _ in 0..u32at(t, 36) {
+        let Some((kind, len, _, _)) = node(at) else { break };
+        if len < 16 { break; }
+        // the bridge of the first group of buses
+        if kind == 2 && u32at(t, at + 28) == 0 {
+            let (mut here, mut id) = (at, rid);
+            for _ in 0..4 {
+                let Some((_, _, n, maps)) = node(here) else { break };
+                let hit = (0..n).map(|i| here + maps + i * 20).find(|&m| u32at(t, m + 16) & 1 == 0 && id >= u32at(t, m) && id - u32at(t, m) <= u32at(t, m + 4));
+                let Some(m) = hit else { break };
+                (id, here) = (id - u32at(t, m) + u32at(t, m + 8), u32at(t, m + 12) as usize);
+                if t.get(here) == Some(&0) { return (Some(u32at(t, here + 20)), id); }
+            }
+        }
+        at += len;
+    }
+    (None, rid)
 }
 
 /// The interrupt of the virtual timer.

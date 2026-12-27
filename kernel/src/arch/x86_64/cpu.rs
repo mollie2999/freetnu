@@ -171,5 +171,5 @@ pub fn has_aes() -> bool { cpuid(1, 0).ecx & 1 << 25 != 0 }
 /// written here; on other processors that has to be asked for.)
 #[inline(always)] pub unsafe fn mmio_read<T: Copy>(at: *const T) -> T { core::ptr::read_volatile(at) }
 #[inline(always)] pub unsafe fn mmio_write<T: Copy>(at: *mut T, v: T) { core::ptr::write_volatile(at, v) }
-/// The message with which a device raises `vector` here: where, and what.
-pub fn message(vector: u8) -> Option<(u64, u32)> { Some((0xFEE0_0000 | (super::lapic::id() as u64 & 0xFF) << 12, vector as u32)) }
+/// The message with which PCI function `rid` raises `vector`: where, and what.
+pub fn message(vector: u8, _rid: u32) -> Option<(u64, u32)> { Some((0xFEE0_0000 | (super::lapic::id() as u64 & 0xFF) << 12, vector as u32)) }
