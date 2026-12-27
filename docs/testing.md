@@ -136,7 +136,8 @@ What programs may do to each other through `/dev/dri/card0` needs no simulated c
 `tests/qemu/drmown.txt` (buffers, framebuffers, the display, sizes and memory) and
 `tests/qemu/handover.txt` (tnu-logind gives the display to the next compositor
 while the last one still runs) go with bochs and, with the kernel option
-`gfx=safe`, with the simple display driver. `tests/qemu/drmtime.txt` measures the
+`gfx=safe`, with the simple display driver; so does `tests/qemu/drmvt.txt` (to a
+text console and back). `tests/qemu/drmtime.txt` measures the
 clock the drivers wait by, with a module made by `tests/kmod/drmtime.py`;
 `tests/qemu/gfxlag.txt` prints how long graphics keep the other programs waiting,
 to compare two kernels in turns on the same machine.

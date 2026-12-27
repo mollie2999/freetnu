@@ -3,7 +3,8 @@
 // open file, a dma-buf is the only way to hand a buffer on, sizes that do not
 // fit are refused, and memory ends for the program that takes it.
 // Run it as root, with no compositor. With the simple display driver it also
-// looks at the screen through /dev/fb0. "drmown hog" is the memory part.
+// looks at the screen through /dev/fb0. "drmown hog" is the memory part,
+// "drmown show SECONDS" a picture that stands still.
 #define _GNU_SOURCE
 #include <drm/drm.h>
 #include <drm/drm_fourcc.h>
@@ -407,11 +408,24 @@ static int hog(void)
     return bad != 0;
 }
 
+/* a picture that stands still, for `seconds` (tests/qemu/drmvt.txt) */
+static int show(int seconds)
+{
+    int fd = open(CARD, O_RDWR);
+    struct pic p;
+    if (fd < 0) { perror(CARD); return 1; }
+    look(fd);
+    if (picture(fd, &p, 0x2080c0) || setcrtc(fd, p.fb)) { perror("picture"); return 1; }
+    puts("drmown: shown"); sleep(seconds);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
     signal(SIGSEGV, fault); signal(SIGBUS, fault);
     if (argc > 1 && strcmp(argv[1], "hog") == 0) return hog();
+    if (argc > 2 && strcmp(argv[1], "show") == 0) return show(atoi(argv[2]));
     int s[2], st;
     socketpair(AF_UNIX, SOCK_STREAM, 0, s);
 
