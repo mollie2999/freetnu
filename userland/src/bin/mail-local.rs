@@ -13,7 +13,7 @@ use tnu::{fs, sys, users};
 tnu::entry!(main);
 
 const MAX: usize = 25 * 1024 * 1024;
-const O_NOFOLLOW: u32 = 0o400000;
+use tnu::sys::O_NOFOLLOW;
 
 fn main() -> i32 {
     let args = tnu::env::args();

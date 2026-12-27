@@ -117,7 +117,7 @@ impl Find {
             E::NoGroup => !fs::read_to_string("/etc/group").unwrap_or_default().lines().any(|l| l.split(':').nth(2).and_then(|g| g.parse().ok()) == Some(s.gid)),
             E::Newer(t, ns) => (s.mtime, s.mtime_ns) > (*t, *ns),
             E::Empty => if s.is_dir() { fs::read_dir(p).is_ok_and(|v| v.is_empty()) } else { s.is_file() && s.size == 0 },
-            E::Links(n) => { let (c, n) = match n.strip_prefix('+') { Some(n) => ('+', n), None => match n.strip_prefix('-') { Some(n) => ('-', n), None => ('=', n.as_str()) } }; cmp(c, s.nlink, n.parse().unwrap_or(0)) }
+            E::Links(n) => { let (c, n) = match n.strip_prefix('+') { Some(n) => ('+', n), None => match n.strip_prefix('-') { Some(n) => ('-', n), None => ('=', n.as_str()) } }; cmp(c, s.nlink as u64, n.parse().unwrap_or(0)) }
             E::Access(m) => sys::access(p, *m), E::Inum(n) => s.ino == *n, E::Same(dv, i) => (s.dev, s.ino) == (*dv, *i),
             E::Print(c) => { print!("{}{}", p, c); true }
             E::Ls => { println!("{:9} {:6} {} {:3} {:8} {:8} {:10} {} {}", s.ino, s.blocks / 2, util::mode_string(s.mode), s.nlink, users::name_of(s.uid), s.gid, s.size, time::format_date(s.mtime), p); true }

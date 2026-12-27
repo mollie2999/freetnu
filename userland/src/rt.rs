@@ -5,6 +5,17 @@ use core::ptr::NonNull;
 use linked_list_allocator::Heap;
 use spin::Mutex;
 
+#[cfg(target_arch = "aarch64")]
+global_asm!(
+    ".section .text._start",
+    ".global _start",
+    "_start:",
+    "mov x29, xzr", "mov x30, xzr",
+    "mov x0, sp",
+    "bl tnu_start",
+    "udf #0",
+);
+#[cfg(target_arch = "x86_64")]
 global_asm!(
     ".section .text._start",
     ".global _start",

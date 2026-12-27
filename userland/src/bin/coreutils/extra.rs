@@ -701,7 +701,7 @@ pub fn lscpu(_: &[String]) -> i32 {
     let t = fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
     let get = |k: &str| t.lines().find_map(|l| l.split_once(':').filter(|(n, _)| n.trim() == k).map(|(_, v)| v.trim().to_string())).unwrap_or_else(|| String::from("-"));
     let n = util::ncpus(); let cores: usize = get("cpu cores").parse().unwrap_or(n); let sib: usize = get("siblings").parse().unwrap_or(n);
-    let mut r = vec![("Architecture", String::from("x86_64")), ("CPU op-mode(s)", String::from("32-bit, 64-bit")), ("Byte Order", String::from("Little Endian")), ("CPU(s)", n.to_string()), ("On-line CPU(s) list", if n > 1 { format!("0-{}", n - 1) } else { String::from("0") }),
+    let mut r = vec![("Architecture", String::from(sys::MACHINE)), ("CPU op-mode(s)", String::from(if sys::MACHINE == "x86_64" { "32-bit, 64-bit" } else { "64-bit" })), ("Byte Order", String::from("Little Endian")), ("CPU(s)", n.to_string()), ("On-line CPU(s) list", if n > 1 { format!("0-{}", n - 1) } else { String::from("0") }),
         ("Vendor ID", get("vendor_id")), ("Model name", get("model name")), ("CPU family", get("cpu family")), ("Model", get("model")), ("Stepping", get("stepping")), ("Thread(s) per core", (sib / cores.max(1)).max(1).to_string()), ("Core(s) per socket", cores.to_string()), ("Socket(s)", (n / sib.max(1)).max(1).to_string()), ("CPU MHz", get("cpu MHz"))];
     if get("cache size") != "-" { r.push(("L3 cache", get("cache size"))); }
     r.push(("Flags", get("flags")));

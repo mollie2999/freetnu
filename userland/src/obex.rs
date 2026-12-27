@@ -198,7 +198,7 @@ impl Take {
         if !self.asked { return None; }
         self.asked = false;
         // no link is followed: the name is not ours
-        let f = sys::open(path, sys::O_WRONLY | sys::O_CREAT | 0o2000000 | 0o400000 | if new { 0o200 } else { sys::O_TRUNC }, 0o644);
+        let f = sys::open(path, sys::O_WRONLY | sys::O_CREAT | 0o2000000 | sys::O_NOFOLLOW | if new { 0o200 } else { sys::O_TRUNC }, 0o644);
         if f < 0 { self.clear(); self.l.put(BROKEN, &[]); return Some(Got::Failed(format!("{}: {}", path, sys::strerror(f)))); }
         self.file = Some((f as i32, path.to_string()));
         let d = core::mem::take(&mut self.held);

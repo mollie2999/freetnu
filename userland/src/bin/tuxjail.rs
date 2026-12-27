@@ -2,7 +2,7 @@
 //!
 //! A subsystem is a complete Linux distribution root filesystem (Alpine,
 //! Ubuntu, or any rootfs tarball) under /var/lib/tuxjail/<name>. Its
-//! programs are ordinary Linux x86_64 ELF binaries that run natively on the
+//! programs are ordinary Linux ELF binaries for this processor that run natively on the
 //! FreeTNU kernel's Linux syscall ABI — no VM, no emulation. Each
 //! subsystem is integrated into the host:
 //!
@@ -86,7 +86,7 @@ fn rootfs_url(distro: &str) -> Result<String, String> {
     match distro {
         "alpine" | "alpine-edge" => {
             let br = if distro == "alpine" { "v3.21" } else { "edge" };
-            let base = format!("https://dl-cdn.alpinelinux.org/alpine/{}/releases/x86_64", br);
+            let base = format!("https://dl-cdn.alpinelinux.org/alpine/{}/releases/{}", br, sys::MACHINE);
             let y = curl_text(&format!("{}/latest-releases.yaml", base))?;
             let f = y.lines().filter_map(|l| l.trim().strip_prefix("file: ")).find(|f| f.starts_with("alpine-minirootfs-")).ok_or("no minirootfs in release list")?;
             Ok(format!("{}/{}", base, f.trim()))
@@ -406,7 +406,7 @@ fn list() -> i32 {
 }
 
 fn status() -> i32 {
-    println!("tuxjail: Linux binaries run natively on the FreeTNU kernel (Linux x86_64 syscall ABI).");
+    println!("tuxjail: Linux binaries run natively on the FreeTNU kernel (Linux {} syscall ABI).", sys::MACHINE);
     let u = sys::uname();
     println!("  host kernel:     {} {} — inside a subsystem uname reports Linux", u.sysname, u.release);
     for (what, path, hint) in [

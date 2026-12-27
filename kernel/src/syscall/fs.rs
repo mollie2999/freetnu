@@ -137,11 +137,20 @@ pub fn dispatch(tf: &mut TrapFrame, n: u64, a: u64, b: u64, c: u64, d: u64, e: u
 
 // ------------------------------------------------------------ stat
 
+#[cfg(target_arch = "x86_64")]
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct Stat {
     dev: u64, ino: u64, nlink: u64, mode: u32, uid: u32, gid: u32, _pad0: u32, rdev: u64, size: i64, blksize: i64, blocks: i64,
     atime: i64, atime_ns: i64, mtime: i64, mtime_ns: i64, ctime: i64, ctime_ns: i64, _unused: [i64; 3],
+}
+/// (the "generic" one of newer architectures)
+#[cfg(not(target_arch = "x86_64"))]
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct Stat {
+    dev: u64, ino: u64, mode: u32, nlink: u32, uid: u32, gid: u32, rdev: u64, _pad0: u64, size: i64, blksize: i32, _pad1: i32, blocks: i64,
+    atime: i64, atime_ns: i64, mtime: i64, mtime_ns: i64, ctime: i64, ctime_ns: i64, _unused: [u32; 2],
 }
 
 pub fn rdev_of(d: Device) -> u64 {
@@ -189,7 +198,7 @@ pub fn stat_node(n: &Node) -> Stat {
     let rdev = if let Kind::Dev(d) = g.kind { rdev_of(d) } else { 0 };
     let dev = if matches!(g.kind, Kind::Proc(_)) { 3 } else if g.on_disk { crate::fs::diskroot::number_of(g.vol).unwrap_or(1) } else { 1 };
     Stat {
-        dev, ino: n.ino, nlink, mode: tb | g.mode, uid, gid, rdev, size: size as i64, blksize: 4096,
+        dev, ino: n.ino, nlink: nlink as _, mode: tb | g.mode, uid, gid, rdev, size: size as i64, blksize: 4096,
         blocks: ((size + 511) / 512) as i64, atime: g.mtime as i64, mtime: g.mtime as i64, ctime: g.mtime as i64, ..Default::default()
     }
 }
@@ -910,7 +919,7 @@ fn sys_ftruncate(fd: u64, len: i64) -> i64 {
 
 fn sys_pipe(out: u64, flags: u32) -> i64 {
     // (O_DIRECT, packets, is taken for a plain pipe)
-    if flags & !(O_NONBLOCK | O_CLOEXEC | 0o40000) != 0 { return EINVAL; }
+    if flags & !(O_NONBLOCK | O_CLOEXEC | file::O_DIRECT) != 0 { return EINVAL; }
     if let Err(e) = check(out, 8, true) { return e; }
     let (r, w) = file::new_pipe();
     if flags & O_NONBLOCK != 0 { r.lock().flags |= O_NONBLOCK; w.lock().flags |= O_NONBLOCK; }
@@ -951,7 +960,7 @@ fn sys_fcntl(tf: &mut TrapFrame, fd: u64, cmd: u32, arg: u64) -> i64 {
         4 => {
             let mut g = f.lock();
             let keep = O_ACCMODE | O_PATH | O_DIRECTORY;
-            g.flags = (g.flags & keep) | (arg as u32 & (O_NONBLOCK | O_APPEND | 0o40000 | 0o1000000));
+            g.flags = (g.flags & keep) | (arg as u32 & (O_NONBLOCK | O_APPEND | file::O_DIRECT | 0o1000000));
             0
         }
         5 | 6 | 7 | 36 | 37 | 38 => super::lock::fcntl(tf, &f, cmd, arg),
@@ -1715,13 +1724,16 @@ fn epoll_of(fd: u64) -> Result<crate::fs::epoll::EpollRef, i64> {
     if let FileKind::Epoll(e) = &g.kind { Ok(e.clone()) } else { Err(EINVAL) }
 }
 
+/// struct epoll_event: without padding on x86_64 alone.
+const EVENT: usize = if cfg!(target_arch = "x86_64") { 12 } else { 16 };
+
 fn sys_epoll_ctl(epfd: u64, op: u32, fd: u64, ev: u64) -> i64 {
     let ep = match epoll_of(epfd) { Ok(e) => e, Err(e) => return e };
     let target = match get_fd(fd) { Ok(f) => f, Err(e) => return e };
     if epfd == fd { return EINVAL; }
     let (events, data) = if op == 2 { (0, 0) } else {
-        let b: [u8; 12] = match get(ev) { Ok(b) => b, Err(e) => return e };
-        (u32::from_le_bytes(b[0..4].try_into().unwrap()), u64::from_le_bytes(b[4..12].try_into().unwrap()))
+        let b: [u8; EVENT] = match get(ev) { Ok(b) => b, Err(e) => return e };
+        (u32::from_le_bytes(b[0..4].try_into().unwrap()), u64::from_le_bytes(b[EVENT - 8..].try_into().unwrap()))
     };
     crate::fs::epoll::ctl(&ep, op, fd as i32, &target, events, data)
 }
@@ -1731,10 +1743,10 @@ fn sys_epoll_wait(tf: &mut TrapFrame, epfd: u64, out: u64, max: i32, timeout: i6
     let ep = match epoll_of(epfd) { Ok(e) => e, Err(e) => return e };
     let events = ep.lock().take(max as usize);
     for (n, (r, data)) in events.iter().enumerate() {
-        let mut b = [0u8; 12];
+        let mut b = [0u8; EVENT];
         b[0..4].copy_from_slice(&r.to_le_bytes());
-        b[4..12].copy_from_slice(&data.to_le_bytes());
-        if let Err(e) = put_bytes(out + n as u64 * 12, &b) { return e; }
+        b[EVENT - 8..].copy_from_slice(&data.to_le_bytes());
+        if let Err(e) = put_bytes(out + (n * EVENT) as u64, &b) { return e; }
     }
     if !events.is_empty() { return events.len() as i64; }
     match wait_deadline(timeout) {

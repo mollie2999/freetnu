@@ -40,6 +40,10 @@ static KNOWN: [u16; 295] = [
     321, 322, 323, 324, 325, 326, 327, 328, 329, 330, 331, 332, 333, 334, 320,
 ];
 
-pub fn known(n: u64) -> u64 { if n >= 424 { n } else { KNOWN.get(n as usize).copied().unwrap_or(NONE) as u64 } }
+/// FreeTNU's own programs (userland/src/sys.rs) name calls by the kernel's
+/// numbers, from here on: they use some that ARM never had.
+pub const DIRECT: u64 = 0x1_0000;
+
+pub fn known(n: u64) -> u64 { if n >= DIRECT { n - DIRECT } else if n >= 424 { n } else { KNOWN.get(n as usize).copied().unwrap_or(NONE) as u64 } }
 /// The other way round, for a call the kernel makes itself.
-pub fn own(n: u64) -> u64 { if n >= 424 { n } else { KNOWN.iter().position(|k| *k as u64 == n).map_or(NONE as u64, |i| i as u64) } }
+pub fn own(n: u64) -> u64 { if n >= 424 { n } else { KNOWN.iter().position(|k| *k as u64 == n).map_or(DIRECT + n, |i| i as u64) } }

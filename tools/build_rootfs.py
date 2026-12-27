@@ -9,11 +9,16 @@
 import glob, gzip, hashlib, io, os, re, shutil, subprocess, sys, tarfile, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-BIN = os.path.join(ROOT, "userland/target/x86_64-unknown-none/release")
-STAGE = os.path.join(ROOT, "build/rootfs")
-OUT = os.path.join(ROOT, "build/initrd.tar")
+# FREETNU_ARCH=aarch64: for 64-bit ARM (the base system only: universev2 has
+# no packages for it yet)
+ARCH = os.environ.get("FREETNU_ARCH", "x86_64")
+PC = ARCH == "x86_64"
+SUFFIX = "" if PC else "-" + ARCH
+BIN = os.path.join(ROOT, f"userland/target/{ARCH}-unknown-none/release")
+STAGE = os.path.join(ROOT, "build/rootfs" + SUFFIX)
+OUT = os.path.join(ROOT, f"build/initrd{SUFFIX}.tar")
 UNIVERSE = os.path.join(ROOT, "universev2")
-UNIVERSE_OUT = os.path.join(UNIVERSE, "out")
+UNIVERSE_OUT = os.path.join(UNIVERSE, "out" + SUFFIX)
 DATA = os.path.join(ROOT, "rootfs/usr/share/freetnu")
 
 def data_items(kind):
@@ -463,9 +468,10 @@ def install_limine():
     lim = os.path.join(ROOT, "third_party/limine")
     dst = f"{STAGE}/usr/share/limine"
     os.makedirs(dst, exist_ok=True)
-    for f in ["BOOTX64.EFI", "BOOTIA32.EFI", "limine-bios.sys"]:
+    for f in ["BOOTX64.EFI", "BOOTIA32.EFI", "limine-bios.sys"] if PC else ["BOOTAA64.EFI"]:
         if os.path.exists(os.path.join(lim, f)):
             shutil.copy(os.path.join(lim, f), os.path.join(dst, f))
+    if not PC: return
     tool = os.path.join(lim, "limine-linux")
     if not os.path.exists(tool) and shutil.which("zig"):
         subprocess.run(["zig", "cc", "-target", "x86_64-linux-musl", "-static", "-O2", "-s", "-std=c99", "-D_GNU_SOURCE",
@@ -589,7 +595,7 @@ def main():
     install_terminfo()
     # the graphics drivers, for the kernel of this image only (make kmods)
     mods = os.path.join(ROOT, "build/kmods")
-    if os.path.isdir(mods): shutil.copytree(mods, f"{STAGE}/lib/modules/freetnu", dirs_exist_ok=True)
+    if PC and os.path.isdir(mods): shutil.copytree(mods, f"{STAGE}/lib/modules/freetnu", dirs_exist_ok=True)
     for doc in ["README.md", "ROADMAP.md"]:
         if os.path.exists(os.path.join(ROOT, doc)): shutil.copyfile(os.path.join(ROOT, doc), f"{STAGE}/usr/share/doc/freetnu/{doc}")
     # the Handbook and the documents its chapters link to (the manual pages are in rootfs/usr/share/man)

@@ -1,6 +1,6 @@
 //! The serial line, used as a mirror of the kernel console: a 16550 UART on
 //! COM1, or what the firmware names as its console where there is no such port.
-use crate::arch::cpu::{inb, outb};
+use crate::arch::cpu::{inb, mmio_read, mmio_write, outb};
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 
 const COM1: u16 = 0x3F8;
@@ -46,9 +46,9 @@ pub fn write_byte(b: u8) {
             return;
         }
         let (data, state, bit, busy) = if PL011.load(Ordering::Relaxed) { (at, at + 0x18, 0x20, true) } else { (at, at + 5 * step, 0x20, false) };
-        let get = || if step == 4 { core::ptr::read_volatile(state as *const u32) } else { core::ptr::read_volatile(state as *const u8) as u32 };
+        let get = || if step == 4 { mmio_read(state as *const u32) } else { mmio_read(state as *const u8) as u32 };
         while (get() & bit != 0) == busy && guard < 100_000 { guard += 1; }
-        if step == 4 { core::ptr::write_volatile(data as *mut u32, b as u32) } else { core::ptr::write_volatile(data as *mut u8, b) }
+        if step == 4 { mmio_write(data as *mut u32, b as u32) } else { mmio_write(data as *mut u8, b) }
     }
 }
 
@@ -56,6 +56,18 @@ pub fn write_str(s: &str) {
     for b in s.bytes() {
         if b == b'\n' { write_byte(b'\r'); }
         write_byte(b);
+    }
+}
+
+/// What somebody typed at the other end.
+pub fn read_byte() -> Option<u8> {
+    if !PRESENT.load(Ordering::Acquire) { return None; }
+    let (at, step) = (AT.load(Ordering::Relaxed), STEP.load(Ordering::Relaxed) as u64);
+    unsafe {
+        if at == 0 { return (inb(COM1 + 5) & 1 != 0).then(|| inb(COM1)); }
+        let get = |o: u64| if step == 4 { mmio_read((at + o) as *const u32) } else { mmio_read((at + o) as *const u8) as u32 };
+        let some = if PL011.load(Ordering::Relaxed) { get(0x18) & 0x10 == 0 } else { get(5 * step) & 1 != 0 };
+        some.then(|| get(0) as u8)
     }
 }
 
