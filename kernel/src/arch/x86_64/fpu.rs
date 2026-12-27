@@ -61,6 +61,15 @@ pub fn sse_on() {
     }
 }
 
+/// The registers as code of the firmware may expect them (UEFI, 2.3.4: calling conventions of
+/// x64). It can be called before there are programs, when the bootloader has left SSE off: an
+/// instruction of SSE is an invalid one then.
+pub fn for_firmware() {
+    sse_on();
+    let mxcsr: u32 = 0x1F80;
+    unsafe { core::arch::asm!("fninit", "ldmxcsr [{}]", in(reg) &mxcsr, options(nostack)); }
+}
+
 /// Enable SSE for user mode (the kernel itself is soft-float and never
 /// touches vector registers) and capture a clean initial FPU image.
 pub fn fpu_init() {

@@ -1,0 +1,11 @@
+# A mouse that moves straight down, one step at a time (devices/dev-testmouse.c), whatever is odd about it:
+# -device qemu-xhci,id=x -device usb-testmouse,bus=x.0,down=1   and with ,boot=1 or ,boot=2 or ,full=1
+# About fifty steps down in five seconds and none to the side: "right 0 down 50".
+WAIT login:
+SEND root\n
+WAIT assword
+SEND freetnu\n
+WAIT #
+SEND timeout 5 cat /dev/input/event1 > /tmp/e; od -An -v -t d4 -w24 /tmp/e | awk '$5 == 2 { x += $6 } $5 == 65538 { y += $6 } $5 == 524290 { w += $6 } END { print "right", x + 0, "down", y + 0, "wheel", w + 0, (x == 0 && y > 30 && y < 70 && w == 0) ? "PA" "SS" : "FA" "IL" }'; echo A"A2"\n
+WAIT AA2
+MON quit

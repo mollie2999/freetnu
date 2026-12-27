@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
-"""The firmware's memory map lies in memory that the bootloader's direct map leaves out, as on an HP Spectre
-13-af0xx (0.5.19 to 0.5.23 stopped there: "Page Fault at k+..., address ...", in efi::init). QEMU's debugger
-moves the map to memory reserved for ACPI just before the kernel reads it; the kernel has to start all the same.
-usage: tests/qemu/efimap/run.py ISO KERNEL     (KERNEL: with symbols; it is put into a copy of ISO)"""
+"""What the firmware of some computers does and QEMU's does not. QEMU's debugger changes it just before the kernel looks.
+
+map: the firmware's memory map lies in memory that the bootloader's direct map leaves out, as on an HP Spectre
+13-af0xx (0.5.19 to 0.5.23 stopped there: "Page Fault at k+..., address ...", in efi::init). The map
+is moved to memory reserved for ACPI; the kernel has to start all the same.
+sse: the firmware's code for its variables uses the registers of SSE, as on a Dell Latitude 3310 (0.5.23 stopped there:
+"Invalid Opcode at 7add4159": they were not switched on yet). It has to start without giving the firmware up.
+usage: tests/qemu/efimap/run.py ISO KERNEL [map|sse]     (KERNEL: with symbols; it is put into a copy of ISO)"""
 import os, shutil, socket, struct, subprocess, sys, tempfile, time
 
 FW = next(f for f in ("/opt/homebrew/share/qemu/edk2-x86_64-code.fd", "/usr/share/OVMF/OVMF_CODE.fd", "/usr/share/qemu/edk2-x86_64-code.fd") if os.path.exists(f))
 VARS = next(f for f in ("/opt/homebrew/share/qemu/edk2-i386-vars.fd", "/usr/share/OVMF/OVMF_VARS.fd", "/usr/share/qemu/edk2-i386-vars.fd") if os.path.exists(f))
-if len(sys.argv) != 3: sys.exit(__doc__)
-iso, kernel = sys.argv[1:]; T = tempfile.mkdtemp(dir=os.environ.get("TMPDIR"))
+if len(sys.argv) not in (3, 4) or sys.argv[3:] not in ([], ["map"], ["sse"]): sys.exit(__doc__)
+iso, kernel = sys.argv[1:3]; sse = sys.argv[3:] == ["sse"]; T = tempfile.mkdtemp(dir=os.environ.get("TMPDIR"))
 
 def symbol(end):
     """The address of the symbol whose (mangled) name ends so."""
@@ -56,14 +60,23 @@ try:
     lines = [struct.unpack_from("<IxxxxQQQ", m, i) for i in range(0, n - n % each, each)]
     place = max((l for l in lines if l[0] in (0, 10) and l[1] >= 1 << 20 and l[1] < 2 << 30), key=lambda l: l[3])
     if place[3] * 4096 < n: sys.exit("no place for the map")
-    place = place[1] + 0x18; new = old - (old & 0xffffffff) + place
-    print(f"the map: {n // each} lines at {old:#x}, moved to {new:#x}; there before: {g.ask(f'm{new:x},8')}")
-    assert g.ask("Qqemu.PhyMemMode:1") == "OK"; g.write(place, m); assert g.read(place, n) == m; g.ask("Qqemu.PhyMemMode:0")
-    g.write(r + 8, struct.pack("<Q", new)); g.ask(f"z1,{at:x},1"); g.s.sendall(b"$c#63")
+    if sse:
+        # movaps xmm0, xmm0; mov rax, (the function that was there); jmp rax
+        st = struct.unpack("<Q", g.read(struct.unpack("<Q", g.read(symbol("6limine16EFI_SYSTEM_TABLE") + 40, 8))[0] + 8, 8))[0] & 0xffffffff
+        assert g.ask("Qqemu.PhyMemMode:1") == "OK"; rt = struct.unpack("<Q", g.read(st + 88, 8))[0]; at2 = place[1] + 0x18
+        for i, o in enumerate((72, 80, 88)):
+            old = g.read(rt + o, 8); g.write(at2 + 32 * i, b"\x0f\x28\xc0\x48\xb8" + old + b"\xff\xe0"); g.write(rt + o, struct.pack("<Q", at2 + 32 * i))
+        print(f"the runtime services at {rt:#x} go through {at2:#x}"); g.ask("Qqemu.PhyMemMode:0")
+    else:
+        place = place[1] + 0x18; new = old - (old & 0xffffffff) + place
+        print(f"the map: {n // each} lines at {old:#x}, moved to {new:#x}; there before: {g.ask(f'm{new:x},8')}")
+        assert g.ask("Qqemu.PhyMemMode:1") == "OK"; g.write(place, m); assert g.read(place, n) == m; g.ask("Qqemu.PhyMemMode:0")
+        g.write(r + 8, struct.pack("<Q", new))
+    g.ask(f"z1,{at:x},1"); g.s.sendall(b"$c#63")
     t = time.time(); log = ""
     while time.time() - t < 120 and q.poll() is None and "login:" not in log: time.sleep(1); log = open(f"{T}/log", errors="replace").read()
-    ok = "login:" in log
+    ok = "login:" in log and "guard: " not in log
     for l in log.splitlines():
         if any(w in l for w in ("efi:", "Page Fault", "call trace", "guard", "laststop")): print("   ", l[:170])
-    print("ok: it starts" if ok else "FAILED: it does not start"); sys.exit(0 if ok else 1)
+    print("ok: it starts" if ok else "FAILED: it does not start, or without the firmware"); sys.exit(0 if ok else 1)
 finally: q.kill(); q.wait(); shutil.rmtree(T)

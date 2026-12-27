@@ -38,6 +38,7 @@ pub fn fxrstor_current(f: &Fpu) { fxrstor(f); }
 pub fn fxrstor_from(f: &Fpu) { fxrstor(f); }
 /// (they are on since enable_features)
 pub fn sse_on() {}
+pub fn for_firmware() {}
 pub fn on_cpu() {}
 pub fn fpu_init() {}
 pub fn fresh_fpu() -> Box<Fpu> { Fpu::zeroed() }

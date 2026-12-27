@@ -10,11 +10,14 @@ use alloc::vec::Vec;
 pub(super) struct Hid { pub(super) fields: Vec<Field>, prev: [u8; 8], repeat_code: u16, repeat_at: u64, media: u16,
     /// the mouse buttons held on it
     buttons: u8,
+    /// a mouse that knows the boot protocol: how long a report with both directions is, and whether
+    /// it was seen to go by that protocol where its reports have numbers
+    boots: Option<usize>, plain: bool,
     /// what has a device file of its own
     parts: Vec<Part>, xbox: Option<Xbox> }
 
 impl Hid {
-    pub(super) fn new(fields: Vec<Field>) -> Hid { Hid { fields, prev: [0; 8], repeat_code: 0, repeat_at: 0, media: 0, buttons: 0, parts: Vec::new(), xbox: None } }
+    pub(super) fn new(fields: Vec<Field>) -> Hid { Hid { fields, prev: [0; 8], repeat_code: 0, repeat_at: 0, media: 0, buttons: 0, boots: None, plain: false, parts: Vec::new(), xbox: None } }
     /// ... with the game controllers, pens and touch screens in it
     pub(super) fn of(fields: Vec<Field>, who: &Who) -> Hid { let parts = hiddev::parts(&fields, who); let mut h = Hid::new(fields); h.parts = parts; h }
     /// one of Microsoft's controllers, and what it has to be told
@@ -22,7 +25,25 @@ impl Hid {
     /// its reports are not those of the boot protocol
     pub(super) fn whole(&self) -> bool { !self.fields.is_empty() || self.xbox.is_some() }
     /// a report as the descriptor lays it out; the answer it wants
-    pub(super) fn report(&mut self, r: &[u8]) -> Option<Vec<u8>> { if let Some(x) = &mut self.xbox { return x.report(r); } hid_report(self, r); None }
+    pub(super) fn report(&mut self, r: &[u8]) -> Option<Vec<u8>> { 
+        if let Some(x) = &mut self.xbox { return x.report(r); }
+        if self.is_boot(r) { let mut b = [0; 8]; let n = r.len().min(8); b[..n].copy_from_slice(&r[..n]); self.boot_mouse(b, n); return None; }
+        hid_report(self, r); None
+    }
+    /// It is a mouse that knows the boot protocol, and one could be in that without being told to.
+    pub(super) fn may_boot(&mut self) {
+        let num = self.fields.iter().any(|f| f.rid != 0) as usize;
+        self.boots = self.fields.iter().filter(|f| f.kind == Kind::Input && f.relative && f.page == 1 && matches!(f.usage, 0x30 | 0x31)).map(|f| f.end().div_ceil(8) + num).max();
+    }
+    /// Is this a report of the boot protocol (buttons, 8 bits right, 8 bits down)? With 12 or 16 bits for
+    /// each direction in the descriptor, the second byte of the first is the second direction then: the
+    /// smallest step down would be a jump of 256 to the right. Such a report is too short, or has the number 0.
+    fn is_boot(&mut self, r: &[u8]) -> bool {
+        let Some(need) = self.boots else { return false };
+        if r.len() < 3 { return false; }
+        if self.fields.iter().any(|f| f.rid != 0) { self.plain |= r[0] == 0 && r[1..3] != [0, 0]; return self.plain; }
+        r.len() < need
+    }
     /// for /proc/driver/touchpad
     pub(super) fn kinds(&self) -> &'static str { if self.parts.is_empty() { "keyboard or pointer" } else { "touch screen or pen, with a device file of its own" } }
     /// a report of the keyboards' boot protocol

@@ -876,8 +876,9 @@ pub(super) fn pointer_report(fields: &[Field], rid: u8, data: &[u8], own: &mut u
     for f in fields.iter().filter(|f| f.kind == Kind::Input && f.rid == rid && f.variable && f.top.0 != 0x0D) {
         let v = value(f, data);
         match (f.page, f.usage) {
-            (1, 0x30) if f.relative => { dx = v; any = true; }
-            (1, 0x31) if f.relative => { dy = v; any = true; }
+            // (some have a direction twice, for old systems and new ones: one of them is nothing)
+            (1, 0x30) if f.relative => { dx += v; any = true; }
+            (1, 0x31) if f.relative => { dy += v; any = true; }
             (1, 0x30) => { ax = Some(scale_abs(f, v)); any = true; }
             (1, 0x31) => { ay = Some(scale_abs(f, v)); any = true; }
             (1, 0x38) => { wheel = v; any = true; }

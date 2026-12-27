@@ -149,7 +149,8 @@ report does too. It prints what its lamps show. `tests/qemu/usb.txt` puts
 several of them on two controllers and behind a hub.
 
 `dev-testmouse.c` is a gaming mouse that is a keyboard with numbered reports as
-well (`tests/qemu/mouse.txt`), `dev-testphone.c` a phone with four
+well (`tests/qemu/mouse.txt`); with `boot=1`, `boot=2` or `full=1` it has the faults of
+others (`tests/qemu/mousedown.txt`). `dev-testphone.c` is a phone with four
 configurations that leaves the bus when it is told to change too often
 (`tests/qemu/phone.txt`). A card whose interrupts never arrive is had by
 booting with `irq.lose=` and the name of its driver (`tests/qemu/lostirq.txt`).
@@ -218,7 +219,8 @@ The guest side is `tests/virtio/vtest.c` (static, built with `zig cc`).
 
 `python3 tests/qemu/efimap/run.py ISO KERNEL` starts with UEFI and moves the
 firmware's memory map to memory that the bootloader does not map, with QEMU's
-debugger, as some laptops have it.
+debugger, as some laptops have it. With `sse` after the kernel, the firmware's
+functions for its variables use the registers of SSE instead.
 
 `QEMU=... tests/qemu/ahci/run.sh ISO` reads and writes on SATA controllers that
 behave like those of 2005 to 2010: 32-bit memory only, disks that spin up when

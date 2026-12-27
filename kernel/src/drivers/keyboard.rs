@@ -318,6 +318,10 @@ fn mouse_byte(b: u8) {
     if CLAIMED.load(Ordering::Relaxed) { super::ps2pad::byte(b); return; }
     let mut g = MPKT.lock();
     let (ref mut p, ref mut n) = *g;
+    // (the rest of a packet comes at once: what comes half a second later begins another one)
+    static LAST: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    let now = crate::arch::pit::uptime_ms();
+    if now.saturating_sub(LAST.swap(now, Ordering::Relaxed)) > 500 { *n = 0; }
     if *n == 0 && b & 0x08 == 0 { return; } // resync: bit 3 is always set in byte 0
     p[*n] = b; *n += 1;
     let len = if MWHEEL.load(Ordering::Relaxed) { 4 } else { 3 };

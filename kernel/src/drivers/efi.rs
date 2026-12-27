@@ -162,6 +162,7 @@ fn call<T>(at: u64, f: impl FnOnce(u64) -> T) -> Option<T> {
     let mut fpu = crate::proc::Fpu::zeroed();
     let on = crate::arch::cpu::irq_save();
     crate::proc::fxsave_current(&mut fpu);
+    crate::proc::for_firmware();
     let old = crate::arch::cpu::read_cr3();
     INSIDE.store(true, Relaxed);
     let r = crate::guard::run("firmware", || { unsafe { crate::arch::cpu::write_cr3(pml4); } f(g) });

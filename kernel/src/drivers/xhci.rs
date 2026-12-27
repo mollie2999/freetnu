@@ -571,7 +571,7 @@ impl Hc {
                             let r = unsafe { core::slice::from_raw_parts(phys_to_virt(k.buf_phys) as *const u8, n) };
                             if let Some(m) = k.h.report(r) { self.say(i, &m); }
                         } else if self.kbds[i].mouse {
-                            self.kbds[i].h.boot_mouse(rep, 8 - (t[2] & 0xFF_FFFF).min(8) as usize);
+                            { let k = &mut self.kbds[i]; k.h.boot_mouse(rep, k.len - ((t[2] & 0xFF_FFFF) as usize).min(k.len)); }
                         } else {
                             self.kbds[i].h.boot(rep);
                         }
@@ -1040,8 +1040,10 @@ impl Hc {
                     let Some((addr, mps, int)) = h.ep else { continue };
                     let is_kbd = h.boot && h.proto == 1 || h.keys() && !h.pointer();
                     let abs = h.pointer() && h.fields.iter().any(|f| (f.page, f.usage) == (1, 0x30) && !f.relative && !matches!(f.top, (0x0D | 2, _) | (1, 4) | (1, 5)));
-                    // the boot protocol where nothing says what the reports hold
-                    if h.boot { self.control(slot, &mut dev.ep0, [0x21, 0x0B, !h.fields.is_empty() as u8, 0, h.iface, 0, 0, 0], 0, 0); } // SET_PROTOCOL
+                    // The boot protocol (SET_PROTOCOL) where nothing says what the reports hold. The other one is
+                    // what every device begins with after its reset, and asking for it does harm: Linux never
+                    // does, and there are mice that take the request itself for the boot protocol.
+                    if h.boot && h.fields.is_empty() { self.control(slot, &mut dev.ep0, [0x21, 0x0B, 0, 0, h.iface, 0, 0, 0], 0, 0); }
                     // SET_IDLE 0: a report only when something changes. While the system starts, keyboards say it
                     // twice a second: a key that was down before is not seen otherwise.
                     let early = is_kbd && pit::uptime_ms() < 30_000;
@@ -1053,12 +1055,16 @@ impl Hc {
                     dev.claims.push((iface, 0));
                     if is_kbd { kbd = true } else if h.fields.is_empty() || h.pointer() { ptr = true } else if hiddev::wanted(&h.fields) { own = true }
                     if abs { TABLET_NEW.store(true, Ordering::Release); }
-                    // (a report can take several packets)
-                    let len = if h.fields.is_empty() { 8 } else { let m = mps.clamp(8, 1024) as usize; touchpad::longest(&h.fields, touchpad::Kind::Input).div_ceil(m).clamp(1, 4096 / m) * m };
+                    // A report can take several packets, and one that fills its packet does not end the
+                    // transfer: with more room than whole packets the next report goes into the same one.
+                    let m = mps.clamp(1, 1024) as usize;
+                    let long = if !h.fields.is_empty() { touchpad::longest(&h.fields, touchpad::Kind::Input) } else if is_kbd { 8 } else { 1 };
+                    let len = long.div_ceil(m).clamp(1, 4096 / m) * m;
+                    let boots = h.boot && h.proto == 2;
                     // (a mouse with keys has no lamps, and some stop when they are sent one)
                     let lamps = h.outs.filter(|_| is_kbd);
                     let lit = is_kbd && lamps.as_ref().is_none_or(|l| touchpad::lamps(l, 0).is_some());
-                    new.push(Keyboard { slot, dci: dci as u8, ring, buf_phys: pmm::alloc_zeroed()?, port: root, mouse: !is_kbd, len, h: Hid::of(h.fields, &who(h.iface)), out: None, addr, again: None, errs: 0, leds: lit.then_some((h.iface, 0xFF)), lamps, idle: early.then(|| (iface, pit::uptime_ms() + 30_000)) });
+                    new.push(Keyboard { slot, dci: dci as u8, ring, buf_phys: pmm::alloc_zeroed()?, port: root, mouse: !is_kbd, len, h: { let mut d = Hid::of(h.fields, &who(h.iface)); if boots { d.may_boot(); } d }, out: None, addr, again: None, errs: 0, leds: lit.then_some((h.iface, 0xFF)), lamps, idle: early.then(|| (iface, pit::uptime_ms() + 30_000)) });
                 }
                 self.configure(&dev, &conf, None)?;
                 for mut k in new {
@@ -1082,7 +1088,7 @@ impl Hc {
                     };
                     dev.claims.push((iface, 0));
                     let (h, first) = Hid::xbox(way, who(iface));
-                    new.push((Keyboard { slot, dci: dci as u8, ring, buf_phys: pmm::alloc_zeroed()?, port: root, mouse: true, len: mps.clamp(8, 1024) as usize, h, out, addr, again: None, errs: 0, leds: None, lamps: None, idle: None }, first));
+                    new.push((Keyboard { slot, dci: dci as u8, ring, buf_phys: pmm::alloc_zeroed()?, port: root, mouse: true, len: mps.clamp(1, 1024) as usize, h, out, addr, again: None, errs: 0, leds: None, lamps: None, idle: None }, first));
                 }
                 self.configure(&dev, &conf, None)?;
                 for (mut k, first) in new {
