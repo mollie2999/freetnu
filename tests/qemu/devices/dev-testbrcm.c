@@ -68,7 +68,7 @@ struct Brcm {
     NICState *nic;
     NICConf conf;
     char *ssid, *pass;
-    uint32_t chip, otp, align, irq, loss, air, runts, gone, log, top, runt, agreed;
+    uint32_t chip, otp, align, irq, loss, air, runts, gone, log, top, runt, agreed, ssn[16];
     /* the backplane */
     uint32_t erom[64], cc[0x400], pcie[0x400], ioctl[CORES], reset[CORES];
     uint32_t pmu[3][16], ind[0x400];
@@ -406,7 +406,7 @@ static void sent_mgmt(Brcm *s, const uint8_t *f, int n)
     case 0xd0:
         if (f[24] == 3 && f[25] == 0 && n >= 33) {      /* it wants to send aggregates */
             uint8_t r[9] = { 3, 1, f[26] }; memcpy(r + 5, f + 27, 2); memcpy(r + 7, f + 29, 2);
-            int tid = lduw_le_p(f + 27) >> 2 & 15; if (s->agreed >> tid & 1) { ERR(s, "asks again for aggregates of TID %d, which it may send", tid); } s->agreed |= 1u << tid;
+            int tid = lduw_le_p(f + 27) >> 2 & 15; if (s->agreed >> tid & 1) { ERR(s, "asks again for aggregates of TID %d, which it may send", tid); } s->agreed |= 1u << tid; s->ssn[tid] = lduw_le_p(f + 31) >> 4;
             SAY(s, "aggregates from the station: TID %d, window %d", lduw_le_p(f + 27) >> 2 & 15, lduw_le_p(f + 27) >> 6);
             mgmt(s, a, 0xd0, r, 9);
         } else if (f[24] == 3 && f[25] == 2) { s->agreed = 0;
@@ -416,6 +416,10 @@ static void sent_mgmt(Brcm *s, const uint8_t *f, int n)
 }
 static void sent_data(Brcm *s, uint8_t *f, int n)
 {
+    if (f[0] == 0x88 && s->agreed >> (f[24] & 15) & 1) {        /* (what lies before the window has been had already, for an access point) */
+        int tid = f[24] & 15, seq = lduw_le_p(f + 22) >> 4, behind = (s->ssn[tid] - seq) & 0xfff;
+        if (behind && behind < 0x800) { ERR(s, "frame %d of TID %d: the window begins with %d", seq, tid, s->ssn[tid]); } else if (((seq - 63 - s->ssn[tid]) & 0xfff) < 0x800) { s->ssn[tid] = (seq - 63) & 0xfff; }
+    }
     uint8_t b[2400]; int h = f[0] & 0x80 ? 26 : 24; bool enc = f[1] & 0x40;
     if (f[0] & 0x40) { return; }                /* (null data: are you there?) */
     if (!s->assoc || memcmp(f + 4, s->on->bssid, 6)) { SAY(s, "data without a network"); return; }
@@ -465,6 +469,7 @@ static bool sound(Brcm *s, int fifo, Msg *g, bool agg)
     if (memcmp(f + 10, s->conf.macaddr.a, 6)) { ERR(s, "a frame from another address"); }
     if (lduw_le_p(t + 20) >> 8 != chan) { SAY(s, "a frame for channel %d on channel %d", lduw_le_p(t + 20) >> 8, chan); return false; }
     if (chan > 14 && ft == 0) { ERR(s, "a CCK rate in the 5 GHz band"); }
+    if (agg && ft < 2) { ERR(s, "an aggregate with the %s rate %02x", ft ? "OFDM" : "CCK", p[0]); }
     if (!agg && ft == 1 && ((p[0] | p[1] << 8 | p[2] << 16) >> 5 & 0xfff) != n) { ERR(s, "PLCP (OFDM) says %d bytes, there are %d", (p[0] | p[1] << 8 | p[2] << 16) >> 5 & 0xfff, n); }
     if (!agg && ft >= 2 && (p[1] | p[2] << 8) != n) { ERR(s, "PLCP (HT) says %d bytes, there are %d", p[1] | p[2] << 8, n); }
     return true;
