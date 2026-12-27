@@ -162,7 +162,11 @@ card with any number whose registers answer nonsense (`tests/qemu/deadwifi.txt`)
 rings of its copy engines, with an access point with WPA2 and an open one behind it that lead to
 a `-netdev` of QEMU (`tests/qemu/ath10k.txt`): it says what the driver does wrong on
 stderr (`ath: ERROR`); with `msi=0` no interrupt ever arrives, with `crash=4000` its firmware
-fails 4 s after each association.
+fails 4 s after each association. `dev-testbrcm.c` is the same for Broadcom's BCM4313, or
+BCM43224 with `chip=43224`, and the driver `brcmsmac` (`tests/qemu/brcmsmac.txt`; `brcmsmac-load.txt`
+moves 60 MB each way): the cores of the chip, its SPROM or fuses (`otp=1`), microcode, shared
+memory and rings, the PHY as registers. `loss=9` loses every 9th frame, `air=30` makes the air
+slow enough for aggregates, `irq=0` is without interrupts, `runts=1` sends what is no frame.
 `devices/ps2-pad.patch` makes QEMU's PS/2 mouse a touchpad of Synaptics or Elantech
 (`tests/qemu/ps2pad.txt`).
 

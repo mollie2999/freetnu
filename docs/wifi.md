@@ -117,6 +117,7 @@ drivers are Linux's own, as far as their licence allows it (ISC, BSD):
 | `ath9k` | Qualcomm Atheros Wi-Fi 4 that `athn` does not know: AR9462, AR9565, QCA9565 and relatives |
 | `ath10k` | Qualcomm Atheros Wi-Fi 5: QCA6174, QCA9377, QCA988x, QCA9984 |
 | `mt76` | MediaTek MT7603, 7615, 7663, MT76x2, and MT7921/7925 cards that `mwx` does not know |
+| `brcmsmac` | Broadcom Wi-Fi 4 of the laptops of 2009 to 2014: BCM4313, 43224, 43225 |
 
 They run on a layer of our own (`kernel/compat/bsd/linuxwlan`), which is to them
 what Linux's mac80211 is, on top of OpenBSD's net80211. That one still scans, joins
@@ -131,7 +132,10 @@ of another) on the kernel's command line leaves one off for good.
 USB adapters that show a CD with their Windows driver first ("driver-free"
 adapters) are told to become network adapters.
 
-Still without a driver: Broadcom BCM4313, 43142, 43224, 43225, 4352 and 4360,
+`brcmsmac` receives and sends on 20 MHz channels and has no Bluetooth coexistence, as on
+Linux: a BCM4313 beside a busy Bluetooth headset is slow.
+
+Still without a driver: Broadcom BCM43142, 43227, 43228, 4352 and 4360,
 Realtek RTL8723BE, 8812AE, 8821AE and 8192EE, Marvell's Wi-Fi 5. Their drivers
 exist only under licences that we cannot use here, or need parts that do. A small
 USB adapter is the way out. `wifi hw` names the card and says so.
@@ -160,7 +164,8 @@ net80211, and on one below the layer for Linux's drivers
 (`wlansim=linux`, `linuxwlan/sim`). `tests/qemu/deadwifi.txt` starts every driver
 on cards that answer nonsense: they have to give up without harm. `ath10k` also runs
 whole, on a simulated QCA6174 (`tests/qemu/ath10k.txt`): firmware, scan, WPA2, traffic, lost
-interrupts, a firmware that fails. **What is still missing is reports from real cards.** If
+interrupts, a firmware that fails; and so does `brcmsmac`, on a simulated BCM4313 and BCM43224
+(`tests/qemu/brcmsmac.txt`, `brcmsmac-load.txt`). **What is still missing is reports from real cards.** If
 yours does not work, please open an issue with `dmesg` and `lspci -nn`; the
 kernel options for finding out more:
 
