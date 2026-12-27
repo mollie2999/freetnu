@@ -1,0 +1,15 @@
+WAIT login:
+SEND root\n
+WAIT assword
+SEND freetnu\n
+WAIT #
+SEND dmesg | grep -i "ahci\|sr[0-9]\|sd[a-z]"; lsblk; echo ON"E"\n
+WAIT ONE
+SEND for d in /dev/sd?; do dd if=$d bs=1M count=32 2>/dev/null | md5sum; dd if=/dev/urandom of=/tmp/r bs=1M count=5 2>/dev/null; dd if=/tmp/r of=$d bs=1M seek=40 conv=fsync 2>/dev/null; echo 3 > /proc/sys/vm/drop_caches; dd if=$d bs=1M skip=40 count=5 2>/dev/null | cmp - /tmp/r && echo good $d; done; for d in /dev/sr?; do dd if=$d bs=1M count=8 2>/dev/null | md5sum; done; echo TW"O"\n
+WAIT TWO
+SEND echo mem > /sys/power/state; sleep 3; echo 3 > /proc/sys/vm/drop_caches; for d in /dev/sd?; do dd if=$d bs=1M count=32 2>/dev/null | md5sum | sed "s/^/after sleep /"; done; dmesg | grep ahci | tail -5; echo THRE"E"\n
+SLEEP 7
+MON system_wakeup
+WAIT THREE
+SEND poweroff\n
+SLEEP 3

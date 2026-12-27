@@ -208,6 +208,11 @@ The guest side is `tests/virtio/vtest.c` (static, built with `zig cc`).
 firmware's memory map to memory that the bootloader does not map, with QEMU's
 debugger, as some laptops have it.
 
+`QEMU=... tests/qemu/ahci/run.sh ISO` reads and writes on SATA controllers that
+behave like those of 2005 to 2010: 32-bit memory only, disks that spin up when
+they are told to, firmware that names no ports, and more. It needs a QEMU built
+with `tests/qemu/devices/ahci-old.patch`.
+
 `python3 tests/qemu/laststop/run.py ISO KERNEL` stops the kernel on purpose while
 it starts: the next start has to be a careful one.
 

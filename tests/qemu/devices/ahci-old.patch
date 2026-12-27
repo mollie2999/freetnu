@@ -1,0 +1,170 @@
+--- a/hw/ide/ahci.c
++++ b/hw/ide/ahci.c
+@@ -356,9 +356,117 @@
+                       "AHCI port %d register %s, offset 0x%x: 0x%"PRIx32,
+                       port, AHCIPortReg_lookup[regnum], offset, val);
+         break;
++    }
++}
++
++/*
++ * FreeTNU's tests: the controller with the id "old" is like those of 2005 to
++ * 2010, with the peculiarities named in AHCI_OLD:
++ *   32     it reaches 4 GiB of memory
++ *   sss    a disk spins up when it is told to, and is there a little later
++ *   pi0    the firmware has not said which ports there are
++ *   mute   the firmware has not listened to the devices: they say what they are after a reset
++ *   ae     it has to be told several times that it is AHCI
++ *   slow   four seconds from a reset until a disk is ready
++ *   shaky  every 40th command ends in an error of the line
++ * Its PCI class is "other storage" (ich.c), so that SeaBIOS leaves it alone.
++ */
++static struct {
++    AHCIState *s;
++    bool b32, sss, pi0, mute, slow, shaky;
++    int ae;
++    unsigned n;
++    struct { bool spun, reset; int64_t up, busy; } p[32];
++} old;
++
++static int64_t old_now(void) { return qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL); }
++static void old_bad(const char *what, int port) { fprintf(stderr, "ahci: ERROR: port %d: %s\n", port, what); }
++
++static uint32_t old_read(hwaddr addr, uint32_t val)
++{
++    int port = (addr - 0x100) >> 7;
++    int64_t now = old_now();
++
++    if (old.ae) {
++        return 0;
+     }
++    if (addr == 0) {
++        return (val & ~(old.b32 ? 1u << 31 : 0)) | (old.sss ? 1u << 27 : 0);
++    }
++    if (addr < 0x100 || port >= 32) {
++        return addr == 0xC && old.pi0 ? 0 : val;
++    }
++    switch (addr & 0x7F) {
++    case 0x28:
++        return (old.sss && !old.p[port].spun) || now < old.p[port].up ? 0 : val;
++    case 0x20:
++        return old.mute && !old.p[port].reset ? 0x7F : now < old.p[port].busy ? 0xD0 : val;
++    case 0x24:
++        return (old.mute && !old.p[port].reset) || now < old.p[port].busy ? 0xFFFFFFFF : val;
++    }
++    return val;
+ }
+ 
++/* Is that all that comes of it? */
++static bool old_write(AHCIState *s, hwaddr addr, uint32_t val)
++{
++    int port = (addr - 0x100) >> 7;
++    int64_t now = old_now();
++    AHCIPortRegs *pr;
++
++    if (addr == 4 && old.ae) {
++        old.ae--;
++        return true;
++    }
++    if (addr < 0x100 || port >= s->ports) {
++        return false;
++    }
++    pr = &s->dev[port].port_regs;
++    switch (addr & 0x7F) {
++    case 0x18:
++        if ((val & 2) && !old.p[port].spun) {
++            old.p[port].spun = true;
++            old.p[port].up = now + 30;
++        }
++        if ((val & 1) && !(pr->cmd & 1) && (now < old.p[port].busy || (old.mute && !old.p[port].reset))) {
++            old_bad("started while the device is busy", port);
++        }
++        if ((val & 0x11) && old.b32 && (pr->lst_addr_hi || pr->fis_addr_hi)) {
++            old_bad("its memory lies above 4 GiB", port);
++        }
++        break;
++    case 0x2C:
++        if ((pr->scr_ctl & 15) == 1 && !(val & 15)) {
++            old.p[port].reset = true;
++            old.p[port].up = now + 8;
++            old.p[port].busy = old.slow ? now + 4000 : 0;
++        }
++        break;
++    case 0x38:
++        if (now < old.p[port].busy) {
++            old_bad("a command while the device is busy", port);
++        }
++        if (old.b32 && s->dev[port].lst) {
++            uint32_t *h = (uint32_t *)s->dev[port].lst, prd[4];
++            if (h[3]) {
++                old_bad("a command table above 4 GiB", port);
++            } else if (h[0] >> 16) {
++                dma_memory_read(s->as, h[2] + 0x80, prd, 16, MEMTXATTRS_UNSPECIFIED);
++                if (prd[1]) {
++                    old_bad("data above 4 GiB", port);
++                }
++            }
++        }
++        if (old.shaky && ++old.n % 40 == 0) {
++            pr->cmd_issue |= val;
++            pr->irq_stat |= 1 << 27;
++            return true;
++        }
++        break;
++    }
++    return false;
++}
++
+ static uint64_t ahci_mem_read_32(void *opaque, hwaddr addr)
+ {
+     AHCIState *s = opaque;
+@@ -398,6 +506,9 @@
+         trace_ahci_mem_read_32_default(s, addr, val);
+     }
+ 
++    if (s == old.s) {
++        val = old_read(addr, val);
++    }
+     trace_ahci_mem_read_32(s, addr, val);
+     return val;
+ }
+@@ -439,6 +550,9 @@
+     AHCIState *s = opaque;
+ 
+     trace_ahci_mem_write(s, size, addr, val);
++    if (s == old.s && old_write(s, addr, val)) {
++        return;
++    }
+ 
+     /* Only aligned reads are allowed on AHCI */
+     if (addr & 3) {
+@@ -1587,6 +1701,17 @@
+ 
+ void ahci_realize(AHCIState *s, DeviceState *qdev, AddressSpace *as)
+ {
++    if (qdev->id && !strcmp(qdev->id, "old")) {
++        const char *w = getenv("AHCI_OLD") ?: "";
++        old.s = s;
++        old.b32 = strstr(w, "32");
++        old.sss = strstr(w, "sss");
++        old.pi0 = strstr(w, "pi0");
++        old.mute = strstr(w, "mute");
++        old.ae = strstr(w, "ae") ? 3 : 0;
++        old.slow = strstr(w, "slow");
++        old.shaky = strstr(w, "shaky");
++    }
+     qemu_irq *irqs;
+     int i;
+ 
+--- a/hw/ide/ich.c
++++ b/hw/ide/ich.c
+@@ -133,6 +133,9 @@
+ 
+     pci_config_set_prog_interface(dev->config, AHCI_PROGMODE_MAJOR_REV_1);
+ 
++    if (DEVICE(dev)->id && !strcmp(DEVICE(dev)->id, "old")) {
++        pci_config_set_class(dev->config, PCI_CLASS_STORAGE_OTHER);
++    }
+     dev->config[PCI_CACHE_LINE_SIZE] = 0x08;  /* Cache line size */
+     dev->config[PCI_LATENCY_TIMER]   = 0x00;  /* Latency timer */
+     pci_config_set_interrupt_pin(dev->config, 1);

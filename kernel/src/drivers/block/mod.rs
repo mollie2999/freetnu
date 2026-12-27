@@ -62,6 +62,9 @@ pub trait Disk: Send {
     fn resume(&mut self, _lost: bool) {}
     /// The device takes no writes (a write-protected or read-only disk).
     fn read_only(&self) -> bool { false }
+    /// Is its controller in a chipset's RAID mode? "?": the descriptions of its RAIDs are
+    /// known (`raid_member`); otherwise whose they are, which nobody here can read.
+    fn raid(&self) -> &'static str { "" }
     fn model(&self) -> String;
     /// The serial number the disk reports; empty when it has none.
     fn serial(&self) -> String { String::new() }
@@ -226,19 +229,31 @@ pub enum Naming { Sd, Nvme, Vd, /// eMMC and SD cards
 
 pub fn register(dev: Box<dyn Disk>, nvme: bool) { register_as(dev, if nvme { Naming::Nvme } else { Naming::Sd }); }
 
-/// Is this one of the disks of a RAID that Intel's firmware has made? Whoever wrote
-/// to one of them alone would destroy it. Its description lies in the last sector
-/// but one, with the number of volumes at 0x39.
-fn raid_member(dev: &mut dyn Disk) -> bool {
+/// Is this one of the disks of a RAID that a chipset's firmware has made? Whoever wrote
+/// to one of them alone would destroy it. Intel's description lies in the last sector
+/// but one, with the number of volumes at 0x39. The others count only while the
+/// controller is in RAID mode: disks often carry what is left of an old one.
+fn raid_member(dev: &mut dyn Disk) -> Option<&'static str> {
     let (n, ss) = (dev.sectors(), dev.sector_size());
-    if n < 2048 || !(512..=4096).contains(&ss) { return false; }
+    if n < 8192 || !(512..=4096).contains(&ss) { return None; }
     let mut b = alloc::vec![0u8; ss];
-    dev.read(n - 2, &mut b) && b.starts_with(b"Intel Raid ISM Cfg Sig. ") && b[0x39] != 0
+    let mut has = |back: u64, word: &[u8]| dev.read(n - back, &mut b) && b.starts_with(word) && (back != 2 || word[0] != b'I' || b[0x39] != 0);
+    if has(2, b"Intel Raid ISM Cfg Sig. ") { return Some("Intel RST"); }
+    match dev.raid() {
+        "" => None,
+        "?" => {
+            let mut has = |back: u64, word: &[u8]| dev.read(n - back, &mut b) && b.starts_with(word);
+            if has(2, b"NVIDIA") { return Some("NVIDIA"); }
+            if has(1, &[0xDE, 0x11, 0xDE, 0x11]) { return Some("DDF"); }
+            [63, 255, 256, 16, 399, 591, 675, 735, 911, 974, 991, 951, 3087].into_iter().any(|k| has(k, b"Promise Technology, Inc.")).then_some("AMD, Promise")
+        }
+        who => Some(who),
+    }
 }
 
 /// Returns the index of the block device.
 pub fn register_as(mut dev: Box<dyn Disk>, naming: Naming) -> usize {
-    let raid = matches!(naming, Naming::Nvme | Naming::Sd) && raid_member(&mut *dev);
+    let raid = if matches!(naming, Naming::Nvme | Naming::Sd) { raid_member(&mut *dev) } else { None };
     let mut disks = DISKS.lock();
     // the lowest name not held by a disk that is still present (a removed
     // USB disk's letter is reused, as on Linux)
@@ -253,8 +268,12 @@ pub fn register_as(mut dev: Box<dyn Disk>, naming: Naming) -> usize {
     if !matches!(naming, Naming::Dm(_)) { crate::klog!("{}: {} {} [{} sectors of {} bytes, {}]", name, dev.kind(), dev.model(), dev.sectors(), dev.sector_size(), human(sz)); }
     let idx = disks.len();
     let sectors = dev.sectors();
-    if raid { crate::klog!("{}: part of a RAID made by the firmware (Intel RST): it can only be read, so that the RAID stays whole", name); }
-    let (ss, ro) = (dev.sector_size(), dev.read_only() || raid);
+    match raid {
+        Some("AMD") => crate::klog!("{}: the controller is in AMD's RAID mode: the disk can only be read, because it may be part of a RAID. With SATA mode \"AHCI\" in the firmware's settings it can be written", name),
+        Some(who) => crate::klog!("{}: part of a RAID made by the firmware ({}): it can only be read, so that the RAID stays whole", name, who),
+        None => {}
+    }
+    let (ss, ro) = (dev.sector_size(), dev.read_only() || raid.is_some());
     disks.push(Arc::new(Slot { ss: AtomicUsize::new(ss), sectors, ro, e: Mutex::new(DiskEntry { dev, name: name.clone(), major, minor_base, wrote: 1, safe: 0, flushing: None, lost: 0, line: VecDeque::new(), bytes: 0, want: 0 }) }));
     drop(disks);
     let b = add_blk(BlockDev { name, disk: idx, start: 0, count: sectors, part: 0, major, minor: minor_base, label: String::new(), uuid: String::new(), type_guid: String::new() });
