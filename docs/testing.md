@@ -169,7 +169,7 @@ frames, `amsdu=5` packs some together and sends them twice, `wide=1` makes the c
 160 MHz wide (`wifi status` then says 1921 Mbit/s), `vectors=0` leaves it one
 interrupt, `irq=0` none. `tests/qemu/iwlfail.txt` checks that the connection comes back by
 itself: with `crash=4000,crashes=3` the firmware fails, with `mute=45` it falls silent, with
-`away=8000` the access point is gone for 12 s. The firmware itself does not run in it: the
+`away=8000` the access point is gone for 12 s. `tests/qemu/iwlsleep.txt` puts the computer to sleep. The firmware itself does not run in it: the
 file `iwlwifi-gl-c0-fm-c0-c101.ucode` has to be in `/lib/firmware/intel/iwlwifi`, but what
 answers is the simulator.
 `devices/ps2-pad.patch` makes QEMU's PS/2 mouse a touchpad of Synaptics or Elantech
