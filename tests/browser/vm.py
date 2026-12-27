@@ -1,26 +1,33 @@
 """A computer in QEMU for bench.py: x86 (emulated on a Mac, KVM on Linux) or 64-bit ARM (at full speed on a Mac with such a
-processor). Its serial console, its keyboard, mouse and wheel, its screen."""
+processor). Its serial console, its keyboard, mouse and wheel, its screen.
+QEMU=PROGRAM: another QEMU for x86; QEMU_CARD="virtio-vga-gl": another card; QEMU_NESTED=1: that QEMU runs in a machine of its
+own (its sockets are then ports, and this computer is one network further away)."""
 import json, os, platform, random, re, socket, struct, subprocess, sys, time, zlib
 HERE = os.path.dirname(os.path.abspath(__file__)); ROOT = os.path.dirname(os.path.dirname(HERE))
 CLEAN = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b[()][A-Z0-9]|\r")
 
 class Machine:
     def __init__(self, iso, arm, port, out, w=1920, h=1080, mem="6G", smp=4, options="", more=[]):
-        self.port, self.w, self.h, self.out = port, w, h, out; self.qmp = os.path.join(out, "q"); same = arm == (platform.machine() in ("arm64", "aarch64"))
+        self.port, self.w, self.h, self.out = port, w, h, out; self.qmp = os.path.join(out, "q"); deep = os.environ.get("QEMU_NESTED"); same = arm == (platform.machine() in ("arm64", "aarch64"))
         fast = ["-accel", "hvf" if sys.platform == "darwin" else "kvm", "-cpu", "host"] if same and (sys.platform == "darwin" or os.path.exists("/dev/kvm")) else ["-accel", "tcg,thread=multi", "-cpu", "max"]
         self.fast = "tcg" not in fast[1]
         if arm:
             uefi = next(f for f in ("/opt/homebrew/share/qemu/edk2-aarch64-code.fd", "/usr/share/AAVMF/AAVMF_CODE.fd", "/usr/share/qemu/edk2-aarch64-code.fd") if os.path.exists(f))
             a = ["qemu-system-aarch64", "-M", "virt,gic-version=3", "-drive", f"if=pflash,format=raw,readonly=on,file={uefi}", "-device", f"virtio-gpu-pci,xres={w},yres={h}", "-drive", f"if=none,id=i,file={iso},format=raw,readonly=on", "-device", "virtio-blk-pci,drive=i,bootindex=0"]
         else:
-            a = [os.environ.get("QEMU", "qemu-system-x86_64"), "-M", "q35", "-vga", "none", "-device", f"VGA,xres={w},yres={h},vgamem_mb=64", "-drive", f"if=none,id=i,file={iso},format=raw,snapshot=on", "-device", "ide-hd,drive=i,bootindex=0"]
+            a = [os.environ.get("QEMU", "qemu-system-x86_64"), "-M", "q35", "-vga", "none", "-device", os.environ.get("QEMU_CARD", "VGA,vgamem_mb=64") + f",xres={w},yres={h}", "-drive", f"if=none,id=i,file={iso},format=raw,snapshot=on", "-device", "ide-hd,drive=i,bootindex=0"]
             if options: f = os.path.join(out, "options.txt"); open(f, "w").write(options); a += ["-fw_cfg", "name=opt/freetnu.cmdline,file=" + f]
-        a += [*fast, "-m", mem, "-smp", str(smp), "-display", "none", "-no-reboot", "-serial", f"tcp:127.0.0.1:{port},server=on,wait=off,logfile={out}/serial.txt", "-qmp", f"unix:{self.qmp},server=on,wait=off",
-              "-device", "qemu-xhci", "-device", "usb-kbd", "-device", "usb-tablet", "-netdev", "user,id=n0", "-device", "virtio-net-pci,netdev=n0" if arm else "e1000e,netdev=n0", *more]
+        a += [*fast, "-m", mem, "-smp", str(smp), "-display", "none", "-no-reboot", "-serial", f"tcp:127.0.0.1:{port},server=on,wait=off,logfile={out}/serial.txt", "-qmp", f"tcp:127.0.0.1:{port + 1},server=on,wait=off" if deep else f"unix:{self.qmp},server=on,wait=off",
+              "-device", "qemu-xhci", "-device", "usb-kbd", "-device", "usb-tablet", "-netdev", "user,id=n0" + (",net=10.5.0.0/24" if deep else ""), "-device", "virtio-net-pci,netdev=n0" if arm else "e1000e,netdev=n0", *more]
         self.p = subprocess.Popen(["nice", *a], stdin=subprocess.DEVNULL, stderr=open(os.path.join(out, "qemu.txt"), "w")); open(os.path.join(out, "pid"), "w").write(str(self.p.pid)); self.join()
     def join(self):
-        for _ in range(100):
-            try: self.s = socket.create_connection(("127.0.0.1", self.port), 2); self.q = socket.socket(socket.AF_UNIX); self.q.connect(self.qmp); break
+        deep = os.environ.get("QEMU_NESTED")
+        for _ in range(100 if not deep else 600):
+            try:
+                self.s = socket.create_connection(("127.0.0.1", self.port), 2)
+                if deep: self.q = socket.create_connection(("127.0.0.1", self.port + 1), 2); self.q.settimeout(3); self.q.recv(1, socket.MSG_PEEK); self.q.settimeout(None)
+                else: self.q = socket.socket(socket.AF_UNIX); self.q.connect(self.qmp)
+                break
             except OSError: time.sleep(.1)
         else: raise SystemExit(open(os.path.join(self.out, "qemu.txt")).read())
         self.f = self.q.makefile("rw"); self.f.readline(); self.ask("qmp_capabilities")

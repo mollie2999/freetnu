@@ -2,14 +2,15 @@
 """Why the browser is slow: the browser of a live image does the same things every time, and the times are written down.
 
   bench.py ISO OUT [--clothes DIR] [--pref NAME=VALUE]... [--css TEXT] [--only scroll,wheel,...] [--env NAME=VALUE]...
-           [--size 1920x1080] [--mem 6G] [--smp 4] [--port 9200] [--options "..."] [--files DIR] [--stay] [-- QEMU ARGS]
+           [--size 1920x1080] [--mem 6G] [--smp 4] [--port 9200] [--options "..."] [--files DIR] [--kernel FILE] [--stay] [-- QEMU ARGS]
 
 ISO: astraOS or the KDE edition of FreeTNU (x86_64; -aarch64 in the name: 64-bit ARM, which a Mac runs at full speed).
 --clothes: apps/browser/src of astraOS, instead of what the image has. --files: a tree that is laid over the root.
+--kernel: another kernel (kernel/target/.../release/freetnu) instead of the image's.
 --stay: the machine stays on afterwards (console on the port, root / freetnu).
 Results: OUT/result.json, and a table. What the parts are: PARTS below. The image itself is not changed.
 """
-import argparse, http.server, json, os, queue, re, shutil, subprocess, sys, tarfile, io, threading, time, urllib.parse
+import argparse, select, socket, http.server, json, os, queue, re, shutil, subprocess, sys, tarfile, io, threading, time, urllib.parse
 HERE = os.path.dirname(os.path.abspath(__file__)); sys.path[:0] = [HERE, os.path.join(HERE, "..", "..", "tools")]
 import vm
 
@@ -27,8 +28,12 @@ class Host:
             def do_GET(self):
                 p = urllib.parse.urlparse(self.path); host.log.append((time.time(), self.path))
                 if p.path == "/next":
-                    try: b = host.next.get(timeout=50)
-                    except queue.Empty: b = None
+                    b = None; end = time.time() + 50
+                    while b is None and time.time() < end:
+                        # (a browser that has been closed takes no work any more)
+                        if select.select([self.connection], [], [], 0)[0] and not self.connection.recv(1, socket.MSG_PEEK): return
+                        try: b = host.next.get(timeout=.2)
+                        except queue.Empty: pass
                     return self.give((b or "").encode(), "text/plain", 200 if b else 204)
                 if host.delay: time.sleep(host.delay)
                 if p.path == "/suggest": w = urllib.parse.parse_qs(p.query).get("q", [""])[0]; return self.give(json.dumps([f"{w} {x}" for x in ("roma", "meteo", "ricette", "notizie", "mappa", "prezzo", "2026", "immagini", "traduzione", "come si fa")]).encode())
@@ -98,7 +103,7 @@ def image(a, out):
     if subprocess.run(["cp", "-c", a.iso, iso], stderr=subprocess.DEVNULL).returncode: shutil.copyfile(a.iso, iso)
     os.chmod(iso, 0o644); conf = out_of(a.iso, "/boot/limine/limine.conf", out + "/limine.conf").decode(); conf = conf.replace("    module_path: boot():/boot/initrd.tar\n", "    module_path: boot():/boot/initrd.tar\n    module_path: boot():/boot/layer.tar\n"); conf = re.sub(r"^(    cmdline: .*)$", lambda m: re.sub(r" (quiet|splash|vt=off|astra\.live)\b", "", m[1]) + (" " + a.options if a.options else ""), conf, flags=re.M)
     layer(a, a.iso, out + "/layer.tar"); open(out + "/limine.conf", "w").write(conf)
-    r = subprocess.run(["xorriso", "-dev", iso, "-boot_image", "any", "keep", "-map", out + "/limine.conf", "/boot/limine/limine.conf", "-map", out + "/layer.tar", "/boot/layer.tar", "-commit"], capture_output=True, text=True)
+    r = subprocess.run(["xorriso", "-dev", iso, "-boot_image", "any", "keep", "-map", out + "/limine.conf", "/boot/limine/limine.conf", "-map", out + "/layer.tar", "/boot/layer.tar", *(["-map", a.kernel, "/boot/freetnu"] if a.kernel else []), "-commit"], capture_output=True, text=True)
     if "completed successfully" not in r.stderr: sys.exit(r.stderr)
     return iso
 
@@ -225,15 +230,15 @@ class Bench:
         """The address bar: from the key to the list below it, looked at from within."""
         self.go("idle.html"); time.sleep(2 * self.slow)
         r = self.host.tell("""
-          const u = win.gURLBar, v = [], w = []; let t = 0, got = null; const ear = { onQueryResults() { got?.(win.performance.now() - t); got = null; } }; u.controller.addListener(ear); u.focus(); u.value = "";
-          for (const c of "http meteo roma") { const first = new Promise(r => { got = r; win.setTimeout(() => r(2000), 2000); }); t = win.performance.now(); u.inputField.setRangeText(c, u.inputField.value.length, u.inputField.value.length, "end"); u.inputField.dispatchEvent(new win.InputEvent("input", { data: c, inputType: "insertText", bubbles: true })); await new Promise(r => win.requestAnimationFrame(() => win.setTimeout(r, 0))); v.push(win.performance.now() - t); w.push(await first); await new Promise(r => win.setTimeout(r, 120)); }
-          u.controller.removeListener(ear); u.view.close(); u.value = ""; const s = x => { x = [...x].sort((a, b) => a - b); return { mid: +x[x.length >> 1].toFixed(1), max: +x[x.length - 1].toFixed(1) }; }; return { picture: s(v), list: s(w) };""", 60 * self.slow); self.table["bar"] = r; print("bar", json.dumps(r), flush=True)
+          const u = win.gURLBar, v = [], w = []; let t = 0, got = null; const ear = { onQueryResults() { got?.(win.performance.now() - t); got = null; } }, c = u.controller ?? u; c.addListener ? c.addListener(ear) : c.addQueryListener(ear); u.focus(); u.value = "";
+          for (const l of "http meteo roma") { const first = new Promise(r => { got = r; win.setTimeout(() => r(2000), 2000); }); t = win.performance.now(); u.inputField.setRangeText(l, u.inputField.value.length, u.inputField.value.length, "end"); u.inputField.dispatchEvent(new win.InputEvent("input", { data: l, inputType: "insertText", bubbles: true })); await new Promise(r => win.requestAnimationFrame(() => win.setTimeout(r, 0))); v.push(win.performance.now() - t); w.push(await first); await new Promise(r => win.setTimeout(r, 120)); }
+          (c.removeListener ?? c.removeQueryListener).call(c, ear); u.view.close(); u.value = ""; const s = x => { x = [...x].sort((a, b) => a - b); return { mid: +x[x.length >> 1].toFixed(1), max: +x[x.length - 1].toFixed(1) }; }; return { picture: s(v), list: s(w) };""", 60 * self.slow); self.table["bar"] = r; print("bar", json.dumps(r), flush=True)
 PARTS = ["about", "calm", "scroll", "wheel", "typing", "results", "bar", "video", "idle"]
 
 def main():
     a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter); add = a.add_argument
     argv = sys.argv[1:]; more = argv[argv.index("--") + 1:] if "--" in argv else []; argv = argv[:argv.index("--")] if "--" in argv else argv
-    add("iso"); add("out"); add("--clothes"); add("--pref", action="append", default=[]); add("--css", default=""); add("--only", default=",".join(PARTS)); add("--env", action="append", default=[]); add("--size", default="1920x1080"); add("--mem", default="6G"); add("--smp", type=int, default=4); add("--port", type=int, default=9200); add("--options", default=""); add("--files"); add("--stay", action="store_true"); a = a.parse_args(argv)
+    add("iso"); add("out"); add("--clothes"); add("--pref", action="append", default=[]); add("--css", default=""); add("--only", default=",".join(PARTS)); add("--env", action="append", default=[]); add("--size", default="1920x1080"); add("--mem", default="6G"); add("--smp", type=int, default=4); add("--port", type=int, default=9200); add("--options", default=""); add("--files"); add("--kernel"); add("--stay", action="store_true"); a = a.parse_args(argv)
     a.qemu = more; a.size = tuple(map(int, a.size.split("x"))); a.arm = "aarch64" in os.path.basename(a.iso); a.kde = "kde" in os.path.basename(a.iso).lower(); a.out = os.path.abspath(a.out); os.makedirs(a.out, exist_ok=True); a.www = os.path.join(os.path.dirname(a.out), "www"); pictures(a.www)
     b = Bench(a)
     try:
