@@ -137,7 +137,8 @@ def devices(mode="modern", seg=0):
         for d, (size, ss, kind, serial) in want.items():
             got = r.get(d)
             check(got is not None and got[:3] == (size, ss, kind) and got[4] == serial, f"{d}: {size >> 20} MiB, {ss}-byte sectors, {kind}, serial {serial!r}", got)
-        check(len(r) == len(want), "no other disks", sorted(r))
+        # (sr0 is the disc it was started from)
+        check(set(r) - {"sr0"} == set(want), "no other disks", sorted(r))
         check(r.get("sda", ("",) * 5)[3] == "QEMU QEMU HARDDISK", "the SCSI model comes from INQUIRY", r.get("sda"))
         parts = vm.ok("cat /proc/partitions")
         for d, mm in (("vda", "254 0"), ("vdb", "254 16"), ("vdc", "254 32"), ("sda", "8 0"), ("sdb", "8 16")):
