@@ -76,7 +76,7 @@ def main():
         if mine == text: continue
         if what == "pull" and (mine is None or not d.patched(mine)):
             os.makedirs(os.path.dirname(path), exist_ok=True)
-            with open(path, "w", encoding="utf-8") as f: f.write(text)
+            with open(path, "w", encoding="latin-1") as f: f.write(text)
             print(f"{here}: copied"); continue
         if mine is None: print(f"{here}: missing"); bad += 1
         elif d.strip_freetnu(mine) != text: print(f"{here}: is not the original outside the blocks"); bad += 1
