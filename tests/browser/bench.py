@@ -259,6 +259,18 @@ class Bench:
           const u = win.gURLBar, v = [], w = []; let t = 0, got = null; const ear = { onQueryResults() { got?.(win.performance.now() - t); got = null; } }, c = u.controller ?? u; c.addListener ? c.addListener(ear) : c.addQueryListener(ear); u.focus(); u.value = "";
           for (const l of "http meteo roma") { const first = new Promise(r => { got = r; win.setTimeout(() => r(2000), 2000); }); t = win.performance.now(); u.inputField.setRangeText(l, u.inputField.value.length, u.inputField.value.length, "end"); u.inputField.dispatchEvent(new win.InputEvent("input", { data: l, inputType: "insertText", bubbles: true })); await new Promise(r => win.requestAnimationFrame(() => win.setTimeout(r, 0))); v.push(win.performance.now() - t); w.push(await first); await new Promise(r => win.setTimeout(r, 120)); }
           (c.removeListener ?? c.removeQueryListener).call(c, ear); u.view.close(); u.value = ""; const s = x => { x = [...x].sort((a, b) => a - b); return { mid: +x[x.length >> 1].toFixed(1), max: +x[x.length - 1].toFixed(1) }; }; return { picture: s(v), list: s(w) };""", 60 * self.slow); self.table["bar"] = r; print("bar", json.dumps(r), flush=True)
+    def tabs(self, n=16, mb=250):
+        """More tabs than the memory holds, each looked at once: are the old ones put away, or does something die?"""
+        r = []
+        for i in range(n):
+            t = time.time()
+            try:
+                o = self.host.tell("""const b = win.gBrowser, t = b.addTab(%s, { triggeringPrincipal: Services.scriptSecurityManager.getSystemPrincipal() }); b.selectedTab = t;
+                  for (let i = 0; i < 300 && !t.label.startsWith("heavy "); i++) await new Promise(r => win.setTimeout(r, 100));
+                  return { open: b.tabs.length, away: b.tabs.filter(t => t.hasAttribute("discarded") || !t.linkedPanel).length, dead: b.tabs.filter(t => t.hasAttribute("crashed")).length, ready: t.label.startsWith("heavy ") }""" % json.dumps(f"http://10.0.2.2:{self.host.port}/heavy.html?mb={mb}&n={i}"), 60 * self.slow)
+            except queue.Empty: print("the browser does not answer any more", flush=True); r.append(None); break
+            o["ms"] = round((time.time() - t) * 1000); o["free"] = int((re.findall(r"MemAvailable:\s*(\d+)", self.sh("cat /proc/meminfo", 60)) or [0])[0]) >> 10; r.append(o); print("  tab", i + 1, json.dumps(o), flush=True); time.sleep(3)
+        self.table["tabs"] = r; print("tabs: killed:", self.sh("dmesg | grep -iE 'out of memory|oom|killed' | tail -5 | cut -c1-160", 20), flush=True)
 PARTS = ["about", "calm", "scroll", "wheel", "typing", "results", "bar", "video", "idle"]
 
 def main():

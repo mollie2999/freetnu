@@ -1,0 +1,9 @@
+<!doctype html><meta charset=utf-8><title>heavy</title>
+<!-- a page that takes memory and touches all of it: heavy.html?mb=150 -->
+<body style="font:16px sans-serif"><p id=o>...</p>
+<script>
+const mb = +new URLSearchParams(location.search).get("mb") || 150, keep = [];
+let x = 1;
+for (let i = 0; i < mb; i++) { const a = new Uint32Array(1 << 18); for (let k = 0; k < a.length; k += 16) { x ^= x << 13; x ^= x >>> 17; x ^= x << 5; a[k] = x; } keep.push(a); }
+o.textContent = mb + " MB"; document.title = "heavy " + mb; window.keep = keep;
+</script>
