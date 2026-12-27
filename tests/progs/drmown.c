@@ -12,6 +12,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <grp.h>
+#include <linux/dma-buf.h>
 #include <poll.h>
 #include <setjmp.h>
 #include <signal.h>
@@ -23,6 +24,7 @@
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -226,7 +228,7 @@ static void other(int s)
     CHECK(refused(dma, pages * 4096ull, 4096));
     CHECK(refused(dma, 4096, pages * 4096ull));
     CHECK(refused(dma, -4096ull, 4096));
-    CHECK(simple || refused(dma, -4096ull, 8192));  // (simple: like any file, see mmap)
+    CHECK(refused(dma, -4096ull, 8192));
     CHECK(addfb(fd, W, H, W * 4, h, &fb) == 0);
     CHECK(gem_close(fd, h) == 0);       // A's own handle stays
     CHECK(import(fd, dma, &h) == 0);
@@ -343,6 +345,31 @@ static void sizes(int fd)
     CHECK(n < 65536 && n < room);
     for (int i = 0; i < n; i++) { struct drm_mode_destroy_blob b = { ids[i] }; ioctl(fd, DRM_IOCTL_MODE_DESTROYPROPBLOB, &b); }
     CHECK(blob(fd, d, 16, &id) == 0);
+}
+
+/* a shared buffer keeps its size and is only written by mapping it: one that
+ * could grow would take memory that counts for nobody */
+static void fixed(int fd)
+{
+    struct pic p;
+    CHECK(create(fd, 64, 64, &p) == 0);
+    int dma = export(fd, p.handle);
+    CHECK(dma >= 0 && lseek(dma, 0, SEEK_END) == (off_t)p.size);
+    FAILS(ftruncate(dma, 1l << 40), EINVAL);
+    FAILS(ftruncate(dma, 0), EINVAL);
+    CHECK(fallocate(dma, 0, 0, 1 << 20) < 0);
+    CHECK(pwrite(dma, "x", 1, 1 << 20) < 0 && write(dma, "x", 1) < 0);
+    struct stat st;
+    CHECK(fstat(dma, &st) == 0 && lseek(dma, 0, SEEK_END) == (off_t)p.size);
+    struct dma_buf_sync s = { DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE };
+    CHECK(ioctl(dma, DMA_BUF_IOCTL_SYNC, &s) == 0);
+    s.flags = 0x40;
+    FAILS(ioctl(dma, DMA_BUF_IOCTL_SYNC, &s), EINVAL);
+    struct pollfd w = { dma, POLLIN | POLLOUT, 0 };
+    CHECK(poll(&w, 1, 0) == 1 && w.revents == (POLLIN | POLLOUT));      // nobody draws in it
+    close(dma);
+    double t = now();
+    CHECK(destroy(fd, p.handle) == 0 && now() - t < 0.2);
 }
 
 /* files are no buffers: neither one of the disk nor a memfd */
@@ -485,6 +512,7 @@ int main(int argc, char **argv)
 
     sizes(fd);
     files(fd);
+    fixed(fd);
     vblank(fd);
     if (simple) damage(fd);
     close(fd);

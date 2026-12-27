@@ -20,7 +20,7 @@ use crate::arch::pit::uptime_us;
 use crate::arch::smp;
 use crate::compat::payers;
 use crate::fs::devfile::{self, DevFile};
-use crate::fs::file::{POLLIN, POLLOUT};
+use crate::fs::file::{O_CLOEXEC, O_RDWR, POLLIN, POLLOUT};
 use crate::fs::vfs::Node;
 use crate::mm::paging::Backing;
 use crate::mm::shm::ShmObj;
@@ -134,25 +134,55 @@ fn next_id() -> u32 {
 static MADE: Mutex<Vec<(Weak<ShmObj>, u64, u64)>> = Mutex::new(Vec::new());
 
 /// Buffers nobody has any more no longer count for the program that made them.
-fn settle() {
+pub fn settle() {
     MADE.lock().retain(|(o, who, pages)| { let there = o.strong_count() != 0; if !there { payers::dumb(*who, -(*pages as i64), 0); } there });
 }
 /// The program has let go of `obj`. If nobody else has it, its pages are given
 /// back a few at a time, a screen has thousands: the others get their turn in
 /// between. Called with nothing locked, by a system call or a kernel thread.
 fn let_go(obj: Arc<ShmObj>) {
-    const PIECE: u64 = 1 << 20;
-    let mut size = obj.size();
-    while size > 0 && Arc::strong_count(&obj) == 1 {
-        size = (size - 1) / PIECE * PIECE;
-        obj.truncate(size);
+    while Arc::strong_count(&obj) == 1 && obj.shed(256) {
         // (the first is for those on this processor, the second for the rest)
         if crate::kthread::should_yield() { crate::kthread::yield_now(); } else { smp::breathe(); }
     }
     drop(obj);
     settle();
 }
-fn is_dumb(obj: &Arc<ShmObj>) -> bool { MADE.lock().iter().any(|(o, ..)| core::ptr::eq(o.as_ptr(), Arc::as_ptr(obj))) }
+
+/// A dumb buffer as a descriptor, for another open file or another program: it
+/// can be mapped and imported. Not a file of shared memory, whose size and
+/// contents every holder could change with ftruncate and write.
+struct DmaBuf(Arc<ShmObj>);
+
+impl DevFile for DmaBuf {
+    fn label(&self) -> String { String::from("/dmabuf:") }
+    fn any(&self) -> Option<&dyn core::any::Any> { Some(self) }
+    fn size(&self) -> Option<u64> { Some(self.0.size()) }
+    /// No fences here: nobody has to wait for the picture (KWin asks).
+    fn poll(&self) -> u16 { POLLIN | POLLOUT }
+    fn stamp(&self) -> Option<u64> { Some(self as *const _ as u64) }
+    fn ioctl(&self, req: u64, arg: u64) -> i64 {
+        match req {
+            // DMA_BUF_IOCTL_SYNC: the program and the "card" use the same memory
+            0x4008_6200 => match crate::syscall::get::<u64>(arg) { Ok(f) if f & !7 == 0 && f & 3 != 0 => 0, Ok(_) => -22, Err(e) => e },
+            0x4004_6201 | 0x4008_6201 => 0, // DMA_BUF_SET_NAME
+            _ => -25,
+        }
+    }
+    fn mmap(&self, off: u64, len: u64, _prot: u32, shared: bool) -> Result<Backing, i64> { part(&self.0, off, len, shared) }
+}
+impl Drop for DmaBuf {
+    // (whoever closes it may have something locked)
+    fn drop(&mut self) { let o = self.0.clone(); crate::kthread::WORK.queue(move || let_go(o)); }
+}
+
+/// [offset, offset + len) of a buffer for a program's memory: no more of it
+/// than there is.
+fn part(obj: &Arc<ShmObj>, offset: u64, len: u64, shared: bool) -> Result<Backing, i64> {
+    let size = crate::mm::align_up(obj.size(), PAGE_SIZE);
+    if len > size || offset > size - len { return Err(-22); }
+    Ok(Backing::Shm { obj: obj.clone(), offset, shared })
+}
 
 pub fn present() -> bool { super::fbdev::info().is_some() }
 
@@ -462,10 +492,7 @@ impl DevFile for Card {
     /// than there is.
     fn mmap(&self, off: u64, len: u64, _prot: u32, _shared: bool) -> Result<Backing, i64> {
         let obj = self.my.lock().handles.get(&((off >> MAP_SHIFT) as u32)).cloned().ok_or(-22i64)?;
-        let offset = off & ((1 << MAP_SHIFT) - 1);
-        let size = crate::mm::align_up(obj.size(), PAGE_SIZE);
-        if len > size || offset > size - len { return Err(-22); }
-        Ok(Backing::Shm { obj, offset, shared: true })
+        part(&obj, off & ((1 << MAP_SHIFT) - 1), len, true)
     }
     fn ioctl(&self, req: u64, arg: u64) -> i64 {
         if req >> 8 & 0xff != 0x64 { return -25; }
@@ -553,14 +580,14 @@ impl Card {
         if b.len() < 12 { return -22; }
         if nr == 0x2d {
             let Some(obj) = self.my.lock().handles.get(&r32(b, 0)).cloned() else { return -2 };
-            let fd = crate::syscall::anon::dmabuf_fd(obj, r32(b, 4) & 0o2000000 != 0);
+            let fd = devfile::install(Arc::new(DmaBuf(obj)), O_RDWR | r32(b, 4) & O_CLOEXEC);
             if fd < 0 { return fd; }
             w32(b, 8, fd as u32);
         } else {
             let fd = r32(b, 8) as i32;
             if fd < 0 { return -9; }
-            // (a file is shared memory, too, and may be one the program can only read)
-            let obj = match crate::syscall::anon::shm_of_fd(fd as u64) { Ok(o) if is_dumb(&o) => o, Ok(_) => return -22, Err(e) => return e };
+            // (shared memory of other kinds is no buffer: the program may only read it)
+            let Some(obj) = devfile::get(fd as u64).and_then(|d| Some(d.any()?.downcast_ref::<DmaBuf>()?.0.clone())) else { return if crate::syscall::get_fd(fd as u64).is_ok() { -22 } else { -9 } };
             let found = self.my.lock().handles.iter().find(|(_, d)| Arc::ptr_eq(d, &obj)).map(|(h, _)| *h);
             match found.map_or_else(|| self.new_handle(obj), Ok) { Ok(h) => w32(b, 0, h), Err(e) => return e }
         }
