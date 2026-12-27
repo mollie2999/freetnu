@@ -20,13 +20,19 @@ pub extern "C" fn program() -> u64 {
 }
 
 /// `n` pages more (or less) for buffers of `program`. False: that is too much
-/// for one program, three quarters of all memory.
+/// for one program, three quarters of all memory. Only a program that asks for
+/// itself is told so. When another one needs room on the card, or a driver
+/// clears the card for a sleep, buffers move to the computer's memory: that
+/// must not fail for the one who has nothing to do with them, so they only
+/// count (and the program is the first to go when memory runs out).
 #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 pub fn charge(program: u64, n: i64) -> bool {
     if program == 0 || n == 0 { return true; }
     let most = pmm::stats().0 as i64 / 4 * 3;
+    let full = n > 0 && { let all = PAYERS.lock(); all.get(&program).map_or(0, |p| p.pages) + n > most };
+    // (PAYERS is not locked here: PROCS comes before it, see `held`)
+    if full && self::program() == program { return false; }
     let mut all = PAYERS.lock();
-    if n > 0 && all.get(&program).map_or(0, |p| p.pages) + n > most { return false; }
     let p = all.entry(program).or_insert_with(|| Payer { pages: 0, dumb: 0, group: crate::cgroup::data() });
     let n = n.max(-p.pages);
     p.pages += n;

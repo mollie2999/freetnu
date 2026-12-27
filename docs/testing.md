@@ -123,7 +123,7 @@ Battlemage, `0xb080` Panther Lake, `0x9a49` Tiger Lake. It draws nothing.
 `python3 tests/qemu/devices/mkxefw.py DIR` writes firmware files with valid
 headers and no code. `tests/qemu/xe.txt` then loads the driver and runs
 `tests/progs/xetest.c`: buffers, mappings, copies, fences, 500 batches in a row,
-and a batch that hangs. What a real card would not accept is printed as
+a batch that hangs, and one program that wants all the memory. What a real card would not accept is printed as
 `xe: ERROR`.
 
 The older `i915` driver runs on the same card with `devid=0x9a49` and
