@@ -72,6 +72,8 @@ pub struct Disk {
 }
 
 static DISKS: Mutex<Vec<Arc<Disk>>> = Mutex::new(Vec::new());
+/// Is a file system on a disk being changed at this moment? (guard.rs)
+pub fn at_work() -> bool { DISKS.try_lock().is_none_or(|l| l.iter().any(|d| d.fs.is_locked() || d.sync.is_locked())) }
 static MOUNTED: AtomicBool = AtomicBool::new(false);
 /// RAM trees grafted over on-disk directories at boot: (parent, name, disk node).
 static GRAFTS: Mutex<Vec<(Arc<Node>, String, Arc<Node>)>> = Mutex::new(Vec::new());

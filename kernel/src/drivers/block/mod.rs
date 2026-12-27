@@ -198,7 +198,7 @@ pub fn init() -> usize {
     mmc::probe();
     crate::drivers::virtio::probe_disks();
     let n = DISKS.lock().len();
-    for i in 0..n { scan_partitions(i); }
+    for i in 0..n { crate::guard::run("partitions", || scan_partitions(i)); }
     n
 }
 

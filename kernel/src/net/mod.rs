@@ -185,8 +185,11 @@ pub fn init() {
     if !crate::rng::selftest() { crate::klog!("random: WARNING: ChaCha20 self-test FAILED"); }
     if !wlan::crypto::selftest() { crate::klog!("net: WARNING: 802.11 crypto self-test FAILED"); }
     crate::klog!("net: BSD-style TCP/IP stack: IPv4, IPv6 (SLAAC), ICMP, UDP, TCP (NewReno), AF_UNIX, AF_PACKET");
-    crate::drivers::net::probe();
+    crate::guard::run("network cards", crate::drivers::net::probe);
 }
+
+/// What a failure of `poll` had locked (guard.rs).
+pub fn free() { unsafe { NET.force_unlock(); } }
 
 /// Timer tick: receive frames, run protocol timers.
 pub fn poll() {

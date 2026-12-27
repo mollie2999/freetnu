@@ -201,12 +201,15 @@ type Entry = Box<dyn FnOnce() + Send + 'static>;
 extern "C" fn kthread_start(arg: *mut Entry) -> ! {
     crate::arch::smp::bkl_enter();
     let f = unsafe { Box::from_raw(arg) };
-    f();
+    let name = proc::with_current(|p| p.name.clone());
+    // (without these two memory and disks are not looked after: no going on)
+    if matches!(name.as_str(), "reaper" | "disk") { f(); } else { crate::guard::run(&name, f); }
     exit()
 }
 
 /// End the calling kernel thread.
 pub fn exit() -> ! {
+    crate::guard::forget();
     proc::with_current(|p| {
         assert!(p.kthread, "kthread::exit called by a process");
         p.autoreap = true; proc::runq::died();
@@ -265,7 +268,7 @@ impl WorkQueue {
         spawn(name, move || loop {
             let next = self.items.lock().pop_front();
             match next {
-                Some(f) => { f(); self.done.fetch_add(1, Ordering::Release); kwakeup(self.chan() + 1); }
+                Some(f) => { crate::guard::run("kernel work", f); self.done.fetch_add(1, Ordering::Release); kwakeup(self.chan() + 1); }
                 None => { ksleep(self.chan(), 0, false); }
             }
         });
@@ -334,7 +337,7 @@ pub fn tick() {
             let k = match c.keys().next() { Some(k) if k.0 <= now => *k, _ => { CALLOUT_DUE.store(c.keys().next().map_or(u64::MAX, |k| k.0), Ordering::Release); return; } };
             c.remove(&k)
         };
-        if let Some(c) = due { (c.f)(c.arg); }
+        if let Some(c) = due { crate::guard::run("timer", || (c.f)(c.arg)); }
     }
 }
 

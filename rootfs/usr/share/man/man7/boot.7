@@ -246,6 +246,16 @@ kernel messages keep appearing on the console after the start.
 Without it they go only to the buffer that
 .Xr dmesg 8
 shows once the units have started.
+.It Cm guard=off
+Stop with a page that says why when a driver fails.
+By default the kernel leaves the failing device out and goes on; which it
+was stands in
+.Pa /proc/driver/failed
+and in the kernel log.
+.It Cm fail= Ns Ar name , Cm fault= Ns Ar name , Cm deep= Ns Ar name
+For tests: the first work whose name begins with
+.Ar name
+panics, reads from an address that does not exist, or runs out of stack.
 .It Cm init= Ns Ar path
 The program to run as the first process.
 The default is

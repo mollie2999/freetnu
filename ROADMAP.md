@@ -166,6 +166,21 @@
 - [x] Read-only disks: `BLKROGET`, `EPERM` on write, `mount` falls back to
   read-only; `dd` reports read errors
 
+## Done (0.5.23, a failing driver no longer stops the computer)
+
+- [x] Work of drivers is guarded (`guard.rs`): a panic or a fault while a device
+  is started, in an interrupt, a kernel thread, a timer or the firmware's ACPI
+  code leaves out that device; one in a system call ends the program
+- [x] `/proc/driver/failed` says what was left out and where it failed
+- [x] The stop page names the reason, readable on a photograph
+- [x] `tests/qemu/guard/run.sh`: every part of the start fails once, on purpose
+
+Not yet: on 64-bit ARM a kernel stack that runs out is not noticed at the page below it
+(`deep=kworker` in the test).
+
+Next: what failed on the ThinkPad (11th generation Core, started from a USB
+stick) that this was written for: `/proc/driver/failed`, or a photograph of the page.
+
 ## Done (0.5.22, PCs without keyboard, mouse and network)
 
 - [x] Intel VT-d is switched off when the firmware leaves it on (`vtd.rs`,

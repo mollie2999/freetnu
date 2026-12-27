@@ -42,7 +42,7 @@ pub fn probe() {
             crate::klog!("ahci: {:02x}:{:02x}.{} is in RAID/vendor mode ({:04x}:{:04x}); set SATA mode to AHCI in the firmware setup", d.bus, d.dev, d.func, d.vendor, d.device);
             if d.subclass == 0x04 { continue; }
         }
-        unsafe { attach(&d); }
+        crate::guard::run("SATA controller", || unsafe { attach(&d) });
     }
 }
 

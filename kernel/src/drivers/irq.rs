@@ -332,9 +332,21 @@ pub fn dispatch(vector: u8) {
     // (for tests: as if the message had never arrived)
     if lose(l.name) { TOTAL[i].store(0, Ordering::Relaxed); return; }
     LAST[i].store(now, Ordering::Relaxed);
-    let (f, a) = (l.handler, l.arg);
+    let (f, a, name) = (l.handler, l.arg, l.name);
     drop(lines);
-    f.call(a);
+    if crate::guard::run(name, || f.call(a)).is_none() {
+        // its driver is in an unknown state: it is not called again
+        if let Some(l) = MSI.lock().get_mut(i) { l.off = true; mask(l); }
+    }
+}
+
+/// What interrupts are established now, for `undo`.
+pub fn mark() -> (Vec<bool>, u32) { (MSI.lock().iter().map(|l| l.free).collect(), NEXT_INTX.load(Ordering::Relaxed)) }
+/// The driver that asked for those that came after `mark` has failed: they are let go.
+pub fn undo((free, next): (Vec<bool>, u32)) {
+    for (i, l) in MSI.lock().iter_mut().enumerate() { if !l.free && free.get(i).copied().unwrap_or(true) { mask(l); l.free = true; } }
+    let ids: Vec<u32> = INTX.lock().iter().filter(|x| x.id >= next).map(|x| x.id).collect();
+    for i in ids { disestablish_intx(i); }
 }
 
 /// `irq.lose=NAME`: are this driver's messages to be lost?
@@ -425,9 +437,9 @@ pub fn disestablish_intx(id: u32) {
 }
 
 fn call_intx(irq: Option<u8>) -> bool {
-    let list: Vec<(Handler, usize)> = INTX.lock().iter().filter(|x| irq.map_or(true, |i| x.irq == i)).map(|x| (x.handler, x.arg)).collect();
+    let list: Vec<(Handler, usize, u32, &'static str)> = INTX.lock().iter().filter(|x| irq.map_or(true, |i| x.irq == i)).map(|x| (x.handler, x.arg, x.id, x.name)).collect();
     let mut any = false;
-    for (f, a) in list { any |= f.call(a); }
+    for (f, a, id, name) in list { match crate::guard::run(name, || f.call(a)) { Some(r) => any |= r, None => disestablish_intx(id) } }
     any
 }
 
@@ -452,13 +464,13 @@ pub fn tick() {
     quiet();
     let t = crate::arch::pit::ticks();
     let slow = t % 100 == 0;
-    let list: Vec<(Handler, usize)> = {
+    let list: Vec<(Handler, usize, u32, &'static str)> = {
         let Some(l) = INTX.try_lock() else { return };
         if l.is_empty() { return; }
         let off = PIC_OFF.load(Ordering::Relaxed);
-        l.iter().filter(|x| slow || x.irq == 0 || off & (1 << x.irq) != 0 || PIC_TOTAL[x.irq as usize].load(Ordering::Relaxed) == 0).map(|x| (x.handler, x.arg)).collect()
+        l.iter().filter(|x| slow || x.irq == 0 || off & (1 << x.irq) != 0 || PIC_TOTAL[x.irq as usize].load(Ordering::Relaxed) == 0).map(|x| (x.handler, x.arg, x.id, x.name)).collect()
     };
-    for (f, a) in list { f.call(a); }
+    for (f, a, id, name) in list { if crate::guard::run(name, || f.call(a)).is_none() { disestablish_intx(id); } }
 }
 
 /// /proc/interrupts lines.

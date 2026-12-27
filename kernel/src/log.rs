@@ -15,6 +15,8 @@ static READ: AtomicU64 = AtomicU64::new(0);
 static CLEARED: AtomicU64 = AtomicU64::new(0);
 static HEAP_READY: AtomicBool = AtomicBool::new(false);
 
+/// Is somebody writing at this moment? (guard.rs)
+pub fn locked() -> bool { DMESG.is_locked() }
 pub fn heap_ready() { HEAP_READY.store(true, Ordering::Relaxed); }
 
 pub struct KWriter { pub to_console: bool }

@@ -83,7 +83,7 @@ impl Station for Bsd {
 }
 
 impl NetDriver for Bsd {
-    fn transmit(&mut self, frame: &[u8]) -> bool { unsafe { freetnu_if_transmit(self.fi, frame.as_ptr(), frame.len()) == 0 } }
+    fn transmit(&mut self, frame: &[u8]) -> bool { crate::guard::run("network card", || unsafe { freetnu_if_transmit(self.fi, frame.as_ptr(), frame.len()) == 0 }) == Some(true) }
     fn receive(&mut self) -> Option<Vec<u8>> { None }
     fn link_up(&self) -> bool { unsafe { freetnu_if_state(self.fi, LINK) == 1 } }
     fn station(&mut self) -> Option<&mut dyn Station> { if self.wlan { Some(self) } else { None } }

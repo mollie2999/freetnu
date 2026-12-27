@@ -553,7 +553,7 @@ pub fn probe() {
     if want == "off" { return; }
     let devs: Vec<PciDevice> = pci::DEVICES.lock().iter().filter(|d| d.class == 0x08 && d.subclass == 0x05).cloned().collect();
     for d in devs {
-        let Some(h) = attach(&d, match want { "slow" => Speed::Slow, "hs" => Speed::High, _ => Speed::Hs200 }) else { continue };
+        let Some(Some(h)) = crate::guard::run("card reader", || attach(&d, match want { "slow" => Speed::Slow, "hs" => Speed::High, _ => Speed::Hs200 })) else { continue };
         let h = Arc::new(Mutex::new(h));
         let disk = if h.lock().removed() { crate::klog!("mmc {:02x}:{:02x}.{}: card reader, empty", d.bus, d.dev, d.func); None } else { insert(&h) };
         if !h.lock().builtin() { SLOTS.lock().push((h, disk)); }

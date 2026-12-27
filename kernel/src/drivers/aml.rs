@@ -114,12 +114,14 @@ fn tables() -> Vec<(u64, u64)> {
     crate::drivers::acpi::addresses().into_iter().map(|p| (p, len(p))).filter(|(_, l)| (36..=16 << 20).contains(l)).collect()
 }
 
+#[cfg(target_os = "none")]
+static STACK: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+
 /// Run on a stack of its own: firmware nests its terms and methods as it
 /// likes, and a kernel stack is small. (Interrupts are off, nothing sleeps.)
 fn on_stack<T>(f: impl FnOnce() -> T) -> T {
     #[cfg(target_os = "none")]
     {
-        static STACK: Mutex<Vec<u8>> = Mutex::new(Vec::new());
         let mut s = STACK.lock();
         if s.is_empty() { *s = alloc::vec![0; 512 * 1024]; }
         let top = (s.as_ptr() as usize + s.len()) & !63;
@@ -133,6 +135,9 @@ fn on_stack<T>(f: impl FnOnce() -> T) -> T {
     #[cfg(not(target_os = "none"))]
     f()
 }
+
+/// The stack of its own is free again after a failure (guard.rs).
+fn free() { #[cfg(target_os = "none")] unsafe { STACK.force_unlock(); } }
 
 static LOADED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 pub fn loaded() -> bool { LOADED.load(Ordering::Relaxed) }
@@ -247,14 +252,14 @@ pub fn load() -> Result<usize, String> {
     // (a DSDT of revision 1 calculates with 32 bits)
     let mut i = Vm::new(host::mem_read(dsdt.0 + 8, 1) >= 2);
     let t0 = host::now_us();
-    on_stack(|| {
+    crate::guard::run("ACPI", || on_stack(|| {
         for t in core::iter::once(dsdt).chain(all.iter().copied().filter(|t| is(t, b"SSDT"))) {
             if let Err(e) = i.table(&code(t)) { crate::klog!("acpi: table at {:#x}: {}", t.0, e); }
         }
         i.again();
         setup_ec(&mut i);
         i.initialize();
-    });
+    })).ok_or_else(|| { free(); RSDP.store(0, Ordering::Relaxed); String::from("the interpreter failed on this firmware's code") })?;
     *INTERP.lock() = Some(i);
     LOADED.store(true, Ordering::Relaxed);
     let n = count_devices();
@@ -310,7 +315,11 @@ pub fn eval(path: &str, args: Vec<WrappedObject>) -> Result<WrappedObject, Strin
     };
     let i = g.as_mut().ok_or("the AML namespace is not loaded")?;
     let args = args.iter().map(|a| Vm::import(a)).collect();
-    let r = on_stack(|| i.eval(path, args));
+    let Some(r) = crate::guard::run("ACPI", || on_stack(|| i.eval(path, args))) else {
+        free();
+        SLOW.lock().push((String::from(path), 2));
+        return Err(String::from("the interpreter failed: not tried again"));
+    };
     if matches!(&r, Err(e) if e == vm::TOO_LONG) {
         let mut s = SLOW.lock();
         match s.iter_mut().find(|(p, _)| p == path) { Some((_, n)) => *n += 1, None => s.push((String::from(path), 1)) }

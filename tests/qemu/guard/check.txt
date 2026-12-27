@@ -1,0 +1,9 @@
+WAIT login:
+SEND root\n
+WAIT assword:
+SEND freetnu\n
+WAIT #
+SEND sleep 15; cat /proc/driver/failed; dmesg | grep -A1 guard: ; ls /dev/input; ifconfig -a | grep mtu; echo ONE-""OK\n
+WAIT ONE-OK
+SEND sh -c 'echo t > /proc/sysrq-trigger'; dmesg | grep "program is ended"; ls / | head -3; echo TWO-""OK\n
+WAIT TWO-OK

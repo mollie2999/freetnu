@@ -108,14 +108,14 @@ pub fn dispatch(frame: *mut TrapFrame) -> *mut TrapFrame {
             crate::drivers::keyboard::tick();
             crate::drivers::xhci::poll();
             crate::drivers::uhid::poll();
-            crate::drivers::sound::tick();
+            { static OFF: AtomicU32 = AtomicU32::new(0); crate::guard::part("sound", &OFF, crate::drivers::sound::tick, crate::drivers::sound::free); }
             proc::tick();
             crate::kthread::tick();
-            crate::compat::bsd::tick();
+            { static OFF: AtomicU32 = AtomicU32::new(0); crate::guard::part("clock of the drivers", &OFF, crate::compat::bsd::tick, || {}); }
             crate::drivers::irq::tick();
             crate::rng::interrupt();
-            crate::drivers::virtio::tick();
-            crate::net::poll();
+            { static OFF: AtomicU32 = AtomicU32::new(0); crate::guard::part("virtio", &OFF, crate::drivers::virtio::tick, || {}); }
+            { static OFF: AtomicU32 = AtomicU32::new(0); crate::guard::part("packets", &OFF, crate::net::poll, crate::net::free); }
             crate::drivers::console::tick();
             crate::drivers::power::pace();
             }
@@ -209,6 +209,8 @@ pub fn paranoid(tf: &mut TrapFrame) {
 }
 
 fn kernel_fault(tf: &TrapFrame) -> ! {
+    // (a machine check is not a driver's fault: it goes on being one)
+    if tf.vector != 18 { crate::guard::rescue(|| alloc::format!("{} at {}, address {:#x}", EXC_NAMES[tf.vector as usize], place(tf.rip), cpu::read_cr2()), tf.rbp); }
     crate::arch::smp::halt_others();
     unsafe { crate::drivers::console::force_unlock(); }
     kprintln!("\n\x1b[41;97m KERNEL PANIC \x1b[0m CPU exception: {} (vector {})", EXC_NAMES[tf.vector as usize], tf.vector);
@@ -218,7 +220,7 @@ fn kernel_fault(tf: &TrapFrame) -> ! {
     let trace = backtrace(tf.rbp);
     let (name, code) = crate::drivers::bsod::stop_name(tf.vector);
     let detail = alloc::vec![
-        alloc::format!("{} at {:#x}, address {:#x}", EXC_NAMES[tf.vector as usize], tf.rip, cpu::read_cr2()),
+        alloc::format!("{} at {}, address {:#x}", EXC_NAMES[tf.vector as usize], place(tf.rip), cpu::read_cr2()),
         tf.text().chars().take(70).collect(),
         alloc::format!("pid {} - call trace {}", proc::current_pid(), trace),
     ];
@@ -226,19 +228,32 @@ fn kernel_fault(tf: &TrapFrame) -> ! {
     cpu::halt_forever();
 }
 
+/// An address of code as a photograph of the stop screen has to give it: from the
+/// start of the driver's image, or from that of the kernel, which is elsewhere at
+/// every start.
+pub fn place(a: u64) -> alloc::string::String {
+    if let Some((name, off)) = crate::kmod::image_of(a) { return alloc::format!("{}+{:x}", name, off); }
+    match crate::limine::EXECUTABLE_ADDRESS.response() { Some(r) if a >= r.virtual_base => alloc::format!("k+{:x}", a - r.virtual_base), _ => alloc::format!("{:x}", a) }
+}
+
 /// Print the call trace; returns the first return addresses, short form.
-pub fn backtrace(mut rbp: u64) -> alloc::string::String {
+pub fn backtrace(rbp: u64) -> alloc::string::String {
     kprintln!("  Call trace:");
+    trace(rbp, |ret| match crate::kmod::image_of(ret) {
+        Some((name, off)) => kprintln!("    [<{:#018x}>] {}+{:#x}", ret, name, off),
+        None => kprintln!("    [<{:#018x}>]", ret),
+    })
+}
+
+/// The first eight return addresses, short form; each of the first sixteen to `each`.
+pub fn trace(mut rbp: u64, each: impl Fn(u64)) -> alloc::string::String {
     let mut short = alloc::string::String::new();
     for i in 0..16 {
         if rbp < crate::mm::paging::KERNEL_BASE || rbp & 7 != 0 { break; }
         let ret = unsafe { *((rbp + 8) as *const u64) };
         if ret == 0 { break; }
-        match crate::kmod::image_of(ret) {
-            Some((name, off)) => kprintln!("    [<{:#018x}>] {}+{:#x}", ret, name, off),
-            None => kprintln!("    [<{:#018x}>]", ret),
-        }
-        if i < 3 { short.push_str(&alloc::format!("{:x} ", ret & 0xFFFF_FFFF)); }
+        each(ret);
+        if i < 8 { short.push_str(&place(ret)); short.push(' '); }
         rbp = unsafe { *(rbp as *const u64) };
     }
     short

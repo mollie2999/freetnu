@@ -282,6 +282,7 @@ pub fn fb_raw() -> Option<(usize, usize, usize, usize, u8, u8, u8)> {
 }
 
 /// Used by the panic handler: never deadlock on the console lock.
+pub fn locked() -> bool { CONSOLE.is_locked() }
 pub unsafe fn force_unlock() { CONSOLE.force_unlock(); }
 
 impl Console {

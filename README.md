@@ -200,6 +200,7 @@ sudo mount -t vfat -o uid=1000 /dev/sdb1 /mnt   # manual mount (FAT read-write, 
 | `snd.debug=1` | Log every ALSA ioctl (see `dmesg -E`) |
 | `xhci_budget=MS` | Boot-time budget for USB enumeration (default 2500 ms) |
 | `vtd=keep` | Leave Intel VT-d as the firmware has it (it is switched off) |
+| `guard=off` | Stop with a page that says why when a driver fails, instead of going on without its device |
 | `root=PARTUUID=…` | Mount a specific installed root filesystem |
 
 ## Documentation

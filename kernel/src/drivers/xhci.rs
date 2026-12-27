@@ -201,7 +201,7 @@ struct Hc {
     ev_idx: usize,
     ev_cycle: u32,
     kbds: Vec<Keyboard>,
-    port_dev: [u8; 256],
+    port_dev: [u8; 256], fails: u8,
     pending_ports: Vec<u8>,
     later: Vec<Later>,
     /// our own ports: SuperSpeed, left alone after too many tries, the last failure
@@ -288,7 +288,7 @@ fn begin(devs: Vec<pci::PciDevice>) -> usize {
     let budget: u64 = crate::cmdline_arg("xhci_budget").and_then(|v| v.parse().ok()).unwrap_or(2500);
     let mut new = Vec::new();
     for d in devs {
-        match unsafe { Hc::start(&d) } {
+        match crate::guard::run("USB controller", || unsafe { Hc::start(&d) }).unwrap_or(Err("its driver failed")) {
             Ok(hc) => new.push((d, hc)),
             Err(why) => { crate::klog!("xhci {:02x}:{:02x}.{}: does not start: {}", d.bus, d.dev, d.func, why); LOST.lock().push((d, why)); }
         }
@@ -319,7 +319,7 @@ fn irq(i: usize) {
         let Some(hc) = hcs.get_mut(i).filter(|h| !h.off) else { return };
         w32(hc.op + 4, 1 << 3);                      // USBSTS.EINT
         w32(hc.rt + 0x20, r32(hc.rt + 0x20) | 1);    // IMAN.IP (IE kept)
-        hc.poll();
+        if crate::guard::run("USB controller", || hc.poll()).is_none() { hc.failure(); }
     }
     bsd_news();
 }
@@ -329,10 +329,7 @@ pub fn poll() {
     if let Some(mut hcs) = HCS.try_lock() {
         for hc in hcs.iter_mut() {
             if hc.off { continue; }
-            hc.poll();
-            hc.service_later();
-            hc.service_hid();
-            hc.service_resets();
+            if crate::guard::run("USB controller", || { hc.poll(); hc.service_later(); hc.service_hid(); hc.service_resets(); }).is_none() { hc.failure(); continue; }
             if hc.qemu { for x in hc.bsd.iter().filter(|x| x.dci > 1 && x.dci & 1 == 1) { w32(hc.db + 4 * x.slot as u64, x.dci as u32); } }
         }
     }
@@ -345,6 +342,12 @@ const CCS: u32 = 1; const PED: u32 = 2; const PR: u32 = 1 << 4; const PP: u32 = 
 const CHANGES: u32 = 0x00FE_0000; const WPR: u32 = 1 << 31; const KEEP: u32 = 0x0E00_C3E0;
 
 impl Hc {
+    /// Its code failed: the third time it is not called any more.
+    fn failure(&mut self) {
+        self.fails += 1;
+        if self.fails >= 3 { self.off = true; crate::klog!("xhci: {:02x}:{:02x}.{} is left alone from now on", self.place.0, self.place.1, self.place.2); }
+    }
+
     unsafe fn start(d: &pci::PciDevice) -> Result<Hc, &'static str> {
         // awake, with the address the firmware gave it (D3 to D0 may lose it)
         let bars = [pci::read32(d.bus, d.dev, d.func, 0x10), pci::read32(d.bus, d.dev, d.func, 0x14)];
@@ -445,7 +448,7 @@ impl Hc {
         for p in 0..max_ports as u64 { let a = op + 0x400 + 0x10 * p; let v = r32(a); if v & PP == 0 { w32(a, v & KEEP | PP); } }
         crate::klog!("xhci {:02x}:{:02x}.{}: xHCI {}.{}, {} ports, {} slots, {}-byte contexts",
             d.bus, d.dev, d.func, r32(mmio) >> 24, (r32(mmio) >> 16) & 0xFF, max_ports, max_slots, csz);
-        Ok(Hc { index: 0, devs: Vec::new(), mscs: Vec::new(), mmio, op, rt, db, csz, max_ports, dcbaa, cmd: cmd_ring, ev_phys: ev, ev_idx: 0, ev_cycle: 1, kbds: Vec::new(), port_dev: [0; 256], pending_ports: Vec::new(), later: Vec::new(), usb3, failed: [false; 256], why: "", whys: Vec::new(), check_at: 0, scratch: Vec::new(), place: (d.bus, d.dev, d.func), urbs: Vec::new(), ctrl_resid: 0, urb_seq: 0, bsd: Vec::new(), streams: Vec::new(), qemu: d.vendor == 0x1b36 && d.device == 0x000d, pci: *d, own, off: false })
+        Ok(Hc { index: 0, devs: Vec::new(), mscs: Vec::new(), mmio, op, rt, db, csz, max_ports, dcbaa, cmd: cmd_ring, ev_phys: ev, ev_idx: 0, ev_cycle: 1, kbds: Vec::new(), port_dev: [0; 256], fails: 0, pending_ports: Vec::new(), later: Vec::new(), usb3, failed: [false; 256], why: "", whys: Vec::new(), check_at: 0, scratch: Vec::new(), place: (d.bus, d.dev, d.func), urbs: Vec::new(), ctrl_resid: 0, urb_seq: 0, bsd: Vec::new(), streams: Vec::new(), qemu: d.vendor == 0x1b36 && d.device == 0x000d, pci: *d, own, off: false })
     }
 
     fn portsc(&self, p: u8) -> u64 { self.op + 0x400 + 0x10 * (p as u64 - 1) }
@@ -747,7 +750,7 @@ impl Hc {
         self.why = "";
         let slot = (ev[3] >> 24) as u8;
         self.scratch.clear();
-        let r = self.setup_device(slot, root, route, depth, speed, parent, pport, tt);
+        let r = match crate::guard::run("USB device", || self.setup_device(slot, root, route, depth, speed, parent, pport, tt)) { Some(r) => r, None => { self.why = "its driver failed"; None } };
         let place = if route == 0 { alloc::format!("{}", root) } else { alloc::format!("{}.{:x}", root, route) };
         match r {
             Some(kind) => { crate::klog!("usb 1-{}: new {}-speed USB device: {} (slot {})", place, speed_name, kind, slot); Some(slot) }

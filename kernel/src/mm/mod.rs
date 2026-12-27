@@ -20,3 +20,6 @@ pub fn set_hhdm(off: u64) { HHDM_OFFSET.store(off, Ordering::Relaxed); }
 pub const PAGE_SIZE: u64 = 4096;
 #[inline] pub fn align_up(v: u64, a: u64) -> u64 { (v + a - 1) & !(a - 1) }
 #[inline] pub fn align_down(v: u64, a: u64) -> u64 { v & !(a - 1) }
+
+/// Is somebody in the middle of changing what memory is whose? (guard.rs)
+pub fn locked() -> bool { heap::in_use() || pmm::in_use() || kva::in_use() }

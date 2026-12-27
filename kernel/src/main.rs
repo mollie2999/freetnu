@@ -27,7 +27,7 @@ mod rng;
 mod binfmt;
 mod bpf;
 mod ptrace;
-mod seccomp; mod lockup;
+mod seccomp; mod lockup; pub mod guard;
 pub mod cgroup;
 pub mod sysctl;
 pub mod kmod;
@@ -243,10 +243,10 @@ extern "C" fn kmain() -> ! {
     time::init();
     klog!("rtc: system clock set from {}, epoch {}", if PC { "CMOS" } else { "the firmware" }, time::boot_time());
 
-    if PC { start_acpi(); }
+    if PC { guard::run("ACPI", start_acpi); }
     // (before the first device is asked to do anything)
     #[cfg(target_arch = "x86_64")]
-    drivers::vtd::quiet();
+    guard::run("VT-d", drivers::vtd::quiet);
 
     drivers::splash::at(8);
     let n = pci::scan();
@@ -255,14 +255,14 @@ extern "C" fn kmain() -> ! {
         klog!("  pci {:02x}:{:02x}.{} [{:04x}:{:04x}] {}", d.bus, d.dev, d.func, d.vendor, d.device, pci::class_name(d.class, d.subclass, d.prog_if));
     }
 
-    drivers::virtio::gpu::probe();
+    guard::run("virtio-gpu", drivers::virtio::gpu::probe);
 
-    if keyboard::init() {
+    if guard::run("PS/2 keyboard", keyboard::init) == Some(true) {
         klog!("input: AT Translated Set 2 keyboard on i8042 as /dev/input/event0");
-        if keyboard::init_mouse() { klog!("input: PS/2 mouse on i8042 aux port as /dev/input/event1"); }
+        if guard::run("PS/2 mouse", keyboard::init_mouse) == Some(true) { klog!("input: PS/2 mouse on i8042 aux port as /dev/input/event1"); }
     }
     else { klog!("input: no i8042 controller found"); }
-    let usb_kbds = crate::drivers::xhci::init();
+    let usb_kbds = guard::run("USB", crate::drivers::xhci::init).unwrap_or(0);
     klog!("usb: {} HID keyboard(s) attached via native xHCI", usb_kbds);
     if let Some(k) = cmdline_arg("keymap") { if keyboard::set_layout(k) { klog!("input: keymap set to '{}'", k); } }
     // the others come as a module where a passphrase is asked for early
@@ -311,9 +311,9 @@ extern "C" fn kmain() -> ! {
     sysctl::init();
     kmod::init();
     kmod::init_files();
-    drivers::gpu::init();
-    drivers::power::init();
-    drivers::sound::init();
+    guard::run("graphics", drivers::gpu::init);
+    guard::run("power management", drivers::power::init);
+    if guard::run("sound", drivers::sound::init).is_none() { drivers::sound::free(); }
     drivers::bsod::init();
     drivers::aml::init_files();
     if cmdline_arg("acpi.aml") == Some("1") {
@@ -344,15 +344,15 @@ extern "C" fn kmain() -> ! {
         drivers::drm::register_sysfs();
         let _ = vfs::create("/sys/dev/char/29:0", Kind::Symlink(String::from("../../devices/platform/simple-framebuffer.0/graphics/fb0")), 0o777, 0, 0);
     }
-    drivers::smbios::init();
+    guard::run("SMBIOS", drivers::smbios::init);
     net::init();
     // the drivers from OpenBSD take the devices that are left
     compat::bsd::init();
     drivers::splash::at(24);
     // ------------------------------------------------------------- storage
-    let ndisks = crate::drivers::block::init();
+    let ndisks = guard::run("disks", crate::drivers::block::init).unwrap_or(0);
     klog!("block: {} disk(s) (SATA, NVMe, eMMC, VirtIO)", ndisks);
-    crate::drivers::virtio::init();
+    guard::run("virtio", crate::drivers::virtio::init);
     if let Some(k) = limine::EXECUTABLE_FILE.response() {
         let f = unsafe { &*k.file };
         crate::fs::persist::BOOT_FILES.lock()[0] = (f.address as u64, f.size);
@@ -482,10 +482,11 @@ fn onoff(b: bool) -> &'static str { if b { "on" } else { "off" } }
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
     cpu::cli();
+    let rbp = cpu::frame_pointer();
+    guard::rescue(|| match info.location() { Some(l) => alloc::format!("{} ({} line {})", info.message(), l.file(), l.line()), None => alloc::format!("{}", info.message()) }, rbp);
     crate::arch::smp::halt_others();
     unsafe { console::force_unlock(); }
     kprintln!("\n\x1b[41;97m KERNEL PANIC \x1b[0m {}", info);
-    let rbp = cpu::frame_pointer();
     let trace = trap::backtrace(rbp);
     let mut detail = alloc::vec::Vec::new();
     if let Some(l) = info.location() { detail.push(alloc::format!("{} line {}", l.file(), l.line())); }

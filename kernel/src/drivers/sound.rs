@@ -623,6 +623,13 @@ pub fn update(h: &dyn Back, p: &mut Pcm) {
 }
 
 /// Timer tick: keep the pointers moving and the played part silent.
+/// After a failure (guard.rs): no sound from the computer's own chip any more, and
+/// nobody waits for what was locked.
+pub fn free() {
+    PRESENT.store(false, Ordering::Release);
+    unsafe { HDA.force_unlock(); PCM.force_unlock(); CAP.force_unlock(); REPORT.force_unlock(); }
+}
+
 pub fn tick() {
     super::uaudio::tick();
     if !PRESENT.load(Ordering::Relaxed) { return; }
@@ -1672,6 +1679,7 @@ pub fn init() {
     // (there also when nothing is found: it says why)
     let _ = crate::fs::vfs::mkdir_p("/proc/driver", 0o555, 0, 0);
     let _ = crate::fs::vfs::create("/proc/driver/sound", crate::fs::vfs::Kind::Dev(crate::fs::vfs::Device::Attr(397)), 0o444, 0, 0);
+    let _ = crate::fs::vfs::create("/proc/driver/failed", crate::fs::vfs::Kind::Dev(crate::fs::vfs::Device::Attr(399)), 0o444, 0, 0);
     for d in devs {
         match probe(d, &mut log) {
             Ok(h) => {

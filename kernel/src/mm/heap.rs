@@ -445,3 +445,5 @@ pub fn self_test() -> bool {
     }
     ok && stats().1 <= before + CLASSES * KEEP_EMPTY as usize * PAGE
 }
+
+pub fn in_use() -> bool { HEAP.is_locked() }

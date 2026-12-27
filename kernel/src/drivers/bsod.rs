@@ -61,7 +61,7 @@ pub fn show(name: &str, code: u32, params: [u64; 4], detail: &[String]) {
     else { text.push(String::from("Press the power button to restart the computer.")); }
 
     for l in &text { crate::kprintln!("{}", l); }
-    if plain { calm(secs > 0); } else { draw(&text); }
+    if plain { calm(secs > 0, name, params, detail); } else { draw(&text); }
     super::virtio::gpu::last();
     if secs > 0 {
         let t = crate::arch::pit::uptime_ms();
@@ -71,21 +71,30 @@ pub fn show(name: &str, code: u32, params: [u64; 4], detail: &[String]) {
 }
 
 /// The same for people who only use the computer: what happened and what comes
-/// next, nothing else (the details are in the log).
-fn calm(restarts: bool) {
+/// next. Small and dim at the bottom is what a photograph of it has to say to
+/// whoever is asked for help: there is often no other trace of what happened.
+fn calm(restarts: bool, name: &str, params: [u64; 4], detail: &[String]) {
     let Some((addr, width, height, stride, rs, gs, bs)) = fb_raw() else { return };
     let px = |x: usize, y: usize, c: u32| { if x < width && y < height { unsafe { (addr as *mut u32).add(y * stride + x).write_volatile(c << rs | c << gs | c << bs); } } };
     for y in 0..height { for x in 0..width { px(x, y, 0); } }
-    let size = RasterHeight::Size24;
-    let cw = get_raster_width(FontWeight::Regular, size);
-    let lines = ["The computer had a problem and had to stop.", if restarts { "It starts again by itself in a moment." } else { "Hold the power button to turn it off, then turn it on again." }];
-    for (i, l) in lines.iter().enumerate() {
-        let (x0, y0) = (width.saturating_sub(l.len() * cw) / 2, height / 2 - 30 + i * 38);
+    let print = |l: &str, x0: usize, y0: usize, size: RasterHeight, light: u32| {
+        let cw = get_raster_width(FontWeight::Regular, size);
         for (n, ch) in l.chars().enumerate() {
             let Some(r) = get_raster(ch, FontWeight::Regular, size) else { continue };
-            for (gy, row) in r.raster().iter().enumerate() { for (gx, a) in row.iter().enumerate() { if *a != 0 { px(x0 + n * cw + gx, y0 + gy, if i == 0 { *a as u32 } else { *a as u32 * 5 / 8 }); } } }
+            for (gy, row) in r.raster().iter().enumerate() { for (gx, a) in row.iter().enumerate() { if *a != 0 { px(x0 + n * cw + gx, y0 + gy, *a as u32 * light / 8); } } }
         }
-    }
+    };
+    let cw = get_raster_width(FontWeight::Regular, RasterHeight::Size24);
+    let lines = ["The computer had a problem and had to stop.", if restarts { "It starts again by itself in a moment." } else { "Hold the power button to turn it off, then turn it on again." }, "If it happens again, a photo of this page helps to find out why."];
+    for (i, l) in lines.iter().enumerate() { print(l, width.saturating_sub(l.len() * cw) / 2, height / 2 - 30 + i * 38, RasterHeight::Size24, if i == 0 { 8 } else { 5 }); }
+    let cw = get_raster_width(FontWeight::Regular, RasterHeight::Size16);
+    let mut small = Vec::from([format!("{} {} {:x} {:x} {:x} {:x}", crate::VERSION_STRING, name, params[0], params[1], params[2], params[3])]);
+    small.extend(detail.iter().take(5).cloned());
+    let wide = (width / cw).saturating_sub(4).max(20);
+    let mut rows: Vec<String> = Vec::new();
+    for l in &small { let c: Vec<char> = l.chars().collect(); for part in c.chunks(wide) { rows.push(part.iter().collect()); } }
+    let top = height.saturating_sub(rows.len() * 20 + 24);
+    for (i, l) in rows.iter().enumerate() { print(l, 2 * cw, top + i * 20, RasterHeight::Size16, 5); }
 }
 
 fn draw(lines: &[String]) {
@@ -125,7 +134,8 @@ fn draw(lines: &[String]) {
 }
 
 /// /proc/sysrq-trigger (root only): c = crash (shows this screen), s = sync,
-/// b = reboot now, o = power off now.
+/// b = reboot now, o = power off now, t = test: this system call fails, which
+/// ends the program that made it (guard.rs).
 pub fn init() {
     use crate::fs::vfs::{self, Device, Kind};
     let _ = vfs::create("/proc/sysrq-trigger", Kind::Dev(Device::Attr(398)), 0o200, 0, 0);
@@ -133,7 +143,8 @@ pub fn init() {
 
 pub fn sysrq(data: &[u8]) -> i64 {
     match data.first() {
-        Some(b'c') => panic!("sysrq triggered crash"),
+        Some(b'c') => { crate::guard::off(); panic!("sysrq triggered crash") }
+        Some(b't') => panic!("sysrq triggered failure"),
         Some(b's') => { crate::fs::persist::sync(false); }
         Some(b'b') => crate::drivers::acpi::reboot(),
         Some(b'o') => crate::drivers::acpi::poweroff(),

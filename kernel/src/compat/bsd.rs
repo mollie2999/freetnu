@@ -101,6 +101,7 @@ pub extern "C" fn freetnu_log(s: *const u8, len: usize) {
 #[no_mangle]
 pub extern "C" fn freetnu_panic(msg: *const c_char) -> ! {
     if crate::kmod::give_up(cstr(msg), 0) { crate::kmod::abandon(); }
+    crate::guard::rescue(|| alloc::string::String::from(cstr(msg)), crate::arch::cpu::frame_pointer());
     panic!("{}", cstr(msg));
 }
 
@@ -426,6 +427,8 @@ extern "C" {
     fn freetnu_bsd_init();
     fn freetnu_bsd_start();
     fn freetnu_bsd_activate(act: c_int) -> c_int;
+    fn freetnu_level() -> u64;
+    fn freetnu_recover(level: u64);
 }
 
 static UP: AtomicBool = AtomicBool::new(false);
@@ -434,12 +437,16 @@ static UP: AtomicBool = AtomicBool::new(false);
 /// (OpenBSD's autoconf, in boot context as there: no sleeping). Called once
 /// the Rust drivers have taken theirs.
 pub fn init() {
-    unsafe { freetnu_bsd_init(); }
+    if crate::guard::run("drivers", || unsafe { freetnu_bsd_init() }).is_none() { return; }
     UP.store(true, Ordering::Release);
     // the part that needs threads and the root filesystem (firmware,
     // interfaces up) runs as a thread, which starts with the first process
     kthread::spawn("bsd", || unsafe { freetnu_bsd_start() });
 }
+
+/// Where the C code is with its priorities, and back there after a failure (guard.rs).
+pub fn level() -> u64 { unsafe { freetnu_level() } }
+pub fn recover(level: u64) { unsafe { freetnu_recover(level); } }
 
 /// Tell every driver about suspend and resume (DVACT_*). False: one refuses.
 pub fn activate(act: c_int) -> bool { !up() || unsafe { freetnu_bsd_activate(act) } == 0 }

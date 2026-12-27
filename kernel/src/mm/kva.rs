@@ -93,3 +93,5 @@ pub fn page_struct_fault(addr: u64) -> bool {
     fill(va);
     true
 }
+
+pub fn in_use() -> bool { KVA.is_locked() }

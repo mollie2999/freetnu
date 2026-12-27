@@ -419,3 +419,5 @@ pub fn low_free(phys: u64, n: usize) {
 
 /// (pages in the arena, pages in use)
 pub fn low_stats() -> (usize, usize) { let l = LOW.lock(); (l.pages, l.in_use) }
+
+pub fn in_use() -> bool { PMM.is_locked() || FAR.is_locked() || DMA.is_locked() || LOW.is_locked() }

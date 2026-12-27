@@ -691,6 +691,7 @@ pub fn with_image<R>(at: u64, f: impl FnOnce(Option<(&str, u64)>) -> R) -> R {
 pub extern "C" fn abandon() -> ! {
     extern "C" { fn freetnu_survived(); }
     unsafe { freetnu_survived(); }
+    crate::guard::forget();
     crate::proc::exit_current(1);
     unsafe { crate::kthread::leave(); }
 }
