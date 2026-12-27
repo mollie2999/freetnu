@@ -7,6 +7,15 @@ use crate::proc::{self, Process};
 use crate::ptrace::{again, at_entry, frame, no_call};
 use alloc::vec::Vec;
 
+/// AT_PLATFORM, the machine in ELF files, AT_MINSIGSTKSZ.
+pub const PLATFORM: &str = "x86_64";
+pub const MACHINE: u16 = 62;
+pub const LEAST_STACK: u64 = 2048;
+/// Does the library say where a handler returns to (SA_RESTORER)?
+pub const NEEDS_RESTORER: bool = true;
+/// AT_HWCAP, AT_HWCAP2.
+pub fn hwcap() -> (u64, u64) { (super::cpu::cpuid(1, 0).edx as u64, 0) }
+
 /// Put the frame of `sig`'s handler on the program's stack and let it go on
 /// there. False: there is no such stack.
 pub fn build(p: &mut Process, tf: &mut TrapFrame, space: &crate::mm::paging::AddressSpace, sig: u32, act: SigAction, info: &Info) -> bool {
@@ -219,7 +228,7 @@ pub fn sigreturn32(tf: &mut TrapFrame, rt: bool) {
 
 /// struct user_regs_struct.
 pub type Regs = [u64; 27];
-pub fn regs(p: &Process) -> Regs {
+pub fn regs_of(p: &Process) -> Regs {
     let f = frame(p);
     let (rax, orig, rip) = match again(p) {
         Some(r) => (r as u64, f.rax, f.rip + 2),
@@ -232,7 +241,7 @@ pub fn regs(p: &Process) -> Regs {
 pub fn set_regs(p: &mut Process, r: &Regs) -> i64 {
     let top = crate::mm::paging::USER_TOP;
     if r[21] >= top || r[22] >= top || r[16] >= top { return -5; /* EIO */ }
-    let was = regs(p);
+    let was = regs_of(p);
     let f = frame(p);
     [f.r15, f.r14, f.r13, f.r12, f.rbp, f.rbx, f.r11, f.r10, f.r9, f.r8] = r[..10].try_into().unwrap();
     [f.rcx, f.rdx, f.rsi, f.rdi] = r[11..15].try_into().unwrap();
@@ -266,15 +275,15 @@ pub fn fpu_out(p: &Process, n: usize) -> Vec<u8> {
 pub fn set_size(p: &Process, kind: u64) -> Option<u64> { Some(match kind { 1 if p.c32.on => 68, 1 => 216, 2 => 512, 0x202 if proc::xsave_on() => proc::fpu_size() as u64, _ => return None }) }
 pub fn get_set(p: &Process, kind: u64, have: usize) -> Vec<u8> {
     match kind {
-        1 if p.c32.on => { let r = regs(p); NARROW.iter().flat_map(|i| (r[*i] as u32).to_le_bytes()).collect() }
-        1 => regs(p).iter().flat_map(|v| v.to_le_bytes()).collect(),
+        1 if p.c32.on => { let r = regs_of(p); NARROW.iter().flat_map(|i| (r[*i] as u32).to_le_bytes()).collect() }
+        1 => regs_of(p).iter().flat_map(|v| v.to_le_bytes()).collect(),
         _ => fpu_out(p, have),
     }
 }
 /// (`b` may be shorter than the whole set)
 pub fn put_set(p: &mut Process, kind: u64, b: &[u8]) -> i64 {
     if kind != 1 { p.fpu.0[..b.len()].copy_from_slice(b); proc::sanitize_fpu(&mut p.fpu); return 0; }
-    let mut r = regs(p);
+    let mut r = regs_of(p);
     if p.c32.on { for (i, c) in b.chunks_exact(4).enumerate() { let v = u32::from_le_bytes(c.try_into().unwrap()); r[NARROW[i]] = if i == 6 || i == 11 { v as i32 as i64 as u64 } else { v as u64 }; } }
     else { for (i, c) in b.chunks_exact(8).enumerate() { r[i] = u64::from_le_bytes(c.try_into().unwrap()); } }
     set_regs(p, &r)
@@ -283,7 +292,7 @@ pub fn put_set(p: &mut Process, kind: u64, b: &[u8]) -> i64 {
 /// What a debugger is told of a system call: AUDIT_ARCH_*, where, the stack,
 /// which one, with what, and the answer.
 pub fn call(p: &Process) -> (u32, u64, u64, u64, [u64; 6], u64) {
-    let (r, f) = (regs(p), frame(p));
+    let (r, f) = (regs_of(p), frame(p));
     let args = if p.c32.on { [f.rbx, f.rcx, f.rdx, f.rsi, f.rdi, f.rbp] } else { f.args() };
     (if p.c32.on { 0x4000_0003 } else { 0xc000_003e }, r[16], r[19], r[15], args, r[10])
 }

@@ -73,27 +73,27 @@ impl Region {
     }
     fn r8(&self, off: u32) -> u8 {
         if !self.ok(off, 1) { return 0; }
-        unsafe { match *self { Region::Mem { base, .. } => read_volatile((base + off as u64) as *const u8), Region::Io { base, .. } => inb(base + off as u16) } }
+        unsafe { match *self { Region::Mem { base, .. } => crate::arch::cpu::mmio_read((base + off as u64) as *const u8), Region::Io { base, .. } => inb(base + off as u16) } }
     }
     fn r16(&self, off: u32) -> u16 {
         if !self.ok(off, 2) { return 0; }
-        unsafe { match *self { Region::Mem { base, .. } => read_volatile((base + off as u64) as *const u16), Region::Io { base, .. } => inw(base + off as u16) } }
+        unsafe { match *self { Region::Mem { base, .. } => crate::arch::cpu::mmio_read((base + off as u64) as *const u16), Region::Io { base, .. } => inw(base + off as u16) } }
     }
     fn r32(&self, off: u32) -> u32 {
         if !self.ok(off, 4) { return 0; }
-        unsafe { match *self { Region::Mem { base, .. } => read_volatile((base + off as u64) as *const u32), Region::Io { base, .. } => inl(base + off as u16) } }
+        unsafe { match *self { Region::Mem { base, .. } => crate::arch::cpu::mmio_read((base + off as u64) as *const u32), Region::Io { base, .. } => inl(base + off as u16) } }
     }
     fn w8(&self, off: u32, v: u8) {
         if !self.ok(off, 1) { return; }
-        unsafe { match *self { Region::Mem { base, .. } => write_volatile((base + off as u64) as *mut u8, v), Region::Io { base, .. } => outb(base + off as u16, v) } }
+        unsafe { match *self { Region::Mem { base, .. } => crate::arch::cpu::mmio_write((base + off as u64) as *mut u8, v), Region::Io { base, .. } => outb(base + off as u16, v) } }
     }
     fn w16(&self, off: u32, v: u16) {
         if !self.ok(off, 2) { return; }
-        unsafe { match *self { Region::Mem { base, .. } => write_volatile((base + off as u64) as *mut u16, v), Region::Io { base, .. } => outw(base + off as u16, v) } }
+        unsafe { match *self { Region::Mem { base, .. } => crate::arch::cpu::mmio_write((base + off as u64) as *mut u16, v), Region::Io { base, .. } => outw(base + off as u16, v) } }
     }
     fn w32(&self, off: u32, v: u32) {
         if !self.ok(off, 4) { return; }
-        unsafe { match *self { Region::Mem { base, .. } => write_volatile((base + off as u64) as *mut u32, v), Region::Io { base, .. } => outl(base + off as u16, v) } }
+        unsafe { match *self { Region::Mem { base, .. } => crate::arch::cpu::mmio_write((base + off as u64) as *mut u32, v), Region::Io { base, .. } => outl(base + off as u16, v) } }
     }
     /// 64-bit fields are written as two halves, low first (4.1.3.1).
     fn w64(&self, off: u32, v: u64) { self.w32(off, v as u32); self.w32(off + 4, (v >> 32) as u32); }

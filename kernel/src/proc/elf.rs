@@ -111,7 +111,7 @@ struct Loaded { base: u64, entry: u64, phdr: u64, phnum: u64, phent: u64, end: u
 fn load_segments(space: &AddressSpace, f: &Prog, want_base: u64) -> Result<Loaded, i64> {
     let d = &f.head[..];
     if !is_elf(d) || d[4] != 2 || d[5] != 1 { return Err(ENOEXEC); }
-    if u16_at(d, 18) != 0x3E { return Err(ENOEXEC); }
+    if u16_at(d, 18) != crate::arch::user::MACHINE { return Err(ENOEXEC); }
     let etype = u16_at(d, 16);
     if etype != 2 && etype != 3 { return Err(ENOEXEC); }
     let phoff = u64_at(d, 32) as usize;
@@ -222,18 +222,18 @@ pub fn load(space: &AddressSpace, f: &Prog, argv: &[String], envp: &[String], ex
     arg_ptrs.reverse();
     let env = env_ptrs.first().copied().unwrap_or(execfn_p);
     let args = (arg_ptrs.first().copied().unwrap_or(env), env, execfn_p);
-    let platform = push_str("x86_64", &mut sp);
+    let platform = push_str(crate::arch::user::PLATFORM, &mut sp);
     let mut rnd = [0u8; 16];
     crate::fs::file::random_bytes(&mut rnd);
     let random_at = push_bytes(&rnd, &mut sp);
     sp &= !0xF;
-    let hwcap = crate::arch::cpu::cpuid(1, 0).edx as u64;
-    let auxv: [(u64, u64); 20] = [
+    let (hwcap, hwcap2) = crate::arch::user::hwcap();
+    let auxv: [(u64, u64); 21] = [
         (33, vdso + 4096), // AT_SYSINFO_EHDR
         (3, main.phdr), (4, main.phent), (5, main.phnum), (6, 4096), (7, at_base), (8, 0), (9, main.entry),
         (11, cr.uid as u64), (12, cr.euid as u64), (13, cr.gid as u64), (14, cr.egid as u64),
-        (16, hwcap), (17, 100), (23, cr.secure as u64), (25, random_at), (31, execfn_p), (15, platform),
-        (51, 2048), // AT_MINSIGSTKSZ
+        (16, hwcap), (26, hwcap2), (17, 100), (23, cr.secure as u64), (25, random_at), (31, execfn_p), (15, platform),
+        (51, crate::arch::user::LEAST_STACK), // AT_MINSIGSTKSZ
         (0, 0),
     ];
     let mut table: Vec<u64> = Vec::new();
@@ -268,7 +268,7 @@ pub const STACK_TOP32: u64 = 0xffff_e000;
 fn load_segments32(space: &AddressSpace, f: &Prog, want_base: u64) -> Result<Loaded, i64> {
     let d = &f.head[..];
     if !is_elf(d) || d.len() < 52 || d[4] != 1 || d[5] != 1 { return Err(ENOEXEC); }
-    if u16_at(d, 18) != 3 { return Err(ENOEXEC); } // EM_386
+    if u16_at(d, 18) != 3 || !cfg!(target_arch = "x86_64") { return Err(ENOEXEC); } // EM_386
     let etype = u16_at(d, 16);
     if etype != 2 && etype != 3 { return Err(ENOEXEC); }
     let phoff = u32_at(d, 28) as usize;

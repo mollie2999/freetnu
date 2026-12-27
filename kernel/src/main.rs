@@ -60,13 +60,31 @@ fn human(bytes: u64) -> (u64, &'static str) {
     if bytes >= 1 << 30 { (bytes >> 20, "MiB") } else if bytes >= 1 << 20 { (bytes >> 10, "KiB") } else { (bytes, "B") }
 }
 
+/// A PC, with the devices every PC has?
+const PC: bool = cfg!(target_arch = "x86_64");
+
+/// The tables of the firmware.
+fn start_acpi() {
+    if cmdline_arg("acpi") == Some("off") {
+        klog!("ACPI: disabled on the command line (acpi=off)");
+    } else if let Some(r) = limine::RSDP.response() {
+        drivers::aml::RSDP.store(r.address as u64, core::sync::atomic::Ordering::Relaxed);
+        match acpi::init(r.address) {
+            Some((rev, n)) => klog!("ACPI: RSDP revision {}, {} tables: {}", rev, n, acpi::describe()),
+            None => klog!("ACPI: invalid RSDP"),
+        }
+    } else {
+        klog!("ACPI: no RSDP provided by firmware");
+    }
+}
+
 #[no_mangle]
 extern "C" fn kmain() -> ! {
     cpu::cli();
     // stack canaries: a fresh random guard before any function that checks
     // one can return (kmain itself never returns)
     hardening::seed_canary();
-    let has_serial = serial::init();
+    let mut has_serial = serial::init();
     arch::tsc::init();
     pit::set_boot_tsc();
 
@@ -95,6 +113,11 @@ extern "C" fn kmain() -> ! {
     if !mm::vmas::selftest() { klog!("\x1b[31mmappings: SELF-TEST FAILED\x1b[0m"); }
     if !mm::heap::self_test() { klog!("\x1b[31mheap: SELF-TEST FAILED\x1b[0m"); }
     match mm::pmm::dma_pool() { Some(b) => klog!("mm: DMA pool of 16 MiB at {:#x}", b), None => klog!("mm: no DMA pool (no large region below 4 GiB)") }
+
+    // Without a PC's devices the tables of the firmware say where everything
+    // is, the serial line first
+    #[cfg(target_arch = "aarch64")]
+    { start_acpi(); has_serial = arch::tables::console(); }
 
     // ------------------------------------------------------------- console
     let mut fb_info = None;
@@ -142,8 +165,8 @@ extern "C" fn kmain() -> ! {
     if let Some(bl) = limine::BOOTLOADER_INFO.response() {
         klog!("Bootloader: {} {}", limine::cstr(bl.name), limine::cstr(bl.version));
     }
-    klog!("x86/boot: Limine boot protocol, base revision 3, HHDM at {:#x}", hhdm);
-    klog!("BIOS-provided physical RAM map:");
+    klog!("boot: Limine boot protocol, base revision 3, HHDM at {:#x}", hhdm);
+    klog!("Physical memory, as the firmware describes it:");
     for e in memmap.entries() {
         let kind = match e.kind {
             limine::MEMMAP_USABLE => "usable", limine::MEMMAP_RESERVED => "reserved",
@@ -164,7 +187,7 @@ extern "C" fn kmain() -> ! {
     } else {
         klog!("fbcon: no usable framebuffer, serial console only");
     }
-    klog!("serial: ttyS0 at I/O 0x3f8 (16550A) {}", if has_serial { "enabled" } else { "not present" });
+    klog!("serial: {} {}", if PC { "ttyS0 at I/O 0x3f8 (16550A)" } else { "the console of the firmware" }, if has_serial { "enabled" } else { "not present" });
 
     // ------------------------------------------------------------------ CPU
     let mut vb = [0u8; 12]; let mut bb = [0u8; 48];
@@ -174,25 +197,30 @@ extern "C" fn kmain() -> ! {
     // KASLR: the kernel is a PIE that Limine loads at a random base
     let kaslr = crate::limine::EXECUTABLE_ADDRESS.response().map_or(false, |r| r.virtual_base != 0xffff_ffff_8000_0000);
     klog!("KASLR: kernel image {}", if kaslr { "loaded at a random address" } else { "at the link address (KASLR off)" });
-    klog!("CPU: protections: WP on, NX {}, SMEP {}, SMAP {}, UMIP {}, stack canaries on", onoff(nx), onoff(smep), onoff(smap), onoff(umip));
-    klog!("tsc: Detected {} MHz processor (source: {})", pit::tsc_mhz(), pit::tsc_source());
+    if PC {
+        klog!("CPU: protections: WP on, NX {}, SMEP {}, SMAP {}, UMIP {}, stack canaries on", onoff(nx), onoff(smep), onoff(smap), onoff(umip));
+        klog!("tsc: Detected {} MHz processor (source: {})", pit::tsc_mhz(), pit::tsc_source());
+    } else {
+        klog!("CPU: protections: read-only memory, PXN and UXN on, PAN {}, stack canaries on", onoff(smap));
+        klog!("clock: system counter at {} kHz ({})", pit::tsc_khz(), pit::tsc_source());
+    }
 
     gdt::init();
     crate::arch::smp::init_bsp();
-    klog!("gdt: loaded, TSS with dedicated #DF stack (IST1)");
+    if PC { klog!("gdt: loaded, TSS with dedicated #DF stack (IST1)"); }
     idt::init();
-    klog!("idt: 256 vectors installed");
-    klog!("paging: 4-level, kernel half pre-populated, PML4 at {:#x}", mm::paging::kernel_pml4());
+    klog!("{}", if PC { "idt: 256 vectors installed" } else { "exceptions: vectors installed" });
+    klog!("paging: 4-level, kernel half pre-populated, top table at {:#x}", mm::paging::kernel_pml4());
     if let Some((_, h, p, a)) = fb_info {
         let v = mm::paging::map_wc(a, h as u64 * p as u64);
         console::remap_framebuffer(v);
         klog!("fbcon: framebuffer remapped write-combining (PAT) at {:#x}", v);
     }
     syscall_entry::init();
-    klog!("syscall: SYSCALL/SYSRET MSRs programmed (LSTAR fast path)");
+    if PC { klog!("syscall: SYSCALL/SYSRET MSRs programmed (LSTAR fast path)"); }
     pic::init();
     pit::init();
-    klog!("irq: 8259A PIC remapped to 0x20-0x2f, PIT at {} Hz", pit::HZ);
+    if PC { klog!("irq: 8259A PIC remapped to 0x20-0x2f, PIT at {} Hz", pit::HZ); }
     // recent Intel chipsets may gate the 8254 clock: then IRQ0 never fires
     // and the local APIC timer becomes the tick (clock=lapic forces it)
     // The local APIC timer is the tick whenever the CPU keeps it running in
@@ -203,29 +231,19 @@ extern "C" fn kmain() -> ! {
     let pit_ok = crate::arch::lapic::pit_counts();
     let use_lapic = match clock { Some("lapic") => true, Some("pit") => !pit_ok && arat, _ => arat || !pit_ok };
     if use_lapic {
-        klog!("irq: using the local APIC timer ({})", if clock == Some("lapic") { "clock=lapic" } else if !pit_ok { "the 8254 PIT is not counting" } else { "always-running APIC timer" });
-        if pit::tsc_source() != "CPUID.15h" {
+        if PC { klog!("irq: using the local APIC timer ({})", if clock == Some("lapic") { "clock=lapic" } else if !pit_ok { "the 8254 PIT is not counting" } else { "always-running APIC timer" }); }
+        if PC && pit::tsc_source() != "CPUID.15h" {
             let old = pit::tsc_mhz();
             if pit::calibrate_tsc_rtc() { klog!("tsc: re-measured against the RTC: {} MHz (was {} MHz)", pit::tsc_mhz(), old); }
             else { klog!("tsc: the RTC could not be used, keeping {} MHz", old); }
         }
         if !crate::arch::lapic::start_timer(pit::HZ) { klog!("irq: \x1b[31mno working timer: sleeping programs will not wake up\x1b[0m"); }
     }
-    time::init();
-    klog!("rtc: system clock set from CMOS, epoch {}", time::boot_time());
-
     if crate::drivers::efi::init() { klog!("efi: runtime services available (ResetSystem fallback for reboot/poweroff)"); }
-    if cmdline_arg("acpi") == Some("off") {
-        klog!("ACPI: disabled on the command line (acpi=off)");
-    } else if let Some(r) = limine::RSDP.response() {
-        drivers::aml::RSDP.store(r.address as u64, core::sync::atomic::Ordering::Relaxed);
-        match acpi::init(r.address) {
-            Some((rev, n)) => klog!("ACPI: RSDP revision {}, {} tables: {}", rev, n, acpi::describe()),
-            None => klog!("ACPI: invalid RSDP"),
-        }
-    } else {
-        klog!("ACPI: no RSDP provided by firmware");
-    }
+    time::init();
+    klog!("rtc: system clock set from {}, epoch {}", if PC { "CMOS" } else { "the firmware" }, time::boot_time());
+
+    if PC { start_acpi(); }
 
     drivers::splash::at(8);
     let n = pci::scan();

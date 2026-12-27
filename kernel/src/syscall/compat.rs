@@ -541,7 +541,7 @@ fn call(tf: &mut TrapFrame, saved: &TrapFrame, nr: u32, a: [u32; 6]) -> Result<R
             tf.rax = 56; tf.rdi = flags; tf.rsi = z(1); tf.rdx = z(2); tf.r10 = z(4); tf.r8 = 0;
             super::dispatch_inner(tf);
             let r = tf.rax as i64;
-            if r > 0 { proc::compat_child(r as u32, saved, a[1], tls); }
+            if r > 0 { compat_child(r as u32, saved, a[1], tls); }
             v(r)
         }
         435 => v(ENOSYS), // clone3: libcs fall back to clone
@@ -993,6 +993,23 @@ fn set_thread_area(p: u32) -> i64 {
 
 /// The `struct user_desc` of a TLS entry number (12-14).
 fn tls_index(e: u32) -> Option<usize> { (e as usize).checked_sub(gdt::TLS_MIN).filter(|i| *i < 3) }
+
+/// A 32-bit task was cloned: the child gets the caller's i386 registers
+/// (the native call clobbered some), eax 0, the new stack, and the TLS
+/// descriptor of CLONE_SETTLS (`struct user_desc`).
+fn compat_child(pid: u32, regs: &TrapFrame, stack: u32, tls: Option<(usize, u64)>) {
+    let mut procs = proc::PROCS.lock();
+    let fs_base = procs.get(&proc::current_pid()).map_or(0, |p| p.fs_base);
+    let Some(c) = procs.get_mut(&pid) else { return };
+    let f = unsafe { &mut *(c.frame as *mut TrapFrame) };
+    let (rip, cs, ss) = (f.rip, f.cs, f.ss);
+    *f = TrapFrame { rax: 0, rip, cs, ss, ..*regs };
+    if stack != 0 { f.rsp = stack as u64; }
+    if let Some((i, d)) = tls { c.c32.tls[i] = d; }
+    // here CLONE_SETTLS set a descriptor, not the FS base: %fs is the parent's
+    c.c32.fs = gdt::user_segs().0;
+    c.fs_base = if gdt::is_null(c.c32.fs) { fs_base } else { 0 };
+}
 
 /// modify_ldt(2): read (0) or write (1, 0x11) this address space's LDT.
 pub(super) fn modify_ldt(func: u64, ptr: u64, count: u64) -> i64 {

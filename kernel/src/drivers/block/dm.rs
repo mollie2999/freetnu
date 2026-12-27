@@ -301,7 +301,7 @@ fn fits(b: usize, start: u64, len: u64) -> R<()> {
 
 /// The key of the data and that of the tweak or the IVs; whether it is XTS.
 fn keys(cipher: &str, raw: &[u8]) -> Option<(Aes, Option<Aes>, bool)> {
-    let hw = core::arch::x86_64::__cpuid(1).ecx & 1 << 25 != 0;
+    let hw = crate::arch::cpu::has_aes();
     Some(match cipher {
         "aes-xts-plain64" | "aes-xts-plain" | "capi:xts(aes)-plain64" if matches!(raw.len(), 32 | 64) => {
             let (a, b) = raw.split_at(raw.len() / 2);

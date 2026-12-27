@@ -250,8 +250,8 @@ fn bsd_news() { if BSD_NEWS.swap(false, Ordering::AcqRel) { unsafe { freetnu_usb
 
 static HCS: Mutex<Vec<Hc>> = Mutex::new(Vec::new());
 
-#[inline] fn r32(a: u64) -> u32 { unsafe { read_volatile(a as *const u32) } }
-#[inline] fn w32(a: u64, v: u32) { unsafe { write_volatile(a as *mut u32, v) } }
+#[inline] fn r32(a: u64) -> u32 { unsafe { crate::arch::cpu::mmio_read(a as *const u32) } }
+#[inline] fn w32(a: u64, v: u32) { unsafe { crate::arch::cpu::mmio_write(a as *mut u32, v) } }
 #[inline] fn w64(a: u64, v: u64) { w32(a, v as u32); w32(a + 4, (v >> 32) as u32); }
 
 fn wait(mut f: impl FnMut() -> bool, ms: u64) -> bool {

@@ -87,12 +87,12 @@ fn bits(r: &[u32; 4], hi: u32, lo: u32) -> u32 {
 fn letters(r: &[u32; 4], from: u32, n: u32) -> String { (0..n).map(|i| bits(r, from - i * 8, from - i * 8 - 7) as u8 as char).filter(|c| c.is_ascii_graphic()).collect() }
 
 impl Host {
-    #[inline] fn r8(&self, o: u64) -> u8 { unsafe { read_volatile((self.io + o) as *const u8) } }
-    #[inline] fn r16(&self, o: u64) -> u16 { unsafe { read_volatile((self.io + o) as *const u16) } }
-    #[inline] fn r32(&self, o: u64) -> u32 { unsafe { read_volatile((self.io + o) as *const u32) } }
-    #[inline] fn w8(&self, o: u64, v: u8) { unsafe { write_volatile((self.io + o) as *mut u8, v) } }
-    #[inline] fn w16(&self, o: u64, v: u16) { unsafe { write_volatile((self.io + o) as *mut u16, v) } }
-    #[inline] fn w32(&self, o: u64, v: u32) { unsafe { write_volatile((self.io + o) as *mut u32, v) } }
+    #[inline] fn r8(&self, o: u64) -> u8 { unsafe { crate::arch::cpu::mmio_read((self.io + o) as *const u8) } }
+    #[inline] fn r16(&self, o: u64) -> u16 { unsafe { crate::arch::cpu::mmio_read((self.io + o) as *const u16) } }
+    #[inline] fn r32(&self, o: u64) -> u32 { unsafe { crate::arch::cpu::mmio_read((self.io + o) as *const u32) } }
+    #[inline] fn w8(&self, o: u64, v: u8) { unsafe { crate::arch::cpu::mmio_write((self.io + o) as *mut u8, v) } }
+    #[inline] fn w16(&self, o: u64, v: u16) { unsafe { crate::arch::cpu::mmio_write((self.io + o) as *mut u16, v) } }
+    #[inline] fn w32(&self, o: u64, v: u32) { unsafe { crate::arch::cpu::mmio_write((self.io + o) as *mut u32, v) } }
     fn data(&self, n: usize) -> &[u8] { unsafe { core::slice::from_raw_parts(self.mem, n) } }
     fn data_mut(&mut self, n: usize) -> &mut [u8] { unsafe { core::slice::from_raw_parts_mut(self.mem, n) } }
 

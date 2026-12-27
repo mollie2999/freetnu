@@ -15,6 +15,7 @@ mod misc;
 pub mod aio;
 pub mod uring;
 pub mod anon;
+#[cfg_attr(not(target_arch = "x86_64"), path = "compat_none.rs")]
 pub mod compat;
 pub mod ipc;
 

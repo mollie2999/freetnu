@@ -1,9 +1,14 @@
-//! 16550 UART on COM1, used as a mirror of the kernel console.
+//! The serial line, used as a mirror of the kernel console: a 16550 UART on
+//! COM1, or what the firmware names as its console where there is no such port.
 use crate::arch::cpu::{inb, outb};
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 
 const COM1: u16 = 0x3F8;
 static PRESENT: AtomicBool = AtomicBool::new(false);
+/// Its registers in memory (0: ports), how far apart they are; an ARM PL011?
+static AT: AtomicU64 = AtomicU64::new(0);
+static STEP: AtomicU8 = AtomicU8::new(1);
+static PL011: AtomicBool = AtomicBool::new(false);
 
 pub fn init() -> bool {
     unsafe {
@@ -22,12 +27,28 @@ pub fn init() -> bool {
     true
 }
 
+/// One with its registers at `virt`, which the firmware has set up.
+pub fn init_at(virt: u64, pl011: bool, step: u8) {
+    AT.store(virt, Ordering::Relaxed);
+    STEP.store(step, Ordering::Relaxed);
+    PL011.store(pl011, Ordering::Relaxed);
+    PRESENT.store(true, Ordering::Release);
+}
+
 pub fn write_byte(b: u8) {
-    if !PRESENT.load(Ordering::Relaxed) { return; }
+    if !PRESENT.load(Ordering::Acquire) { return; }
+    let (at, step) = (AT.load(Ordering::Relaxed), STEP.load(Ordering::Relaxed) as u64);
+    let mut guard = 0;
     unsafe {
-        let mut guard = 0;
-        while inb(COM1 + 5) & 0x20 == 0 && guard < 100_000 { guard += 1; }
-        outb(COM1, b);
+        if at == 0 {
+            while inb(COM1 + 5) & 0x20 == 0 && guard < 100_000 { guard += 1; }
+            outb(COM1, b);
+            return;
+        }
+        let (data, state, bit, busy) = if PL011.load(Ordering::Relaxed) { (at, at + 0x18, 0x20, true) } else { (at, at + 5 * step, 0x20, false) };
+        let get = || if step == 4 { core::ptr::read_volatile(state as *const u32) } else { core::ptr::read_volatile(state as *const u8) as u32 };
+        while (get() & bit != 0) == busy && guard < 100_000 { guard += 1; }
+        if step == 4 { core::ptr::write_volatile(data as *mut u32, b as u32) } else { core::ptr::write_volatile(data as *mut u8, b) }
     }
 }
 

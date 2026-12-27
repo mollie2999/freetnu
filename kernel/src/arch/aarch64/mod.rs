@@ -5,14 +5,19 @@
 //! is here as something that finds nothing, so that drivers which look for it
 //! need no conditions of their own.
 pub mod cpu;
+pub mod fpu;
 pub mod gdt;
 pub mod gic;
 pub mod idt;
 pub mod lapic;
+pub mod nr;
 pub mod pic;
 pub mod pit;
+pub mod start;
 pub mod syscall_entry;
 pub mod tables;
 pub mod tsc;
+pub mod user;
+pub mod vdso;
 pub mod wake;
 use super::smp;

@@ -393,7 +393,7 @@ pub fn deliver(tf: &mut TrapFrame) -> bool {
                 }
             }
         }
-        if act.flags & SA_RESTORER == 0 || act.restorer == 0 {
+        if crate::arch::user::NEEDS_RESTORER && (act.flags & SA_RESTORER == 0 || act.restorer == 0) {
             let tgid = p.tgid;
             exit_group_locked(&mut procs, tgid, sig as i32);
             return false;

@@ -394,23 +394,6 @@ pub const CLONE_THREAD: u64 = 0x10000;
 pub const CLONE_SETTLS: u64 = 0x80000;
 pub const CLONE_PARENT_SETTID: u64 = 0x100000;
 pub const CLONE_CHILD_CLEARTID: u64 = 0x200000;
-/// A 32-bit task was cloned: the child gets the caller's i386 registers
-/// (the native call clobbered some), eax 0, the new stack, and the TLS
-/// descriptor of CLONE_SETTLS (`struct user_desc`).
-pub fn compat_child(pid: u32, regs: &TrapFrame, stack: u32, tls: Option<(usize, u64)>) {
-    let mut procs = PROCS.lock();
-    let fs_base = procs.get(&current_pid()).map_or(0, |p| p.fs_base);
-    let Some(c) = procs.get_mut(&pid) else { return };
-    let f = unsafe { &mut *(c.frame as *mut TrapFrame) };
-    let (rip, cs, ss) = (f.rip, f.cs, f.ss);
-    *f = TrapFrame { rax: 0, rip, cs, ss, ..*regs };
-    if stack != 0 { f.rsp = stack as u64; }
-    if let Some((i, d)) = tls { c.c32.tls[i] = d; }
-    // here CLONE_SETTLS set a descriptor, not the FS base: %fs is the parent's
-    c.c32.fs = gdt::user_segs().0;
-    c.fs_base = if gdt::is_null(c.c32.fs) { fs_base } else { 0 };
-}
-
 pub const CLONE_CHILD_SETTID: u64 = 0x1000000;
 
 /// fork()/vfork()/clone(). `tf` is the parent's syscall frame.
@@ -448,7 +431,7 @@ pub fn clone(tf: &TrapFrame, flags: u64, stack: u64, ptid: u64, ctid: u64, tls: 
     let (ds, es) = gdt::user_ds_es();
     let fs = if settls { 0 } else { fs };
     let c32 = Compat { fs, gs, ds, es, scratch: 0, gs_base: if gdt::is_null(gs) { parent.c32.gs_base } else { 0 }, ..parent.c32 };
-    let fs_base = if settls { tls } else if gdt::is_null(fs) { parent.fs_base } else { 0 };
+    let fs_base = if settls { tls } else if gdt::is_null(fs) { gdt::thread_pointer().unwrap_or(parent.fs_base) } else { 0 };
     let mut fpu = Fpu::zeroed();
     fxsave(&mut fpu); // parent is current: live registers are its state
     let mut child = Process {
@@ -1199,6 +1182,7 @@ pub fn schedule(frame: *mut TrapFrame) -> *mut TrapFrame {
         (p.c32.fs, p.c32.gs) = gdt::user_segs();
         (p.c32.ds, p.c32.es) = gdt::user_ds_es();
         if !gdt::is_null(p.c32.fs) { p.fs_base = 0; }
+        if let Some(t) = gdt::thread_pointer() { p.fs_base = t; }
         if !gdt::is_null(p.c32.gs) { p.c32.gs_base = 0; }
         // still on its stack until the switch, but the kernel lock is only
         // released after it: no other CPU can pick or reap it before

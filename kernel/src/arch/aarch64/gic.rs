@@ -47,8 +47,7 @@ fn affinity(name: u32) -> u64 { (name & 0xff_ffff) as u64 | ((name >> 24) as u64
 pub fn init() -> bool {
     if GIC.get().is_some() { return true; }
     let Some(m) = tables::madt() else { crate::klog!("\x1b[31mgic: the firmware does not describe an interrupt controller\x1b[0m"); return false };
-    let has_v3 = sysreg!(read "id_aa64pfr0_el1") >> 24 & 15 != 0;
-    let v3 = has_v3 && (m.version >= 3 || m.version == 0 && !m.redist.is_empty());
+    let v3 = m.version >= 3 || m.version == 0 && !m.redist.is_empty();
     let dist = io(m.dist, 0x10000);
     let lines = ((rd(dist + 4) & 31) + 1) * 32;
     let lines = lines.min(1020);

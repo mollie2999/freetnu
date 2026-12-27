@@ -59,9 +59,16 @@ pub fn madt() -> Option<Madt> {
 /// The interrupt of the virtual timer.
 pub fn timer_irq() -> u32 { find(b"GTDT").map(|t| u32at(t, 64)).filter(|n| (16..32).contains(n)).unwrap_or(27) }
 
-/// The console: kind of UART (3, 13, 14: PL011 or like it; 0, 1, 18: 16550) and
-/// where.
-pub fn console() -> Option<(u8, u64, u8)> {
-    let t = find(b"SPCR")?;
-    (t[40] == 0 && u64at(t, 44) != 0).then(|| (t[36], u64at(t, 44), t[41]))
+/// The serial line the firmware uses itself.
+pub fn console() -> bool {
+    let Some(t) = find(b"SPCR") else { return false };
+    let at = u64at(t, 44);
+    if t.len() < 52 || t[40] != 0 || at == 0 { return false; }
+    let pl011 = match t[36] { 3 | 13 | 14 => true, 0 | 1 | 18 => false, _ => return false };
+    crate::mm::paging::map_phys(at, 0x1000, true);
+    crate::drivers::serial::init_at(crate::mm::phys_to_virt(at) as u64, pl011, if pl011 || t[43] == 3 { 4 } else { 1 });
+    true
 }
+
+/// Is the firmware called with HVC (a virtual machine) or SMC? (FADT)
+pub fn psci_by_hvc() -> bool { find(b"FACP").is_some_and(|t| t.len() > 130 && u16at(t, 129) & 2 != 0) }

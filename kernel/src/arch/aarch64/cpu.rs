@@ -133,9 +133,13 @@ pub fn own_memory_kinds() {
 pub struct Modes { pub mair: u64, pub tcr: u64, pub ttbr1: u64, pub sctlr: u64 }
 pub fn modes() -> Modes { Modes { mair: sysreg!(read "mair_el1"), tcr: sysreg!(read "tcr_el1"), ttbr1: sysreg!(read "ttbr1_el1"), sctlr: sysreg!(read "sctlr_el1") } }
 pub unsafe fn set_modes(m: &Modes) {
+    sysreg!(write "cpacr_el1", 3 << 20);
+    sysreg!(write "cntkctl_el1", 1 << 1);
+    sysreg!(write "mdscr_el1", 0);
     asm!("dsb ish", "msr mair_el1, {0}", "msr tcr_el1, {1}", "msr ttbr1_el1, {2}", "isb", "tlbi vmalle1", "dsb nsh", "isb", "msr sctlr_el1, {3}", "isb",
         in(reg) m.mair, in(reg) m.tcr, in(reg) m.ttbr1, in(reg) m.sctlr, options(nostack));
     write_cr3(kernel_root());
+    if m.sctlr & 1 << 23 == 0 { close_user(); }
 }
 
 // what x86 code asks for; there is nothing like it here
@@ -207,13 +211,14 @@ pub fn enable_features() -> (bool, bool, bool) {
     if EMPTY_AT.load(Ordering::Relaxed) == 0 {
         let at = crate::limine::EXECUTABLE_ADDRESS.response().map_or(0, |r| &raw const EMPTY as u64 - r.virtual_base + r.physical_base);
         EMPTY_AT.store(at, Ordering::Relaxed);
+        own_memory_kinds();
     }
     let mut s = sysreg!(read "sctlr_el1");
     s |= 1 << 14 | 1 << 15 | 1 << 26; // programs clean caches (DC, CTR, IC) themselves
     s |= 1 << 16 | 1 << 18;           // and may wait (WFI, WFE)
     s &= !(1 << 1 | 1 << 19 | 1 << 24 | 1 << 25); // unaligned access, writable code (JIT), little endian
     let pan = sysreg!(read "id_aa64mmfr1_el1") >> 20 & 15 != 0;
-    if pan { s |= 1 << 23; } // (not set by itself at an exception: our entry does it)
+    s |= 1 << 23;                     // (`guard_user` closes programs' memory)
     sysreg!(write "sctlr_el1", s);
     HAS_PAN.store(pan, Ordering::Relaxed);
     // programs read the counter themselves, nothing else of the timer; the
@@ -248,3 +253,80 @@ pub fn hwcap() -> (u64, u64) {
     put(f(i1, 20) >= 2, 26); put(f(i0, 52) >= 1, 27); put(f(i1, 36) >= 1, 29);
     (h, 0)
 }
+
+// ------------------------------------------------- what the kernel asks both
+
+/// The block of this processor (smp::PerCpu).
+#[inline(always)] pub fn own_block() -> u64 { let v: u64; unsafe { asm!("mrs {}, tpidr_el1", out(reg) v, options(nomem, nostack, preserves_flags)); } v }
+pub unsafe fn set_own_block(p: u64) { sysreg!(write "tpidr_el1", p); asm!("isb", options(nostack)); }
+
+/// TLBI reaches every processor by itself.
+pub const TLB_SHARED: bool = true;
+/// The kernel's half has a table of its own.
+pub const ONE_TABLE: bool = false;
+/// The kernel's table, as the loader left it, with our kinds of memory.
+pub fn kernel_table() -> u64 { kernel_root() }
+
+/// Programs' memory may be touched by the kernel from now on, or not (PAN).
+#[inline(always)] pub unsafe fn open_user() { asm!(".inst 0xd500409f", options(nomem, nostack, preserves_flags)); }
+#[inline(always)] pub unsafe fn close_user() { asm!(".inst 0xd500419f", options(nomem, nostack, preserves_flags)); }
+#[inline(always)] pub fn user_open() -> bool { sysreg!(read "s3_0_c4_c2_3") & 1 << 22 == 0 }
+pub fn can_close_user() -> bool { has_pan() }
+/// From now on it is closed at every way into the kernel.
+pub fn guard_user() { sysreg!(write "sctlr_el1", sysreg!(read "sctlr_el1") & !(1 << 23)); unsafe { asm!("isb", options(nostack)); close_user(); } }
+pub fn has_nx() -> bool { true }
+#[inline(always)] pub fn frame_pointer() -> u64 { let v: u64; unsafe { asm!("mov {}, x29", out(reg) v, options(nomem, nostack, preserves_flags)); } v }
+/// (no instruction for that here: `clean_range`)
+pub fn flush_caches() { mb(); }
+/// No breakpoints of the debug registers.
+pub fn disarm() { sysreg!(write "mdscr_el1", 0); }
+/// Interrupts on and sleep until one comes, with none lost in between: one
+/// that waits ends the sleep though it is masked.
+#[inline] pub fn sti_hlt() { hlt(); sti(); }
+pub fn nap(_: *const u8, _: u32, irqs: bool) { hlt(); if irqs { sti(); } }
+/// The firmware switches the computer off or starts it again (PSCI).
+pub fn psci(function: u32) -> i64 {
+    let r: i64;
+    let hvc = super::tables::psci_by_hvc();
+    unsafe {
+        if hvc { asm!("hvc #0", inlateout("x0") function as u64 => r, out("x1") _, out("x2") _, out("x3") _, clobber_abi("C"), options(nostack)); }
+        else { asm!("smc #0", inlateout("x0") function as u64 => r, out("x1") _, out("x2") _, out("x3") _, clobber_abi("C"), options(nostack)); }
+    }
+    r
+}
+pub unsafe fn reset() { psci(0x8400_0009); }
+pub fn off() { psci(0x8400_0008); }
+
+/// Call the C function at `go` with `arg` on another stack.
+pub unsafe fn call_on(top: usize, go: usize, arg: usize) {
+    asm!("mov x20, sp", "mov sp, {top}", "blr {go}", "mov sp, x20", top = in(reg) top, go = in(reg) go, in("x0") arg, out("x20") _, clobber_abi("C"));
+}
+/// (block/aes.rs has code for the PC's only)
+pub fn has_aes() -> bool { false }
+
+/// Registers of devices in memory: what was written before is there first, and
+/// what is read later is not older. (Plain instructions, one register, no
+/// change of the address: a host that stands in for a device understands no
+/// others.)
+#[inline(always)] pub unsafe fn mmio_read<T: Copy>(at: *const T) -> T {
+    let v: u64;
+    match core::mem::size_of::<T>() {
+        1 => asm!("ldrb {:w}, [{}]", "dmb oshld", out(reg) v, in(reg) at, options(nostack, preserves_flags)),
+        2 => asm!("ldrh {:w}, [{}]", "dmb oshld", out(reg) v, in(reg) at, options(nostack, preserves_flags)),
+        4 => asm!("ldr {:w}, [{}]", "dmb oshld", out(reg) v, in(reg) at, options(nostack, preserves_flags)),
+        _ => asm!("ldr {}, [{}]", "dmb oshld", out(reg) v, in(reg) at, options(nostack, preserves_flags)),
+    }
+    core::mem::transmute_copy(&v)
+}
+#[inline(always)] pub unsafe fn mmio_write<T: Copy>(at: *mut T, v: T) {
+    let mut w = 0u64;
+    core::ptr::copy_nonoverlapping(&v as *const T as *const u8, &mut w as *mut u64 as *mut u8, core::mem::size_of::<T>().min(8));
+    match core::mem::size_of::<T>() {
+        1 => asm!("dmb oshst", "strb {:w}, [{}]", in(reg) w, in(reg) at, options(nostack, preserves_flags)),
+        2 => asm!("dmb oshst", "strh {:w}, [{}]", in(reg) w, in(reg) at, options(nostack, preserves_flags)),
+        4 => asm!("dmb oshst", "str {:w}, [{}]", in(reg) w, in(reg) at, options(nostack, preserves_flags)),
+        _ => asm!("dmb oshst", "str {}, [{}]", in(reg) w, in(reg) at, options(nostack, preserves_flags)),
+    }
+}
+/// The message with which a device raises `vector` here: where, and what.
+pub fn message(vector: u8) -> Option<(u64, u32)> { super::gic::message(vector) }

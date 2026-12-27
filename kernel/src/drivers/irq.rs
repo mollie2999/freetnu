@@ -111,7 +111,8 @@ fn msix_mask_entry(table: u64, entry: u64, masked: bool) {
 
 /// MSI-X: program table entry `entry` for `vector`. The first entry set up
 /// for a function masks all the others and turns MSI-X on.
-fn setup_msix(d: &PciDevice, cap: u8, entry: u16, vector: u8, dest: u32, first: bool) -> bool {
+fn setup_msix(d: &PciDevice, cap: u8, entry: u16, vector: u8, first: bool) -> bool {
+    let Some((at, what)) = crate::arch::cpu::message(vector) else { return false };
     let Some((table, size)) = msix_table(d, cap) else { return false };
     if entry as u64 >= size { return false; }
     // function mask on while the table is written
@@ -120,9 +121,9 @@ fn setup_msix(d: &PciDevice, cap: u8, entry: u16, vector: u8, dest: u32, first: 
     unsafe {
         if first { for i in 0..size { msix_mask_entry(table, i, true); } }
         let e = table + entry as u64 * 16;
-        core::ptr::write_volatile(e as *mut u32, 0xFEE0_0000 | (dest & 0xFF) << 12);
-        core::ptr::write_volatile((e + 4) as *mut u32, 0);
-        core::ptr::write_volatile((e + 8) as *mut u32, vector as u32);
+        core::ptr::write_volatile(e as *mut u32, at as u32);
+        core::ptr::write_volatile((e + 4) as *mut u32, (at >> 32) as u32);
+        core::ptr::write_volatile((e + 8) as *mut u32, what);
     }
     msix_mask_entry(table, entry as u64, false);
     let c = pci::read32(d.bus, d.dev, d.func, cap) & !(1 << 30);
@@ -168,6 +169,13 @@ fn io_write(base: usize, r: u32, v: u32) { unsafe { core::ptr::write_volatile(ba
 /// up until it is read, which takes a thread that sleeps, is held back by its
 /// handler and let go by the thread.
 pub fn gsi_mask(gsi: u32, held: bool) {
+    #[cfg(target_arch = "aarch64")]
+    return crate::arch::gic::switch(gsi, !held);
+    #[cfg(target_arch = "x86_64")]
+    ioapic_mask(gsi, held);
+}
+#[cfg(target_arch = "x86_64")]
+fn ioapic_mask(gsi: u32, held: bool) {
     let Some((_, base, pin)) = ROUTES.lock().iter().copied().find(|r| r.0 == gsi) else { return };
     let v = io_read(base, 0x10 + pin * 2);
     io_write(base, 0x10 + pin * 2, if held { v | 1 << 16 } else { v & !(1 << 16) });
@@ -176,15 +184,21 @@ pub fn gsi_mask(gsi: u32, held: bool) {
 /// Route interrupt `gsi` of the I/O APICs to a new vector.
 pub fn establish_gsi(gsi: u32, level: bool, active_low: bool, name: &'static str, handler: Handler, arg: usize) -> Option<u8> {
     if !usable() { return None; }
+    #[cfg(target_arch = "x86_64")]
     let (base, pin) = ioapic(gsi)?;
     let nobody = PciDevice { bus: 0xFF, dev: 0xFF, func: 0xFF, vendor: 0, device: 0, class: 0, subclass: 0, prog_if: 0 };
     let vector = slot(&mut MSI.lock(), Line { name, dev: nobody, cap: 0, kind: Kind::Gsi(gsi), handler, arg, off: false, free: false })?;
+    #[cfg(target_arch = "aarch64")]
+    if !crate::arch::gic::route(gsi, vector, level) { MSI.lock()[(vector - FIRST) as usize].free = true; return None; }
+    #[cfg(target_arch = "x86_64")]
+    {
     let mut routes = ROUTES.lock();
     if !routes.iter().any(|r| r.0 == gsi) { routes.push((gsi, base, pin)); }
     drop(routes);
     io_write(base, 0x10 + pin * 2, 1 << 16);
     io_write(base, 0x11 + pin * 2, crate::arch::lapic::id() << 24);
     io_write(base, 0x10 + pin * 2, vector as u32 | (active_low as u32) << 13 | (level as u32) << 15);
+    }
     crate::klog!("irq: {} uses interrupt {} ({}, active {}) on vector {:#x}", name, gsi, if level { "level" } else { "edge" }, if active_low { "low" } else { "high" }, vector);
     Some(vector)
 }
@@ -219,7 +233,7 @@ pub fn establish_msix(d: &PciDevice, entry: u16, name: &'static str, handler: Ha
     let mut lines = MSI.lock();
     let first = !lines.iter().any(|l| !l.free && same(&l.dev, d) && matches!(l.kind, Kind::Msix(_)));
     let vector = slot(&mut lines, Line { name, dev: *d, cap, kind: Kind::Msix(entry), handler, arg, off: false, free: false })?;
-    if !setup_msix(d, cap, entry, vector, crate::arch::lapic::id(), first) {
+    if !setup_msix(d, cap, entry, vector, first) {
         lines[(vector - FIRST) as usize].free = true;
         return None;
     }
@@ -236,10 +250,14 @@ pub fn establish_msi(d: &PciDevice, name: &'static str, handler: Handler, arg: u
     let vector = slot(&mut lines, Line { name, dev: *d, cap, kind: Kind::Msi, handler, arg, off: false, free: false })?;
     let ctrl = pci::read32(d.bus, d.dev, d.func, cap) >> 16;
     let is64 = ctrl & (1 << 7) != 0;
+    let Some((at, what)) = crate::arch::cpu::message(vector).filter(|m| is64 || m.0 >> 32 == 0) else {
+        lines[(vector - FIRST) as usize].free = true;
+        return None;
+    };
     set_msi_enable(d, cap, false);
-    pci::write32(d.bus, d.dev, d.func, cap + 4, 0xFEE0_0000 | (crate::arch::lapic::id() & 0xFF) << 12);
-    let data_off = if is64 { pci::write32(d.bus, d.dev, d.func, cap + 8, 0); cap + 12 } else { cap + 8 };
-    pci::write32(d.bus, d.dev, d.func, data_off, vector as u32); // fixed, edge
+    pci::write32(d.bus, d.dev, d.func, cap + 4, at as u32);
+    let data_off = if is64 { pci::write32(d.bus, d.dev, d.func, cap + 8, (at >> 32) as u32); cap + 12 } else { cap + 8 };
+    pci::write32(d.bus, d.dev, d.func, data_off, what); // fixed, edge
     // one message (MME = 0), then enable; INTx off
     let c = pci::read32(d.bus, d.dev, d.func, cap) & !(0x7 << 20);
     pci::write32(d.bus, d.dev, d.func, cap, c | 1 << 16);
@@ -275,7 +293,7 @@ pub fn resume() {
         let at = (l.dev.bus, l.dev.dev, l.dev.func);
         let first = !seen.contains(&at);
         if first { seen.push(at); }
-        setup_msix(&l.dev, l.cap, entry, FIRST + i as u8, crate::arch::lapic::id(), first);
+        setup_msix(&l.dev, l.cap, entry, FIRST + i as u8, first);
     }
 }
 

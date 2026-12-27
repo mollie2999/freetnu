@@ -910,3 +910,8 @@ pub fn vmap_alloc(pages: u64) -> Option<u64> {
     }
     Some(base)
 }
+
+/// A page that was marked as unused is used again (a processor that sets the
+/// mark itself never asks). False: that was not it.
+#[cfg(target_arch = "aarch64")]
+pub fn touched(virt: u64) -> bool { walk(cpu::read_cr3() & ADDR, virt, false, false).is_some_and(|e| e.used()) }

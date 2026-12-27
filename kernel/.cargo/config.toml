@@ -7,3 +7,8 @@ rustflags = ["-C", "relocation-model=pie", "-C", "code-model=kernel", "-C", "for
 # -Z stack-protector
 [env]
 RUSTC_BOOTSTRAP = "1"
+
+# 64-bit ARM. Its `core` is built here (the kernel must not touch the vector
+# registers, and no such library comes with the compiler): tools/build_kernel.sh
+[target.aarch64-unknown-none-softfloat]
+rustflags = ["-C", "relocation-model=pie", "-C", "force-frame-pointers=yes", "-Z", "stack-protector=strong"]

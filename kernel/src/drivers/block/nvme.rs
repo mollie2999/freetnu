@@ -14,8 +14,8 @@ use spin::Mutex;
 const QD: u16 = 64;
 const XFER: usize = 128 * 1024;
 
-#[inline] fn r32(a: u64) -> u32 { unsafe { read_volatile(a as *const u32) } }
-#[inline] fn w32(a: u64, v: u32) { unsafe { write_volatile(a as *mut u32, v) } }
+#[inline] fn r32(a: u64) -> u32 { unsafe { crate::arch::cpu::mmio_read(a as *const u32) } }
+#[inline] fn w32(a: u64, v: u32) { unsafe { crate::arch::cpu::mmio_write(a as *mut u32, v) } }
 #[inline] fn r64(a: u64) -> u64 { r32(a) as u64 | (r32(a + 4) as u64) << 32 }
 #[inline] fn w64(a: u64, v: u64) { w32(a, v as u32); w32(a + 4, (v >> 32) as u32); }
 

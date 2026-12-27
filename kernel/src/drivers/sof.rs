@@ -166,11 +166,11 @@ fn nhlt_parse(t: &[u8]) -> u32 {
 impl Sof {
     fn r(&self, o: usize) -> u32 { unsafe { core::ptr::read_volatile((self.dsp + o) as *const u32) } }
     fn w(&self, o: usize, v: u32) { unsafe { core::ptr::write_volatile((self.dsp + o) as *mut u32, v) } }
-    fn h32(&self, o: usize) -> u32 { unsafe { core::ptr::read_volatile((self.hda + o) as *const u32) } }
-    fn hw32(&self, o: usize, v: u32) { unsafe { core::ptr::write_volatile((self.hda + o) as *mut u32, v) } }
-    fn h8(&self, o: usize) -> u8 { unsafe { core::ptr::read_volatile((self.hda + o) as *const u8) } }
-    fn hw8(&self, o: usize, v: u8) { unsafe { core::ptr::write_volatile((self.hda + o) as *mut u8, v) } }
-    fn hw16(&self, o: usize, v: u16) { unsafe { core::ptr::write_volatile((self.hda + o) as *mut u16, v) } }
+    fn h32(&self, o: usize) -> u32 { unsafe { crate::arch::cpu::mmio_read((self.hda + o) as *const u32) } }
+    fn hw32(&self, o: usize, v: u32) { unsafe { crate::arch::cpu::mmio_write((self.hda + o) as *mut u32, v) } }
+    fn h8(&self, o: usize) -> u8 { unsafe { crate::arch::cpu::mmio_read((self.hda + o) as *const u8) } }
+    fn hw8(&self, o: usize, v: u8) { unsafe { crate::arch::cpu::mmio_write((self.hda + o) as *mut u8, v) } }
+    fn hw16(&self, o: usize, v: u16) { unsafe { crate::arch::cpu::mmio_write((self.hda + o) as *mut u16, v) } }
 
     fn wait(&self, us: u64, f: impl Fn(&Sof) -> bool) -> bool {
         let end = now() + us;

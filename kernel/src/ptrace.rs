@@ -213,7 +213,7 @@ pub fn again(p: &Process) -> Option<i64> {
     match t.kind { Stop::Entry => Some(ENOSYS), Stop::Exit(true) => Some(-512), Stop::Signal if p.interrupted => Some(-512), _ => None }
 }
 
-use crate::arch::user::{self, fpu_out, regs, set_regs, Regs};
+use crate::arch::user::{self, fpu_out, regs_of, set_regs, Regs};
 
 /// The registers have been set, the call that was about to be made (again) is not made.
 pub fn no_call(p: &mut Process) { p.interrupted = false; if let Some(t) = p.trace.as_mut() { if t.kind == Stop::Exit(true) { t.kind = Stop::Exit(false); } } }
@@ -320,14 +320,14 @@ pub fn sys_ptrace(req: u64, pid: u32, addr: u64, data: u64) -> i64 {
         // memory; the C library passes a place for the word
         1 | 2 => { drop(procs); let mut b = [0u8; 8]; if space.read(addr, &mut b) { ok(put_bytes(data, &b)) } else { EIO } }
         4 | 5 => { drop(procs); if poke(&space, addr, &data.to_le_bytes()) { 0 } else { EIO } }
-        3 => { if addr & 7 != 0 || addr > 920 { return EIO; } let v = regs(p).get(addr as usize / 8).copied().unwrap_or(0); ok(put(data, v)) }
+        3 => { if addr & 7 != 0 || addr > 920 { return EIO; } let v = regs_of(p).get(addr as usize / 8).copied().unwrap_or(0); ok(put(data, v)) }
         6 => {
             if addr & 7 != 0 || addr > 920 { return EIO; }
             // (no debug registers to set)
-            let mut r = regs(p);
+            let mut r = regs_of(p);
             match r.get_mut(addr as usize / 8) { Some(x) => { *x = data; set_regs(p, &r) } None => if data == 0 { 0 } else { EINVAL } }
         }
-        12 => { let b: Vec<u8> = regs(p).iter().flat_map(|v| v.to_le_bytes()).collect(); ok(put_bytes(data, &b)) }
+        12 => { let b: Vec<u8> = regs_of(p).iter().flat_map(|v| v.to_le_bytes()).collect(); ok(put_bytes(data, &b)) }
         13 => match get::<Regs>(data) { Ok(r) => set_regs(p, &r), Err(e) => e },
         14 => { let b = fpu_out(p, 512); ok(put_bytes(data, &b)) }
         15 => match uslice(data, 512) { Ok(b) => { p.fpu.0[..512].copy_from_slice(b); proc::sanitize_fpu(&mut p.fpu); 0 } Err(e) => e },

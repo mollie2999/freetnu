@@ -4,8 +4,16 @@ use std::process::Command;
 
 fn main() {
     let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
-    compat::build(Path::new(&dir));
-    println!("cargo:rustc-link-arg=-T{dir}/linker.ld");
+    let arm = std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("aarch64");
+    // (the C code is for PCs)
+    if !arm { compat::build(Path::new(&dir)); }
+    // one linker script for all; only the first lines differ
+    let out = std::env::var("OUT_DIR").unwrap();
+    let script = std::fs::read_to_string("linker.ld").unwrap();
+    let script = if arm { script.replace("elf64-x86-64", "elf64-littleaarch64").replace("ENTRY(kmain)", "ENTRY(start)") } else { script };
+    std::fs::write(Path::new(&out).join("linker.ld"), script).unwrap();
+    println!("cargo:rustc-link-arg=-T{out}/linker.ld");
+    if arm { println!("cargo:rustc-link-arg=-zmax-page-size=4096"); }
     println!("cargo:rustc-link-arg=-pie");
     println!("cargo:rustc-link-arg=--no-dynamic-linker");
     println!("cargo:rustc-link-arg=-znotext");

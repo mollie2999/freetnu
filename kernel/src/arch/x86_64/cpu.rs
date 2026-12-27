@@ -159,3 +159,17 @@ pub fn flush_everywhere() {}
 pub const ONE_TABLE: bool = true;
 /// The kernel's table, as the loader left it.
 pub fn kernel_table() -> u64 { read_cr3() }
+
+/// Call the C function at `go` with `arg` on another stack.
+pub unsafe fn call_on(top: usize, go: usize, arg: usize) {
+    asm!("mov r12, rsp", "mov rsp, {top}", "call {go}", "mov rsp, r12", top = in(reg) top, go = in(reg) go, in("rdi") arg, out("r12") _, clobber_abi("C"));
+}
+/// Instructions for AES?
+pub fn has_aes() -> bool { cpuid(1, 0).ecx & 1 << 25 != 0 }
+
+/// Registers of devices in memory. (Everything arrives in the order it was
+/// written here; on other processors that has to be asked for.)
+#[inline(always)] pub unsafe fn mmio_read<T: Copy>(at: *const T) -> T { core::ptr::read_volatile(at) }
+#[inline(always)] pub unsafe fn mmio_write<T: Copy>(at: *mut T, v: T) { core::ptr::write_volatile(at, v) }
+/// The message with which a device raises `vector` here: where, and what.
+pub fn message(vector: u8) -> Option<(u64, u32)> { Some((0xFEE0_0000 | (super::lapic::id() as u64 & 0xFF) << 12, vector as u32)) }

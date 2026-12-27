@@ -568,8 +568,8 @@ fn sys_uname(out: u64, own: bool) -> i64 {
     // inside a chroot (tuxjail) and to programs for glibc present a Linux-compatible identity
     let jailed = proc::with_current(|p| p.c32.glibc || p.view.as_ref().is_some_and(|v| v.jail) || p.ns.pid.is_some()) && !own;
     let rel = release(own);
-    let fields = if jailed { ["Linux", host.as_str(), rel.as_str(), crate::BUILD, "x86_64", if dom.is_empty() { "(none)" } else { dom.as_str() }] }
-        else { ["FreeTNU", host.as_str(), rel.as_str(), crate::BUILD, "x86_64", if dom.is_empty() { "(none)" } else { dom.as_str() }] };
+    let fields = if jailed { ["Linux", host.as_str(), rel.as_str(), crate::BUILD, crate::arch::user::PLATFORM, if dom.is_empty() { "(none)" } else { dom.as_str() }] }
+        else { ["FreeTNU", host.as_str(), rel.as_str(), crate::BUILD, crate::arch::user::PLATFORM, if dom.is_empty() { "(none)" } else { dom.as_str() }] };
     for (i, f) in fields.iter().enumerate() {
         let b = f.as_bytes();
         u[i][..b.len().min(64)].copy_from_slice(&b[..b.len().min(64)]);

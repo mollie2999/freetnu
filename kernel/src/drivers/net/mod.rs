@@ -1,6 +1,7 @@
 //! Network interface drivers. Like the BSD drivers they attach an `ifnet`
 //! named after the driver (vtnet0, em0, rl0, re0, wlan0) and are polled by
 //! the stack from the timer tick, so no interrupt wiring is needed.
+#[cfg(target_arch = "x86_64")]
 pub mod bsd;
 pub mod e1000;
 pub mod iwx;
@@ -80,7 +81,7 @@ pub fn register_mtu(name_prefix: &str, mac: [u8; 6], drv: Box<dyn NetDriver>, wl
 /// OpenBSD in compat/bsd: OpenBSD's, which knows every variant of the chip,
 /// takes them. The boot option `em=rust`, `rl=rust` or `re=rust` gives them to
 /// the other.
-pub fn bsd_driver(name: &str) -> bool { crate::cmdline_arg(name) != Some("rust") }
+pub fn bsd_driver(name: &str) -> bool { cfg!(target_arch = "x86_64") && crate::cmdline_arg(name) != Some("rust") }
 
 /// Scan the PCI bus for supported network controllers.
 pub fn probe() {
@@ -129,10 +130,10 @@ pub fn probe() {
     }
 }
 
-#[inline] pub unsafe fn r32(a: u64) -> u32 { core::ptr::read_volatile(a as *const u32) }
-#[inline] pub unsafe fn w32(a: u64, v: u32) { core::ptr::write_volatile(a as *mut u32, v) }
-#[inline] pub unsafe fn r16(a: u64) -> u16 { core::ptr::read_volatile(a as *const u16) }
-#[inline] pub unsafe fn w16(a: u64, v: u16) { core::ptr::write_volatile(a as *mut u16, v) }
-#[inline] pub unsafe fn r8(a: u64) -> u8 { core::ptr::read_volatile(a as *const u8) }
-#[inline] pub unsafe fn w8(a: u64, v: u8) { core::ptr::write_volatile(a as *mut u8, v) }
+#[inline] pub unsafe fn r32(a: u64) -> u32 { crate::arch::cpu::mmio_read(a as *const u32) }
+#[inline] pub unsafe fn w32(a: u64, v: u32) { crate::arch::cpu::mmio_write(a as *mut u32, v) }
+#[inline] pub unsafe fn r16(a: u64) -> u16 { crate::arch::cpu::mmio_read(a as *const u16) }
+#[inline] pub unsafe fn w16(a: u64, v: u16) { crate::arch::cpu::mmio_write(a as *mut u16, v) }
+#[inline] pub unsafe fn r8(a: u64) -> u8 { crate::arch::cpu::mmio_read(a as *const u8) }
+#[inline] pub unsafe fn w8(a: u64, v: u8) { crate::arch::cpu::mmio_write(a as *mut u8, v) }
 #[inline] pub fn barrier() { core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst); }
