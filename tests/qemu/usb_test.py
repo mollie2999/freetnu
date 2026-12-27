@@ -27,7 +27,7 @@ def usb_ok(log):
     keys = lambda s: len(re.findall(r"(?i)keyboard", s))
     return [("three keyboards and a mouse", keys(first) >= 3), ("one came, one went", keys(third) >= 3), ("without the hub", 0 < keys(last.split("AA5")[0])), ("keys arrived", bool(re.search(r"\s[1-9]\d* .*/tmp/ev", log)))]
 
-def disks(t): return X + drive(t, "d1", 32) + drive(t, "d2", 32) + drive(t, "d3", 40).replace("raw,", "raw,throttling.bps-total=8000000,") + "-device usb-storage,id=u1,bus=x.0,drive=d1,port=1 -device usb-hub,bus=x.0,port=2 -device usb-storage,id=u2,bus=x.0,drive=d2,port=2.1 "
+def disks(t): return X + drive(t, "d1", 32) + drive(t, "d2", 32) + drive(t, "d3", 40).replace("raw,", "raw,throttling.bps-total=3000000,") + "-device usb-storage,id=u1,bus=x.0,drive=d1,port=1 -device usb-hub,bus=x.0,port=2 -device usb-storage,id=u2,bus=x.0,drive=d2,port=2.1 "
 def disks_ok(log): return [("both keep what is written", "sda SAME" in log and "sdb SAME" in log), ("a new one is there", "40M" in after(log, "AA1")), ("and goes while it is written", "WRITTEN 1" in after(log, "AA3") and "40M" not in after(log, "AA3"))]
 
 def uas(t):
@@ -39,7 +39,7 @@ def uas_ok(log):
     return [("several commands at a time", "with several commands at a time" in log), ("both keep what is written", "a SAME" in log and "c SAME" in log), ("reading and writing side by side", len(set(re.findall(r"^([0-9a-f]{32})  -", b, re.M))) == 1 and re.search(r"^300$", b, re.M) is not None),
             ("nothing had to be done again", "begins anew" not in log and "failed" not in log.split("AFIVE")[0].split("AONE")[-1]), ("one is gone, the other stays", "WRITTEN 1" in c and "sdc" in c.split("NAME")[-1] and "sdb" not in c.split("NAME")[-1].split("AFIVE")[0].split("[ ")[0])]
 
-def bridges(plain, *hows, bus="qemu-xhci,id=x,p2=8,p3=8", more=""):  # (how, at which transfer): some while they are written, some while they are read
+def bridges(plain, *hows, bus="qemu-xhci,id=x,p2=10,p3=10", more=""):  # (how, at which transfer): some while they are written, some while they are read
     return lambda t: f"-device {bus} " + "".join(f"-device usb-testuas,bus=x.0,port={i + 1},how={h},fail={n},plain={plain}{more} " for i, (h, n) in enumerate(hows))
 def bridges_ok(n, words):
     def f(log):
@@ -145,7 +145,7 @@ CASES = {
     "usb": ("usb", usb, usb_ok),
     "usb-disk": ("usb-disk", disks, disks_ok),
     "uas": ("uas", uas, uas_ok),
-    "uas-fail": ("uas-fail", bridges("on", (0, 0), (1, 150), (2, 170), (3, 190), (4, 210), (5, 900), (6, 0), (7, 200)), bridges_ok(8, ("statuses has failed", "takes too long", "refuses a command", "data that comes has failed", "one command at a time"))),
+    "uas-fail": ("uas-fail", bridges("on", (0, 0), (1, 150), (2, 170), (3, 190), (4, 210), (5, 900), (6, 0), (7, 200), (0, "0,luns=2")), bridges_ok(9, ("statuses has failed", "takes too long", "refuses a command", "data that comes has failed", "one command at a time"))),
     "uas-again": ("uas-fail", bridges("off", (0, 0), (1, 150), (2, 900), (3, 190), (4, 210), (5, 170)), bridges_ok(6, ("statuses has failed", "takes too long", "refuses a command", "data that goes has failed", "begins anew"))),
     "uas-slow": ("uas-fail", bridges("off", (0, 0), (1, 150), (2, 170), (3, 190), (4, 210), (5, 900), bus="qemu-xhci,id=x,p2=8,p3=0"), bridges_ok(6, ("statuses has failed", "takes too long", "refuses a command", "data that comes has failed", "begins anew"))),
     "uas-often": ("uas-fail", bridges("off", (4, 17), (4, 40), (1, 60), (3, 70), (5, 50), more=",often=on"), bridges_ok(5, ("statuses has failed", "refuses a command", "data that ", "begins anew"))),

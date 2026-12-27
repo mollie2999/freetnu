@@ -1994,7 +1994,7 @@ impl Hc {
         if !bs.is_power_of_two() || !(512..=4096).contains(&bs) { return Unit::Not("blocks of a size that is not supported"); }
         if sectors < 2 || sectors.checked_mul(bs as u64).is_none_or(|n| n > i64::MAX as u64) { return Unit::Not("an impossible size"); }
         let most = if self.mscs[mi].lanes.len() > 1 { uas::MOST } else { MSC_BUF };
-        Unit::Disk(UsbDisk { hc: self.index, id: self.mscs[mi].id, lun, sectors, bs, model, serial: self.mscs[mi].serial.clone(), big: sectors > 0xFFFF_FFFF, going: None, tags: Vec::with_capacity(8), most, failed: false, no_cache: false })
+        Unit::Disk(UsbDisk { hc: self.index, id: self.mscs[mi].id, lun, sectors, bs, model, serial: self.mscs[mi].serial.clone(), big: sectors > 0xFFFF_FFFF, going: None, tags: Vec::with_capacity(8), left: false, most, failed: false, no_cache: false })
     }
 }
 
@@ -2138,8 +2138,8 @@ struct UsbDisk { hc: usize, id: u32, lun: u8, sectors: u64, bs: usize, model: St
     /// What `Msc::job` does: a write (block, bytes), or a flush of no bytes.
     going: Option<(u64, usize)>,
     /// One that takes several commands (uas.rs): the writes that go on (lane, block, how many; a flush
-    /// has none). The largest transfer.
-    tags: Vec<(usize, u64, u64)>, most: usize, failed: bool,
+    /// has none); there may be lanes of a read that was given up. The largest transfer.
+    tags: Vec<(usize, u64, u64)>, left: bool, most: usize, failed: bool,
     /// It does not know SYNCHRONIZE CACHE: there is nothing to empty.
     no_cache: bool }
 

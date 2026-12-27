@@ -140,8 +140,14 @@ impl Hc {
             self.scratch.extend((0..PART / 4096).map(|i| d + i as u64 * 4096));
             all.push(Lane::new(d));
         }
-        if self.configure(dev, &u.eps(), None).is_none() || !self.control(dev.slot, [1, 11, o.alt, 0, iface, 0, 0, 0], 0, 0) {
-            self.why = "its pipes for several commands cannot be opened";
+        let mut ok = self.configure(dev, &u.eps(), None).is_some();
+        self.why = "its pipes for several commands cannot be opened";
+        // Several units in one device (a card reader, a dock): only the other transport says how many there are,
+        // and one of them is used, the first with a medium. They stay with it.
+        if ok && plain.is_some() && self.control(dev.slot, [0xA1, 0xFE, 0, 0, iface, 0, 1, 0], data, 1) && self.ctrl_resid == 0 && unsafe { *phys_to_virt(data) } != 0 {
+            (ok, self.why) = (false, "it is several disks: they get one command at a time");
+        }
+        if !ok || !self.control(dev.slot, [1, 11, o.alt, 0, iface, 0, 0, 0], 0, 0) {
             if plain.is_some() { FAILED.lock().push(dev.id()); }
             return None;
         }
@@ -329,7 +335,7 @@ impl Hc {
             unsafe { core::ptr::copy_nonoverlapping(u.sense.as_ptr(), phys_to_virt(m.data), n); }
             return Ok(n);
         }
-        for _ in 0..2 {
+        for _ in 0..3 {
             if let Some(why) = self.uas_ill(mi) { self.uas_down(mi, why); }
             self.uas_clear(mi);
             match &self.mscs[mi].uas { None => return self.scsi(mi, lun, cdb, read, len), Some(u) if u.tries > 3 => return Err(()), _ => {} }
@@ -446,7 +452,7 @@ impl UsbDisk {
 
     /// Take note of the writes and flushes that have ended. True: some go on.
     pub(super) fn reap(&mut self) -> bool {
-        if self.tags.is_empty() { return false; }
+        if self.tags.is_empty() && !self.left { return false; }
         let mut hcs = HCS.lock();
         let h = hcs.get_mut(self.hc).map(|h| { while let Some(t) = h.next_event() { h.handle_async(t); } h });
         let found = h.and_then(|h| h.mscs.iter().position(|m| m.id == self.id).map(|mi| (h, mi)));
@@ -465,6 +471,12 @@ impl UsbDisk {
             self.tags.swap_remove(i);
         }
         h.uas_clear(mi);
+        // (the lanes of a read that was given up are free when the disk has done with them)
+        self.left = false;
+        for (k, l) in h.mscs[mi].lanes.iter_mut().enumerate() {
+            if self.tags.iter().any(|t| t.0 == k) { continue; }
+            if l.state.busy() { self.left = true; } else { l.state = State::Free; }
+        }
         !self.tags.is_empty()
     }
     /// Until no write concerns these sectors, and lane 0 is free.
@@ -521,6 +533,11 @@ impl UsbDisk {
 
     /// `Disk::fetch`: in parts, as many at a time as there are lanes. None: the disk is not one of these.
     pub(super) fn fetch_parts(&mut self, lba: u64, bytes: usize, sink: &mut dyn FnMut(usize, &[u8])) -> Option<bool> {
+        let r = self.parts(lba, bytes, sink);
+        if r == Some(false) { self.left = true; }
+        r
+    }
+    fn parts(&mut self, lba: u64, bytes: usize, sink: &mut dyn FnMut(usize, &[u8])) -> Option<bool> {
         let parts = bytes.div_ceil(PART);
         // which part each lane has
         let mut has = [usize::MAX; LANES];
@@ -553,7 +570,7 @@ impl UsbDisk {
                     }
                 }
             }
-            // (the lanes are ours until something new begins in them)
+            // (the lanes are this disk's, and whoever reads from it has it to himself)
             for k in 0..LANES {
                 if over[k] == 0 { continue; }
                 let at = has[k] * PART;

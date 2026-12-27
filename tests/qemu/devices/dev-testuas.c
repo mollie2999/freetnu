@@ -9,6 +9,7 @@
  *   how=5          ... the pipe for the data stalls
  *   how=7          ... and the four after it are answered with BUSY
  *   how=6          the setting for several commands is refused
+ *   luns=2         two disks in one device (the kernel uses one, by the bulk-only transport)
  *   plain=off      it has no bulk-only setting
  *   often=on       not only once: each N-th transfer
  * As with real bridges the two settings share the pipes for data. Commands that wait at the same time are
@@ -30,7 +31,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(TestUas, TESTUAS)
 #define TAGS 17
 typedef struct Cmd { bool on, read, data_done, answered, counted, bad; uint8_t cdb[16], status, key, asc, answer[64]; uint32_t len, have; uint64_t at; uint32_t order; } Cmd;
 struct TestUas {
-    USBDevice dev; QEMUBH *bh; USBDesc desc; uint8_t *mem; uint32_t mb, fail, how, seen, order; bool plain, often, failed;
+    USBDevice dev; QEMUBH *bh; USBDesc desc; uint8_t *mem; uint32_t mb, fail, how, luns, lun, seen, order; bool plain, often, failed;
     Cmd cmd[TAGS]; USBPacket *status[TAGS], *data[TAGS];
     /* bulk-only */
     int phase; uint32_t bot_tag, bot_len; uint8_t key, asc;
@@ -70,6 +71,7 @@ static void uas_begin(TestUas *s, Cmd *c, const uint8_t *cdb)
     case 0x28: case 0x2a:
         c->read = cdb[0] == 0x28; c->at = (uint64_t)ldl_be_p(cdb + 2) << 9; c->len = lduw_be_p(cdb + 7) << 9;
         if (c->at + c->len > blocks << 9) { c->len = 0; c->status = 2; c->key = 5; c->asc = 0x21; }
+        c->at += (uint64_t)s->lun * (blocks << 9);
         break;
     default: unknown: c->status = 2; c->key = 5; c->asc = 0x20; break;
     }
@@ -148,6 +150,7 @@ static void uas_data(USBDevice *dev, USBPacket *p)
             int t = lduw_be_p(iu + 2);
             if (t == 0xadde) { p->status = USB_RET_STALL; return; } /* SeaBIOS looks for a disk to start from */
             if (iu[0] != 1 || t == 0 || t >= TAGS || s->cmd[t].on) { fprintf(stderr, "usb-testuas: BAD COMMAND %u, tag %d\n", iu[0], t); p->status = USB_RET_STALL; return; }
+            s->lun = 0;
             uas_begin(s, &s->cmd[t], iu + 16);
         } else {
             USBPacket **pp = p->ep->nr == 3 ? &s->status[k] : &s->data[k];
@@ -163,6 +166,7 @@ static void uas_data(USBDevice *dev, USBPacket *p)
         usb_packet_copy(p, w, MIN(p->iov.size, 31));
         if (p->iov.size != 31 || ldl_le_p(w) != 0x43425355) { fprintf(stderr, "usb-testuas: BAD CBW\n"); p->status = USB_RET_STALL; return; }
         s->bot_tag = ldl_le_p(w + 4); s->bot_len = ldl_le_p(w + 8);
+        s->lun = MIN(w[13], s->luns - 1);
         uas_begin(s, c, w + 15);
         s->phase = c->len && s->bot_len ? 1 : 2;
         if (!c->len && s->bot_len) { s->phase = 3; }
@@ -187,7 +191,7 @@ static void uas_control(USBDevice *dev, USBPacket *p, int request, int value, in
         uas_forget(s);
     }
     if (usb_desc_handle_control(dev, p, request, value, index, length, data) >= 0) { return; }
-    if (request == (ClassInterfaceRequest | 0xfe) && !many(s)) { data[0] = 0; p->actual_length = 1; return; }
+    if (request == (ClassInterfaceRequest | 0xfe) && !many(s)) { data[0] = s->luns - 1; p->actual_length = 1; return; }
     if (request == (ClassInterfaceOutRequest | 0xff) && !many(s)) { s->phase = 0; return; }
     p->status = USB_RET_STALL;
 }
@@ -200,16 +204,16 @@ static void uas_reset(USBDevice *dev) { TestUas *s = TESTUAS(dev); uas_forget(s)
 static void uas_realize(USBDevice *dev, Error **errp)
 {
     TestUas *s = TESTUAS(dev);
-    s->desc = (USBDesc) { .id = { .idVendor = 0x1209, .idProduct = 0x0010 + s->how, .bcdDevice = 0x100, .iManufacturer = 1, .iProduct = 2, .iSerialNumber = 3 },
+    s->desc = (USBDesc) { .id = { .idVendor = 0x1209, .idProduct = 0x0010 + s->how + 0x10 * (s->luns - 1), .bcdDevice = 0x100, .iManufacturer = 1, .iProduct = 2, .iSerialNumber = 3 },
         .high = s->plain ? &both_high : &only_high, .super = s->plain ? &both_super : &only_super, .str = uas_strings };
     dev->usb_desc = &s->desc;
-    s->mem = g_malloc0((size_t)s->mb << 20);
+    s->mem = g_malloc0(((size_t)s->mb << 20) * s->luns);
     s->bh = qemu_bh_new(uas_work, s);
     usb_desc_create_serial(dev); usb_desc_init(dev);
 }
 static void uas_unrealize(USBDevice *dev) { TestUas *s = TESTUAS(dev); qemu_bh_delete(s->bh); g_free(s->mem); }
 static const Property testuas_props[] = {
-    DEFINE_PROP_UINT32("mb", TestUas, mb, 64), DEFINE_PROP_UINT32("fail", TestUas, fail, 100), DEFINE_PROP_UINT32("how", TestUas, how, 0), DEFINE_PROP_BOOL("plain", TestUas, plain, true), DEFINE_PROP_BOOL("often", TestUas, often, false),
+    DEFINE_PROP_UINT32("mb", TestUas, mb, 64), DEFINE_PROP_UINT32("fail", TestUas, fail, 100), DEFINE_PROP_UINT32("how", TestUas, how, 0), DEFINE_PROP_UINT32("luns", TestUas, luns, 1), DEFINE_PROP_BOOL("plain", TestUas, plain, true), DEFINE_PROP_BOOL("often", TestUas, often, false),
 };
 static void uas_class_init(ObjectClass *klass, const void *data)
 {
