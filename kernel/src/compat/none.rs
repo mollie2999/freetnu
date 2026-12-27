@@ -6,6 +6,7 @@ pub mod gfx {
     pub enum Vt { Back, Away, Text }
     pub fn active() -> bool { false }
     pub fn renders() -> bool { false }
+    pub fn card_down() {}
     pub fn release_dead() {}
     pub fn open(_: &Arc<Node>, _: bool, _: u32) -> i64 { -19 }
     pub fn switch(_: Vt) {}

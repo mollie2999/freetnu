@@ -240,7 +240,11 @@ pub fn give_up(nvidia: bool) {
         pci::write32(d.bus, d.dev, d.func, 4, c & !4 | 0x400);
         unbind(&d);
     }
-    if !nvidia { crate::klog!("gpu: the display stays on the firmware framebuffer"); super::virtio::gpu::take_back(); }
+    if !nvidia {
+        crate::klog!("gpu: the display stays on the firmware framebuffer");
+        crate::compat::gfx::card_down();
+        super::virtio::gpu::take_back();
+    }
 }
 
 /// The display controller the firmware lit the screen with.
