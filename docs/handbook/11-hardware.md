@@ -113,7 +113,36 @@ of Qualcomm (QCA6174, QCA9377). A small USB adapter is the way out.
 
 ## Disks
 
-NVMe, SATA (AHCI), eMMC, USB and VirtIO, and SD cards in readers on PCI. eMMC is
-the soldered storage of small laptops and mini PCs (`/dev/mmcblk0`), up to
-HS200. If it makes trouble, start with `mmc=hs` or `mmc=slow`. Not RAID modes of
-the firmware.
+NVMe, SATA, IDE, UFS, eMMC, USB and VirtIO, and SD cards in readers on PCI. eMMC
+is the soldered storage of small laptops and mini PCs (`/dev/mmcblk0`), up to
+HS200. If it makes trouble, start with `mmc=hs` or `mmc=slow`.
+
+Intel's "RST", "RAID" and "VMD" settings in the firmware may stay on. A disk that
+is part of a RAID made there can only be read.
+
+RAID, SAS and SCSI adapters of servers have drivers from OpenBSD: LSI/Broadcom
+MegaRAID and Fusion-MPT, HP Smart Array, Areca, 3ware, Adaptec, and VMware's
+paravirtual adapter. Few have been tried, and those only in a virtual machine:
+do not trust them with the only copy of something.
+
+## CDs, DVDs and Blu-ray discs
+
+Drives on SATA, IDE and USB are `/dev/sr0`. A disc is mounted when it is put in,
+with ISO 9660 or UDF; `eject` opens the drawer. Discs cannot be written.
+`nocd` on the kernel's command line leaves the drives alone.
+
+## Controllers, touch screens and pens
+
+Xbox 360 and Xbox One controllers, by cable or with the wireless receiver, and
+those that are ordinary HID devices work in games as on Linux
+(`/dev/input/event*`). Touch screens and pens of laptops work in programs that
+use libinput. They do not vibrate yet. All this was tried with simulated devices.
+
+## Serial adapters
+
+USB adapters with chips from FTDI, Prolific, Silicon Labs (CP210x) and WCH
+(CH340), and boards such as an Arduino appear as `/dev/ttyUSB0` or
+`/dev/ttyACM0`. Whoever sits at the computer may use them:
+
+    stty -F /dev/ttyUSB0 115200 raw -echo
+    cat /dev/ttyUSB0

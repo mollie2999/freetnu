@@ -166,6 +166,22 @@
 - [x] Read-only disks: `BLKROGET`, `EPERM` on write, `mount` falls back to
   read-only; `dd` reports read errors
 
+## Done (0.5.24, more devices of Linux's, two computers that did not start)
+
+- [x] The firmware's memory map is mapped before it is read: a page fault at the
+  start on an HP Spectre 13 (`tests/qemu/efimap/run.py` has such a firmware)
+- [x] A computer that stops while it starts does not do so for ever
+  (`laststop.rs`): the next start leaves out what is most likely at fault
+- [x] Disks: Intel VMD, Intel's RAID mode, IDE, UFS, RAID/SAS/SCSI adapters
+- [x] CD, DVD and Blu-ray drives, ISO 9660, UDF, `eject`
+- [x] USB controllers from before xHCI: EHCI, OHCI, UHCI
+- [x] Game controllers, touch screens, pens, `/dev/uinput`
+- [x] USB serial adapters and modems, `stty` for them
+- [x] 64-bit ARM: a kernel stack that runs out is told on a stack kept for that
+
+Next: Wi-Fi for recent Realtek, Qualcomm and MediaTek chips, card readers on PCI,
+PS/2 touchpads, drivers of virtual machines (Hyper-V).
+
 ## Done (0.5.23, a failing driver no longer stops the computer)
 
 - [x] Work of drivers is guarded (`guard.rs`): a panic or a fault while a device
@@ -174,10 +190,6 @@
 - [x] `/proc/driver/failed` says what was left out and where it failed
 - [x] The stop page names the reason, readable on a photograph
 - [x] `tests/qemu/guard/run.sh`: every part of the start fails once, on purpose
-
-After 0.5.23: on 64-bit ARM a kernel stack that runs out is told on a stack kept for that
-(`trap_deep`), as on the PC. Until then the handler saved its registers on the stack that
-had none left, down into the memory of others.
 
 Next: what failed on the ThinkPad (11th generation Core, started from a USB
 stick) that this was written for: `/proc/driver/failed`, or a photograph of the page.
