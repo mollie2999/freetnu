@@ -24,8 +24,8 @@ int main(int argc, char **argv) {
     uint32_t crtc[4], conn[4];
     struct drm_mode_card_res r = { .crtc_id_ptr = (uintptr_t)crtc, .connector_id_ptr = (uintptr_t)conn, .count_crtcs = 4, .count_connectors = 4 };
     CHECK(ioctl(fd, DRM_IOCTL_MODE_GETRESOURCES, &r));
-    struct drm_mode_modeinfo m[32];
-    struct drm_mode_get_connector c = { .connector_id = conn[0], .modes_ptr = (uintptr_t)m, .count_modes = 32 };
+    struct drm_mode_modeinfo m[128];
+    struct drm_mode_get_connector c = { .connector_id = conn[0], .modes_ptr = (uintptr_t)m, .count_modes = 128 };
     CHECK(ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, &c));
     printf("mode %ux%u@%u\n", m[0].hdisplay, m[0].vdisplay, m[0].vrefresh);
     uint32_t w = m[0].hdisplay, h = m[0].vdisplay, fb[2], *px[2], pitch = 0;
