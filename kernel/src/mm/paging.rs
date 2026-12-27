@@ -288,6 +288,11 @@ pub fn map_name(b: &Backing) -> Option<alloc::string::String> {
 #[derive(Clone)]
 pub struct Vma { pub start: u64, pub end: u64, pub prot: u32, pub backing: Backing, pub name: &'static str }
 
+/// Pages of a mapping: in memory, anonymous, in swap; private clean and dirty,
+/// shared clean and dirty; the bytes when users of a page share it out.
+#[derive(Default)]
+pub struct Usage { pub pages: u64, pub anon: u64, pub swapped: u64, pub kinds: [u64; 4], pub parts: u64 }
+
 pub struct AddressSpace {
     pub pml4: u64,
     pub vmas: spin::Mutex<super::vmas::Vmas>,
@@ -714,6 +719,34 @@ impl AddressSpace {
         let (mut n, mut away) = (0, 0);
         self.each(|e| { if *e & P != 0 { if *e & NOFREE == 0 && !pmm::is_data(*e & ADDR) { n += 4096 / (1 + pmm::sharers(*e & ADDR) as u64); } } else if *e & SWP != 0 { away += 4096; } true });
         (n, away)
+    }
+    /// What of `start..end` is in memory and in swap, for /proc/PID/smaps.
+    pub fn usage(&self, start: u64, end: u64) -> Usage {
+        let mut u = Usage::default();
+        let mut va = start;
+        while va < end {
+            // (an empty table is passed at once: reservations are large)
+            let mut t = table(self.pml4);
+            let mut shift = 39;
+            while shift > 12 {
+                let e = t[(va >> shift & 511) as usize];
+                if e & P == 0 { break; }
+                t = table(e & ADDR);
+                shift -= 9;
+            }
+            if shift > 12 { va = (va >> shift) + 1 << shift; continue; }
+            let e = t[(va >> 12 & 511) as usize];
+            va += 4096;
+            if e & P == 0 { u.swapped += (e & SWP != 0) as u64; continue; }
+            if e & NOFREE != 0 { continue; }
+            let others = pmm::sharers(e & ADDR) as u64;
+            let data = pmm::is_data(e & ADDR);
+            u.pages += 1;
+            u.parts += 4096 / (1 + others);
+            u.anon += !data as u64;
+            u.kinds[(others != 0) as usize * 2 + !data as usize] += 1;
+        }
+        u
     }
     /// Resident set size in pages.
     pub fn rss(&self) -> u64 { self.pages().0 }

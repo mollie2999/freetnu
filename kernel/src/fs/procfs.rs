@@ -118,6 +118,8 @@ pub fn dynamic(name: &str, space: u64) -> Option<alloc::sync::Arc<Node>> {
         add("environ", Kind::Proc(ProcFile::PidEnviron(pid)), 0o400);
         add("mem", Kind::Proc(ProcFile::PidMem(pid)), 0o600);
         add("auxv", Kind::Proc(ProcFile::PidAuxv(pid)), 0o400);
+        add("smaps", Kind::Proc(ProcFile::PidSmaps(pid, false)), 0o400);
+        add("smaps_rollup", Kind::Proc(ProcFile::PidSmaps(pid, true)), 0o400);
         add("mounts", Kind::Proc(ProcFile::PidMounts(pid)), 0o444);
         add("mountinfo", Kind::Proc(ProcFile::PidMountinfo(pid)), 0o444);
         add("uid_map", Kind::Proc(ProcFile::PidUidMap(pid)), 0o644);
@@ -283,6 +285,29 @@ fn stacks(pid: u32, s: &mut String) {
 }
 
 /// `space`: the pid namespace of the /proc it is in.
+/// A line of /proc/PID/maps.
+fn mapping(s: &mut String, v: &crate::mm::paging::Vma, exe: &str) {
+    use crate::mm::paging::Backing;
+    let r = if v.prot & 1 != 0 { 'r' } else { '-' };
+    let w = if v.prot & 2 != 0 { 'w' } else { '-' };
+    let x = if v.prot & 4 != 0 { 'x' } else { '-' };
+    let file = crate::mm::paging::map_name(&v.backing);
+    let off = match &v.backing { Backing::File { offset, .. } | Backing::Shm { offset, .. } | Backing::Dev { offset, .. } => *offset, _ => 0 };
+    let shared = matches!(&v.backing, Backing::Shm { shared: true, .. } | Backing::Dev { .. } | Backing::Phys { .. });
+    let name = match (v.name, &file) { ("vdso", _) => "[vdso]", ("vvar", _) => "[vvar]", (_, Some(f)) => f.as_str(), ("stack", _) => "[stack]", ("heap", _) => "[heap]", ("elf", _) => exe, _ => "" };
+    let _ = writeln!(s, "{:012x}-{:012x} {}{}{}{} {:08x} 00:00 0          {}", v.start, v.end, r, w, x, if shared { 's' } else { 'p' }, off, name);
+}
+
+/// The part of /proc/PID/smaps that says what is in memory. (A page of a file
+/// counts as clean: what is still to be written is the page cache's affair.)
+fn in_memory(s: &mut String, u: &crate::mm::paging::Usage) {
+    let k = &u.kinds;
+    for (name, kb) in [("Rss", u.pages * 4), ("Pss", u.parts / 1024), ("Pss_Dirty", if u.pages == 0 { 0 } else { u.parts / 1024 * u.anon / u.pages }), ("Shared_Clean", k[2] * 4), ("Shared_Dirty", k[3] * 4), ("Private_Clean", k[0] * 4), ("Private_Dirty", k[1] * 4),
+        ("Referenced", u.pages * 4), ("Anonymous", u.anon * 4), ("KSM", 0), ("LazyFree", 0), ("AnonHugePages", 0), ("ShmemPmdMapped", 0), ("FilePmdMapped", 0), ("Shared_Hugetlb", 0), ("Private_Hugetlb", 0), ("Swap", u.swapped * 4), ("SwapPss", u.swapped * 4), ("Locked", 0)] {
+        let _ = writeln!(s, "{}:{:>w$} kB", name, kb, w = 23 - name.len());
+    }
+}
+
 pub fn generate(p: ProcFile, space: u64) -> Vec<u8> {
     let mut s = String::new();
     let Some(me) = crate::proc::ns::by_id(space) else { return Vec::new() };
@@ -428,7 +453,7 @@ pub fn generate(p: ProcFile, space: u64) -> Vec<u8> {
             }
         }
         ProcFile::PidStatm(pid) => if let Some(p) = crate::proc::PROCS.lock().get(&pid) { let _ = writeln!(s, "{} {} 0 0 0 {} 0", vsize(p) / 4096, p.mem_kb() / 4, p.mem_kb() / 4); },
-        ProcFile::PidStat(pid) | ProcFile::PidComm(pid) | ProcFile::PidMaps(pid) => {
+        ProcFile::PidStat(pid) | ProcFile::PidComm(pid) | ProcFile::PidMaps(pid) | ProcFile::PidSmaps(pid, _) => {
             let procs = crate::proc::PROCS.lock();
             let num = |v: u32| crate::proc::ns::inner(&me, v);
             if let Some(pr) = procs.get(&pid) {
@@ -443,21 +468,29 @@ pub fn generate(p: ProcFile, space: u64) -> Vec<u8> {
                             vsize(pr), pr.mem_kb() / 4, pr.sig.pending & 0x7fff_ffff, pr.sig.mask & 0x7fff_ffff, pr.home, pr.rtprio, pr.policy);
                     }
                     ProcFile::PidComm(_) => { let _ = writeln!(s, "{}", comm(&pr.name)); }
-                    ProcFile::PidMaps(_) => {
-                        if let Some(sp) = &pr.space {
-                            for v in sp.vmas.lock().iter() {
-                                let r = if v.prot & 1 != 0 { 'r' } else { '-' };
-                                let w = if v.prot & 2 != 0 { 'w' } else { '-' };
-                                let x = if v.prot & 4 != 0 { 'x' } else { '-' };
-                                let file = crate::mm::paging::map_name(&v.backing);
-                                use crate::mm::paging::Backing;
-                                let off = match &v.backing { Backing::File { offset, .. } | Backing::Shm { offset, .. } | Backing::Dev { offset, .. } => *offset, _ => 0 };
-                                let shared = matches!(&v.backing, Backing::Shm { shared: true, .. } | Backing::Dev { .. } | Backing::Phys { .. });
-                                let name = match (v.name, &file) { ("vdso", _) => "[vdso]", ("vvar", _) => "[vvar]", (_, Some(f)) => f.as_str(), ("stack", _) => "[stack]", ("heap", _) => "[heap]", ("elf", _) => pr.exe.as_str(), _ => "" };
-                                let _ = writeln!(s, "{:012x}-{:012x} {}{}{}{} {:08x} 00:00 0          {}", v.start, v.end, r, w, x, if shared { 's' } else { 'p' }, off, name);
+                    ProcFile::PidMaps(_) => if let Some(sp) = &pr.space { for v in sp.vmas.lock().iter() { mapping(&mut s, v, &pr.exe); } },
+                    ProcFile::PidSmaps(_, all) => if let Some(sp) = &pr.space {
+                        let mut sum = crate::mm::paging::Usage::default();
+                        let (mut from, mut to) = (0, 0);
+                        for v in sp.vmas.lock().iter() {
+                            let u = sp.usage(v.start, v.end);
+                            if from == 0 { from = v.start; }
+                            to = v.end;
+                            if all {
+                                (sum.pages, sum.anon, sum.swapped, sum.parts) = (sum.pages + u.pages, sum.anon + u.anon, sum.swapped + u.swapped, sum.parts + u.parts);
+                                for i in 0..4 { sum.kinds[i] += u.kinds[i]; }
+                                continue;
                             }
+                            mapping(&mut s, v, &pr.exe);
+                            let _ = writeln!(s, "Size: {:>18} kB\nKernelPageSize: {:>8} kB\nMMUPageSize: {:>11} kB", (v.end - v.start) / 1024, 4, 4);
+                            in_memory(&mut s, &u);
+                            let _ = writeln!(s, "THPeligible: {:>11}\nVmFlags:{}{}{}{}", 0, if v.prot & 1 != 0 { " rd" } else { "" }, if v.prot & 2 != 0 { " wr" } else { "" }, if v.prot & 4 != 0 { " ex" } else { "" }, " mr mw me");
                         }
-                    }
+                        if all {
+                            let _ = writeln!(s, "{:012x}-{:012x} ---p 00000000 00:00 0          [rollup]", from, to);
+                            in_memory(&mut s, &sum);
+                        }
+                    },
                     _ => {}
                 }
             }
