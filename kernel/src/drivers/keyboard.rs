@@ -207,12 +207,20 @@ fn translate(km: &Keymap, ext: bool, code: u8) {
 fn wait_write() -> bool { for _ in 0..100_000 { if unsafe { inb(0x64) } & 2 == 0 { return true; } } false }
 fn wait_read() -> bool { for _ in 0..100_000 { if unsafe { inb(0x64) } & 1 != 0 { return true; } } false }
 
+/// When Esc was last pressed (in ms since the start, plus one). Whoever holds it while the
+/// computer starts wants something other than usual, and has often let go of it by the
+/// time that a program can look: /proc/driver/escape.
+static ESCAPE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+fn escape() { ESCAPE.store(crate::arch::pit::uptime_ms() + 1, Ordering::Relaxed); }
+pub fn escaped() -> alloc::string::String { match ESCAPE.load(Ordering::Relaxed) { 0 => alloc::string::String::new(), t => alloc::format!("{}\n", t - 1) } }
+
 pub fn init() -> bool {
     unsafe {
         if inb(0x64) == 0xFF { return false; } // no controller (legacy-free machine)
         wait_write(); outb(0x64, 0xAD); // disable port 1
         wait_write(); outb(0x64, 0xA7); // disable port 2
-        for _ in 0..32 { if inb(0x64) & 1 != 0 { inb(0x60); } else { break; } }
+        // (the firmware has long stopped reading: a key that is held waits here. 01: Esc, 76: the same untranslated)
+        for _ in 0..32 { let st = inb(0x64); if st & 1 == 0 { break; } let b = inb(0x60); if st & 0x20 == 0 && matches!(b, 0x01 | 0x76) { escape(); } }
         wait_write(); outb(0x64, 0x20);
         let mut cfg = if wait_read() { inb(0x60) } else { 0x45 };
         cfg |= 1 | 0x40; // IRQ1 on, translation on
@@ -282,6 +290,8 @@ pub fn tick() {
         l.say();
         if l.step != 0 { return; }
     }
+    // (some keyboards stop repeating the key that is held when they are spoken to: not while the system starts)
+    if l.shown == 0xFF && crate::arch::pit::uptime_ms() < 3000 { return; }
     let want = lamps();
     if want != l.shown { l.sending = want; l.tries = 4; l.say(); }
 }
@@ -318,7 +328,8 @@ fn mouse_byte(b: u8) {
     let wheel = if len == 4 { -((p[3] as i8 as i32) << 28 >> 28) } else { 0 };
     let btn = p[0] & 7;
     drop(g);
-    crate::drivers::input::mouse(dx, -dy, wheel, btn);
+    static OWN: spin::Mutex<u8> = spin::Mutex::new(0);
+    crate::drivers::input::mouse(&mut OWN.lock(), dx, -dy, wheel, 0, btn);
 }
 
 fn aux_cmd(c: u8) -> Option<u8> {
@@ -375,6 +386,7 @@ pub fn raw_read(buf: &mut [u8]) -> usize {
 }
 
 pub fn handle_scancode(sc: u8) {
+    if sc == 1 && !E0.load(Ordering::Relaxed) { escape(); }
     crate::drivers::input::scancode(sc);
     let grabbed = crate::drivers::input::kbd_grabbed();
     let mut raw_owner = false;

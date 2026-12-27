@@ -8,11 +8,13 @@ use alloc::vec::Vec;
 
 /// One device: the fields of its reports, and the keys that are down
 pub(super) struct Hid { pub(super) fields: Vec<Field>, prev: [u8; 8], repeat_code: u16, repeat_at: u64, media: u16,
+    /// the mouse buttons held on it
+    buttons: u8,
     /// what has a device file of its own
     parts: Vec<Part>, xbox: Option<Xbox> }
 
 impl Hid {
-    pub(super) fn new(fields: Vec<Field>) -> Hid { Hid { fields, prev: [0; 8], repeat_code: 0, repeat_at: 0, media: 0, parts: Vec::new(), xbox: None } }
+    pub(super) fn new(fields: Vec<Field>) -> Hid { Hid { fields, prev: [0; 8], repeat_code: 0, repeat_at: 0, media: 0, buttons: 0, parts: Vec::new(), xbox: None } }
     /// ... with the game controllers, pens and touch screens in it
     pub(super) fn of(fields: Vec<Field>, who: &Who) -> Hid { let parts = hiddev::parts(&fields, who); let mut h = Hid::new(fields); h.parts = parts; h }
     /// one of Microsoft's controllers, and what it has to be told
@@ -25,6 +27,10 @@ impl Hid {
     pub(super) fn kinds(&self) -> &'static str { if self.parts.is_empty() { "keyboard or pointer" } else { "touch screen or pen, with a device file of its own" } }
     /// a report of the keyboards' boot protocol
     pub(super) fn boot(&mut self, r: [u8; 8]) { process_report(self, r) }
+    /// ... and of the mice's
+    pub(super) fn boot_mouse(&mut self, r: [u8; 8], len: usize) {
+        super::input::mouse(&mut self.buttons, r[1] as i8 as i32, r[2] as i8 as i32, if len >= 4 { r[3] as i8 as i32 } else { 0 }, 0, r[0] & 7);
+    }
     /// a key held down types again
     pub(super) fn repeat(&mut self) {
         let now = pit::uptime_ms();
@@ -36,7 +42,7 @@ impl Hid {
         for p in &mut self.parts { p.end(); }
         self.parts.clear();
         if let Some(x) = &mut self.xbox { x.end(); }
-        if self.has(9, 1) && !self.absolute() { super::input::mouse(0, 0, 0, 0); }
+        if self.buttons != 0 && !self.absolute() { super::input::mouse(&mut self.buttons, 0, 0, 0, 0, 0); }
         if self.media != 0 { feed(core::mem::take(&mut self.media), true); }
     }
     fn has(&self, page: u16, usage: u16) -> bool { self.fields.iter().any(|f| f.kind == Kind::Input && f.page == page && f.usage == usage && f.variable && f.top.0 != 0x0D) }
@@ -75,16 +81,17 @@ fn hid_report(k: &mut Hid, r: &[u8]) {
     let (rid, data) = if ids { (r[0], &r[1..]) } else { (0, r) };
     let mut own = false;
     for p in &mut k.parts { own |= p.report(rid, data); }
-    if !own { touchpad::pointer_report(&k.fields, rid, data); }
+    if !own { touchpad::pointer_report(&k.fields, rid, data, &mut k.buttons); }
     // keys: bits (modifiers, or a whole keyboard of them) and lists of those down
-    let (mut keys, mut boot, mut n) = (false, [0u8; 8], 2);
+    let (mut keys, mut many, mut boot, mut n) = (false, false, [0u8; 8], 2);
     for f in k.fields.iter().filter(|f| f.kind == Kind::Input && f.rid == rid && f.page == 7) {
         keys = true;
         for u in touchpad::usages(f, data) {
-            match u { 0xE0..=0xE7 => boot[0] |= 1 << (u - 0xE0), 4..=0xDF if n < 8 => { boot[n] = u as u8; n += 1; } _ => {} }
+            match u { 1..=3 => many = true, 0xE0..=0xE7 => boot[0] |= 1 << (u - 0xE0), 4..=0xDF if n < 8 => { boot[n] = u as u8; n += 1; } _ => {} }
         }
     }
-    if keys { process_report(k, boot); }
+    // (more keys than it can tell apart: what was down stays so)
+    if keys && !many { process_report(k, boot); }
     let (mut seen, mut now) = (false, 0u16);
     for f in k.fields.iter().filter(|f| f.kind == Kind::Input && f.rid == rid && f.page == 0x0C && f.top.0 == 0x0C) {
         seen = true;

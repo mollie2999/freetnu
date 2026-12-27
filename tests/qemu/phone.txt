@@ -1,0 +1,21 @@
+# A phone with several configurations (devices/dev-testphone.c): told once which to take, it stays; one
+# that leaves whatever is done is left alone after the third time.   -device qemu-xhci,id=x
+WAIT login:
+SEND root\n
+WAIT assword
+SEND freetnu\n
+WAIT #
+SLEEP 3
+SEND echo "MARK1" > /dev/kmsg; echo A"A1"\n
+WAIT AA1
+MON device_add usb-testphone,id=p1,bus=x.0,port=2
+SLEEP 14
+SEND dmesg | grep -i "usb"; echo A"A2"\n
+WAIT AA2
+MON device_del p1
+SLEEP 2
+MON device_add usb-testphone,id=p2,bus=x.0,port=3,leave=1500
+SLEEP 25
+SEND dmesg | grep -i "usb" | tail -20; cat /proc/driver/usb; echo A"A3"\n
+WAIT AA3
+MON quit

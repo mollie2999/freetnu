@@ -1,0 +1,17 @@
+# A network card whose interrupts do not arrive: boot with irq.lose=em (kernel/src/drivers/irq.rs).
+# -netdev user,id=u -device e1000e,netdev=u,id=n0
+WAIT login:
+SEND root\n
+WAIT assword
+SEND freetnu\n
+WAIT #
+SLEEP 12
+SEND dmesg | grep -E "irq:|em0|dhc"; cat /proc/interrupts; ip addr | grep inet; ping -c 5 10.0.2.2; echo A"A1"\n
+WAIT AA1
+MON set_link n0 off
+SLEEP 3
+MON set_link n0 on
+SLEEP 8
+SEND ping -c 3 10.0.2.2; ip addr | grep inet; dmesg | tail -5; echo A"A2"\n
+WAIT AA2
+MON quit

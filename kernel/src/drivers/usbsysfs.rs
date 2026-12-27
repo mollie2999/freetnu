@@ -106,7 +106,8 @@ pub fn add(i: &Info) {
 /// whoever sits at the computer (the group `seat`), as with the rules of udev
 /// elsewhere. Those have no drivers here but programs of the user.
 fn group(desc: &[u8]) -> u32 {
-    let (mut k, mut any) = (18, false);
+    let desc = super::xhci::first_config(desc);
+    let (mut k, mut any) = (0, false);
     while k + 2 <= desc.len() && desc[k] >= 2 && k + desc[k] as usize <= desc.len() {
         // still image, printer, a protocol of its maker's
         if desc[k + 1] == 4 && desc[k] >= 9 { if !matches!(desc[k + 5], 6 | 7 | 0xFF) { return 0; } any = true; }
@@ -117,7 +118,7 @@ fn group(desc: &[u8]) -> u32 {
 
 /// The interfaces of the configuration, each in its first setting.
 fn interfaces(i: &Info, at: &str, n: &str) {
-    let c = &i.desc[18..];
+    let c = super::xhci::first_config(&i.desc);
     let (mut k, mut cur) = (0, None::<String>);
     let mut seen: Vec<u8> = Vec::new();
     while k + 2 <= c.len() {

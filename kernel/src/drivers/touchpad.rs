@@ -224,6 +224,8 @@ pub(super) fn parse_descriptor(d: &[u8]) -> Vec<Field> {
                         let variable = v & 2 != 0;
                         let relative = v & 4 != 0;
                         let base = offsets[rid as usize][ki];
+                        // (the word of a device: no report has more than 4 KiB)
+                        if size.checked_mul(count).is_none_or(|n| n + base > 8 * 4096) { usages.clear(); umin = None; umax = None; continue; }
                         // the usage list: explicit usages, else the range
                         let mut list = usages.clone();
                         if list.is_empty() {
@@ -306,6 +308,27 @@ pub(super) fn res(f: &Field) -> i32 {
     ((f.lmax - f.lmin) as f64 / mm) as i32
 }
 
+/// Are the reports of this keyboard those of the boot protocol: eight modifiers, a byte, a list of six keys?
+pub(super) fn boot_layout(all: &[Field]) -> bool {
+    let mut keys = all.iter().filter(|f| f.kind == Kind::Input);
+    keys.clone().all(|f| f.rid == 0 && f.page == 7 && if f.variable { f.bit < 8 && f.size == 1 && f.usage as usize == 0xE0 + f.bit } else { f.bit == 16 && f.size == 8 && f.count == 6 })
+        && keys.any(|f| !f.variable)
+}
+
+/// The longest report, in bytes, with its number.
+pub(super) fn longest(all: &[Field], kind: Kind) -> usize {
+    all.iter().filter(|f| f.kind == kind).map(|f| f.end().div_ceil(8) + (f.rid != 0) as usize).max().unwrap_or(0)
+}
+
+/// The report that shows these lamps (bits: Num, Caps, Scroll): its number, and what to send.
+pub(super) fn lamps(all: &[Field], on: u8) -> Option<(u8, Vec<u8>)> {
+    let rid = all.iter().find(|f| f.kind == Kind::Output && f.page == 8 && matches!(f.usage, 1..=3))?.rid;
+    let mut d = alloc::vec![0u8; all.iter().filter(|f| f.kind == Kind::Output && f.rid == rid).map(|f| f.end()).max().unwrap_or(0).div_ceil(8).min(64)];
+    for f in all.iter().filter(|f| f.kind == Kind::Output && f.rid == rid && f.page == 8 && matches!(f.usage, 1..=3)) { set_bits(&mut d, f.bit, f.size, (on >> (f.usage - 1) & 1) as u32); }
+    if rid != 0 { d.insert(0, rid); }
+    Some((rid, d))
+}
+
 /// The report of a setting, with only that one set.
 pub(super) fn filled(all: &[Field], f: &Field, v: u32) -> Vec<u8> {
     let bits = all.iter().filter(|x| x.kind == f.kind && x.rid == f.rid).map(|x| x.end()).max().unwrap_or(0);
@@ -360,6 +383,8 @@ struct Pad {
     reports: u64, dups: u64, errors: u64, failing: u32, last_err: String,
     /// not the touchpad: where its reports go
     other: Option<Hid>,
+    /// as a plain mouse: the buttons held on it
+    buttons: u8,
 }
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -751,7 +776,7 @@ fn setup(path: &str, hid: &str, slow: bool, second: bool) -> Result<Pad, String>
     let desc_reg = hid_desc_reg(path).unwrap_or(1);
     let mut pad = Pad { dw, path: String::from(path), hid: String::from(hid), input_reg: 0, cmd_reg: 0, data_reg: 0, max_input: 0, vid: 0, pid: 0,
         irq: irq_resource(&crs), fields: Vec::new(), ptp: None, mode_ok: false, last_scan: None, last_raw: Vec::new(), pending: Vec::new(), expect: 0,
-        slot_of: [None; MT_SLOTS], track: [-1; MT_SLOTS], next_track: 1, reports: 0, dups: 0, errors: 0, failing: 0, last_err: String::new(), other: None };
+        slot_of: [None; MT_SLOTS], track: [-1; MT_SLOTS], next_track: 1, reports: 0, dups: 0, errors: 0, failing: 0, last_err: String::new(), other: None, buttons: 0 };
     // the first address byte may only wake the device up
     let mut d = Err(String::new());
     for wait in [0, 1, 10, 50, 100, 200] {
@@ -839,13 +864,14 @@ fn handle(p: &mut Pad, r: &[u8]) {
             return;
         }
     }
-    pointer_report(&p.fields, rid, data);
+    pointer_report(&p.fields, rid, data, &mut p.buttons);
 }
 
 /// Pointer fields of an input report (I2C and USB HID): relative or absolute
 /// X/Y, wheel, AC pan, buttons.
-pub(super) fn pointer_report(fields: &[Field], rid: u8, data: &[u8]) {
-    let (mut dx, mut dy, mut wheel, mut hwheel, mut btn, mut any) = (0, 0, 0, 0, 0u8, false);
+/// `own`: the buttons held on this device.
+pub(super) fn pointer_report(fields: &[Field], rid: u8, data: &[u8], own: &mut u8) {
+    let (mut dx, mut dy, mut wheel, mut hwheel, mut btn, mut any, mut told) = (0, 0, 0, 0, 0u8, false, false);
     let (mut ax, mut ay) = (None, None);
     for f in fields.iter().filter(|f| f.kind == Kind::Input && f.rid == rid && f.variable && f.top.0 != 0x0D) {
         let v = value(f, data);
@@ -856,12 +882,14 @@ pub(super) fn pointer_report(fields: &[Field], rid: u8, data: &[u8]) {
             (1, 0x31) => { ay = Some(scale_abs(f, v)); any = true; }
             (1, 0x38) => { wheel = v; any = true; }
             (0x0C, 0x238) => { hwheel = v; any = true; }
-            (9, b @ 1..=5) => { if v != 0 { btn |= 1 << (b - 1); } any = true; }
+            (9, b @ 1..=5) => { if v != 0 { btn |= 1 << (b - 1); } any = true; told = true; }
             _ => {}
         }
     }
     if !any { return; }
-    if let (Some(x), Some(y)) = (ax, ay) { input::tablet(x, y, wheel, hwheel, btn); } else { input::mouse_hv(dx, dy, wheel, hwheel, btn); }
+    // (a report without buttons, a wheel's perhaps, does not let go of them)
+    if !told { btn = *own; }
+    if let (Some(x), Some(y)) = (ax, ay) { *own = btn; input::tablet(x, y, wheel, hwheel, btn); } else { input::mouse(own, dx, dy, wheel, hwheel, btn); }
 }
 
 /// An absolute axis on 0..=ABS_MAX, whatever range the device has.

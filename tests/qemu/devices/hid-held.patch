@@ -1,0 +1,13 @@
+--- a/hw/input/hid.c
++++ b/hw/input/hid.c
+@@ -482,6 +482,10 @@
+     switch (hs->kind) {
+     case HID_KEYBOARD:
+         memset(hs->kbd.keycodes, 0, sizeof(hs->kbd.keycodes));
++        /* FreeTNU's tests: a key that is held is still down after a reset, and nobody hears of it */
++        if (getenv("HID_HELD")) {
++            break;
++        }
+         memset(hs->kbd.key, 0, sizeof(hs->kbd.key));
+         hs->kbd.keys = 0;
+         hs->kbd.modifiers = 0;

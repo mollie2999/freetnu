@@ -148,6 +148,12 @@ control transfers end in an error and whose every `ioerr=N`th or `stall=N`th
 report does too. It prints what its lamps show. `tests/qemu/usb.txt` puts
 several of them on two controllers and behind a hub.
 
+`dev-testmouse.c` is a gaming mouse that is a keyboard with numbered reports as
+well (`tests/qemu/mouse.txt`), `dev-testphone.c` a phone with four
+configurations that leaves the bus when it is told to change too often
+(`tests/qemu/phone.txt`). A card whose interrupts never arrive is had by
+booting with `irq.lose=` and the name of its driver (`tests/qemu/lostirq.txt`).
+
 `tests/qemu/cgroup.txt` checks control groups (`tests/progs/cgroup.c`), and
 `dev-testgpu.c` is the discrete GPU of a laptop, as far as its power goes: PCI
 Express, D3hot, a supply that the ACPI table of `tests/qemu/ssdt-gpu.py`

@@ -20,7 +20,13 @@
 //! with being called when its device did not interrupt, which handlers for
 //! shared lines do anyway. Boot with `nomsi` to refuse MSI and MSI-X.
 //!
-//! The messages of AMD's graphics chips have the same net (`quiet`): their
+//! Single messages (MSI) of OpenBSD's drivers have the same net (`quiet`): the
+//! handler is the one the driver would have on a shared line. A device that
+//! has been silent for a tenth of a second is asked once; when it had work
+//! three times in a row and still no message came, the messages are being
+//! lost (a chip or a board whose MSI do not work: the network card sees its
+//! cable and receives nothing) and it is asked at every tick from then on,
+//! until one arrives. The graphics chips are left out, but for AMD's: their
 //! driver has not been seen at work on a real card, and without interrupts a
 //! picture never counts as shown and the screen stands still.
 use super::pci::{self, PciDevice};
@@ -233,6 +239,7 @@ fn slot(lines: &mut Vec<Line>, l: Line) -> Option<u8> {
     if i == lines.len() { lines.push(l); } else { lines[i] = l; }
     TOTAL[i].store(0, Ordering::Relaxed);
     LOST[i].store(false, Ordering::Relaxed);
+    FOUND[i].store(0, Ordering::Relaxed);
     LAST[i].store(crate::arch::pit::uptime_ms() as u32, Ordering::Relaxed);
     Some(FIRST + i as u8)
 }
@@ -332,12 +339,18 @@ pub fn dispatch(vector: u8) {
     // (for tests: as if the message had never arrived)
     if lose(l.name) { TOTAL[i].store(0, Ordering::Relaxed); return; }
     LAST[i].store(now, Ordering::Relaxed);
+    FOUND[i].store(0, Ordering::Relaxed);
     let (f, a, name) = (l.handler, l.arg, l.name);
     drop(lines);
-    if crate::guard::run(name, || f.call(a)).is_none() {
-        // its driver is in an unknown state: it is not called again
-        if let Some(l) = MSI.lock().get_mut(i) { l.off = true; mask(l); }
-    }
+    call(i, name, f, a);
+}
+
+/// Call the handler of line `i`: did it have something to do? The driver of
+/// one that fails is in an unknown state: it is not called again.
+fn call(i: usize, name: &'static str, f: Handler, a: usize) -> bool {
+    let done = crate::guard::run(name, || f.call(a));
+    if done.is_none() { if let Some(l) = MSI.lock().get_mut(i) { l.off = true; mask(l); } }
+    done.unwrap_or(false)
 }
 
 /// What interrupts are established now, for `undo`.
@@ -355,31 +368,45 @@ fn lose(name: &str) -> bool {
     NAME.call_once(|| crate::cmdline_arg("irq.lose")).is_some_and(|n| !n.is_empty() && name.starts_with(n))
 }
 
-/// Is this handler to be called although no message came? One that has never
-/// come: at every tick from a second after it was set up. One that has been
-/// silent for a tenth of a second: once, then again after another one.
-fn overdue(total: u32, silent: u32) -> bool { if total == 0 { silent >= 1000 } else { silent >= 100 } }
+/// Is this handler to be called although no message came? `found`: how often in
+/// a row it had something to do when that happened. `always`: for AMD's
+/// graphics, whose handler does not say.
+fn overdue(total: u32, silent: u32, found: u32, always: bool) -> bool {
+    if found >= 3 { true } else if always && total == 0 { silent >= 1000 } else { silent >= 100 }
+}
 
-/// Timer tick: the graphics chips whose messages may get lost.
+/// Timer tick: the devices whose messages may get lost.
 fn quiet() {
     let now = crate::arch::pit::uptime_ms() as u32;
-    let mut due: [Option<(Handler, usize)>; 4] = [None; 4];
+    let mut due: [Option<(usize, &'static str, Handler, usize)>; 16] = [None; 16];
     {
         let Some(lines) = MSI.try_lock() else { return };
         let mut slots = due.iter_mut();
         for (i, l) in lines.iter().enumerate() {
             if l.free || l.off || !matches!(l.handler, Handler::C(_)) { continue; }
-            if (l.dev.class, l.dev.vendor) != (3, 0x1002) && !lose(l.name) { continue; }
-            let (total, silent) = (TOTAL[i].load(Ordering::Relaxed), now.wrapping_sub(LAST[i].load(Ordering::Relaxed)));
-            if !overdue(total, silent) { continue; }
-            if total == 0 {
+            let amd = (l.dev.class, l.dev.vendor) == (3, 0x1002);
+            if !amd && (l.kind != Kind::Msi || l.dev.class == 3) && !lose(l.name) { continue; }
+            let (total, found) = (TOTAL[i].load(Ordering::Relaxed), FOUND[i].load(Ordering::Relaxed));
+            if !overdue(total, now.wrapping_sub(LAST[i].load(Ordering::Relaxed)), found, amd) { continue; }
+            let Some(s) = slots.next() else { break };
+            *s = Some((i, l.name, l.handler, l.arg));
+            if amd && total == 0 {
                 if !LOST[i].swap(true, Ordering::Relaxed) { crate::klog!("irq: {} {:02x}:{:02x}.{}: no interrupt has arrived in a second, its driver is called at every tick", l.name, l.dev.bus, l.dev.dev, l.dev.func); }
-            } else { LAST[i].store(now, Ordering::Relaxed); }
-            if let Some(s) = slots.next() { *s = Some((l.handler, l.arg)); }
+                continue;
+            }
+            if found >= 3 && !LOST[i].swap(true, Ordering::Relaxed) {
+                crate::klog!("irq: {} {:02x}:{:02x}.{}: its interrupts do not arrive ({} so far) although it has work, it is asked at every tick", l.name, l.dev.bus, l.dev.dev, l.dev.func, total);
+            }
+            LAST[i].store(now, Ordering::Relaxed);
         }
     }
-    for (f, a) in due.into_iter().flatten() { f.call(a); }
+    for (i, name, f, a) in due.into_iter().flatten() {
+        if call(i, name, f, a) { let n = FOUND[i].load(Ordering::Relaxed); if n < 3 { FOUND[i].store(n + 1, Ordering::Relaxed); } }
+    }
 }
+/// How often in a row a handler had work although no message had come.
+static FOUND: [AtomicU32; LINES] = [const { AtomicU32::new(0) }; LINES];
+/// Said already that a line's messages do not arrive.
 static LOST: [AtomicBool; LINES] = [const { AtomicBool::new(false) }; LINES];
 
 // ---------------------------------------------------------------- INTx
@@ -497,7 +524,7 @@ pub fn describe(d: &PciDevice) -> alloc::string::String {
     let mut parts: Vec<alloc::string::String> = Vec::new();
     for (i, l) in MSI.lock().iter().enumerate() {
         if l.free || !same(&l.dev, d) { continue; }
-        parts.push(match l.kind { Kind::Msi => alloc::format!("msi:{}", TOTAL[i].load(Ordering::Relaxed)), Kind::Msix(e) => alloc::format!("msix{}:{}", e, TOTAL[i].load(Ordering::Relaxed)), Kind::Gsi(n) => alloc::format!("gsi{}", n) });
+        parts.push(match l.kind { Kind::Msi => alloc::format!("msi:{}{}", TOTAL[i].load(Ordering::Relaxed), if LOST[i].load(Ordering::Relaxed) { "(lost, polled)" } else { "" }), Kind::Msix(e) => alloc::format!("msix{}:{}", e, TOTAL[i].load(Ordering::Relaxed)), Kind::Gsi(n) => alloc::format!("gsi{}", n) });
     }
     for x in INTX.lock().iter().filter(|x| same(&x.dev, d)) {
         parts.push(if x.irq == 0 { alloc::string::String::from("polled") } else { alloc::format!("intx-irq{}:{}", x.irq, PIC_TOTAL[x.irq as usize].load(Ordering::Relaxed)) });

@@ -92,6 +92,30 @@ pub fn bsd_driver(name: &str) -> bool { crate::cmdline_arg(name) != Some("rust")
 /// reach the processor: a card without them (the RTL8139) is polled by ours.
 fn heard(d: &PciDevice) -> bool { cfg!(target_arch = "x86_64") || crate::drivers::irq::has_msi(d) || crate::drivers::irq::msix_count(d) != 0 }
 
+/// /proc/driver/net: every interface, its driver, and what came of it. No
+/// addresses: people show this to others when something does not work.
+pub fn report() -> alloc::string::String {
+    use alloc::string::String;
+    use core::fmt::Write;
+    let mut s = String::new();
+    crate::net::with(|n| for i in n.ifs.iter().filter(|i| i.driver.virt().is_none() && i.kind != crate::net::iface::IfKind::Loopback) {
+        let link = i.driver.link_up();
+        let _ = write!(s, "{}: {}, {}", i.name, i.driver.describe(), if i.flags & crate::net::iface::IFF_UP == 0 { "down" } else if link { "link up" } else { "no link" });
+        if link { let _ = write!(s, " {} Mbit/s", i.driver.speed_mbps()); }
+        let _ = write!(s, ", {}, in {} ({} errors), out {} ({} errors)", if i.v4.is_empty() { "no IPv4 address" } else { "has an IPv4 address" }, i.stats.ipackets, i.stats.ierrors, i.stats.opackets, i.stats.oerrors);
+        if let Some((bus, dev, func)) = i.driver.pci() {
+            if let Some(d) = pci::DEVICES.lock().iter().find(|d| (d.bus, d.dev, d.func) == (bus, dev, func)) { let _ = write!(s, ", interrupts {}", super::irq::describe(d)); }
+        }
+        s.push('\n');
+    });
+    for d in pci::DEVICES.lock().iter().filter(|d| d.class == 2) {
+        if !crate::net::with(|n| n.ifs.iter().any(|i| i.driver.pci() == Some((d.bus, d.dev, d.func)))) {
+            let _ = writeln!(s, "{:04x}:{:04x} at {:02x}:{:02x}.{}: {}, no interface", d.vendor, d.device, d.bus, d.dev, d.func, if d.subclass == 0x80 { "wireless" } else { "ethernet" });
+        }
+    }
+    s
+}
+
 /// Scan the PCI bus for supported network controllers.
 pub fn probe() {
     if crate::cmdline_arg("wlansim") == Some("rust") {

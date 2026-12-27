@@ -54,6 +54,8 @@ const ZERO: AtomicUsize = AtomicUsize::new(0);
 static OPEN: [AtomicUsize; NDEV] = [ZERO; NDEV];
 static E0: AtomicBool = AtomicBool::new(false);
 static MOUSE_BTNS: Mutex<u8> = Mutex::new(0);
+/// how many devices hold each button down
+static HELD: Mutex<[u16; 5]> = Mutex::new([0; 5]);
 static TABLET_STATE: Mutex<(i32, i32, u8)> = Mutex::new((0, 0, 0));
 const BTNS: [u16; 5] = [BTN_LEFT, BTN_RIGHT, BTN_MIDDLE, 0x113, 0x114];
 
@@ -173,10 +175,20 @@ pub fn scancode(sc: u8) {
 }
 
 /// Relative pointer motion (dy positive = down) with button state bits 0..4 = L, R, M, side, extra.
-pub fn mouse(dx: i32, dy: i32, wheel: i32, buttons: u8) { mouse_hv(dx, dy, wheel, 0, buttons) }
+/// `own`: the buttons this device held until now. There is one mouse for all of them, and one
+/// that says "no button" does not let go of what is held on another.
+pub fn mouse(own: &mut u8, dx: i32, dy: i32, wheel: i32, hwheel: i32, buttons: u8) {
+    let mut h = HELD.lock();
+    for (i, n) in h.iter_mut().enumerate() {
+        match (*own >> i & 1, buttons >> i & 1) { (0, 1) => *n += 1, (1, 0) => *n = n.saturating_sub(1), _ => {} }
+    }
+    *own = buttons;
+    let all = h.iter().enumerate().fold(0, |a, (i, n)| a | ((*n > 0) as u8) << i);
+    drop(h);
+    mouse_hv(dx, dy, wheel, hwheel, all);
+}
 
-/// As `mouse`, with horizontal scrolling too (touchpads, tilt wheels).
-pub fn mouse_hv(dx: i32, dy: i32, wheel: i32, hwheel: i32, buttons: u8) {
+fn mouse_hv(dx: i32, dy: i32, wheel: i32, hwheel: i32, buttons: u8) {
     let old = core::mem::replace(&mut *MOUSE_BTNS.lock(), buttons);
     for (i, b) in BTNS.iter().enumerate() {
         if (old ^ buttons) & (1 << i) != 0 { key_state(MOUSE, *b, buttons >> i & 1 == 0); push(MOUSE, EV_KEY, *b, (buttons >> i & 1) as i32); }

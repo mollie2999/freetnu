@@ -1,0 +1,17 @@
+# Esc held while the system starts: /proc/driver/escape says when.   HID_HELD=1 (devices/hid-held.patch)
+# -device qemu-xhci,id=x -device usb-kbd,bus=x.0
+SLEEP 0.7
+MON sendkey esc 6000
+WAIT login:
+SLEEP 5
+SEND \n
+SLEEP 1
+SEND \n
+SLEEP 5
+SEND root\n
+SLEEP 2
+SEND freetnu\n
+SLEEP 4
+SEND echo "esc: [$(cat /proc/driver/escape)]"; echo A"A1"\n
+WAIT AA1
+MON quit

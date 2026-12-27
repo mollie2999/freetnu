@@ -1,0 +1,33 @@
+# A gaming mouse with a keyboard in it (devices/dev-testmouse.c) and a second pointer that moves meanwhile:
+# -device qemu-xhci,id=x -device usb-testmouse,bus=x.0   Two clicks of two seconds each, and no key.
+WAIT login:
+SEND root\n
+WAIT assword
+SEND freetnu\n
+WAIT #
+SEND for e in 0 1; do timeout 9 cat /dev/input/event$e > /tmp/event$e & done; sleep 10; echo A"A2"\n
+SLEEP 1
+MON mouse_move 3 0
+SLEEP 0.7
+MON mouse_move 3 0
+SLEEP 0.7
+MON mouse_move 3 0
+SLEEP 0.7
+MON mouse_move 3 0
+SLEEP 0.7
+MON mouse_move 3 0
+SLEEP 0.7
+MON mouse_move 3 0
+SLEEP 0.7
+MON mouse_move 3 0
+SLEEP 0.7
+MON mouse_move 3 0
+SLEEP 0.7
+MON mouse_move 3 0
+SLEEP 0.7
+MON mouse_move 3 0
+SLEEP 0.7
+WAIT AA2
+SEND for e in 0 1; do echo; echo "BEGIN$e"; base64 /tmp/event$e; echo "END$e"; done; dmesg | grep "usb"; echo A"A3"\n
+WAIT AA3
+MON quit

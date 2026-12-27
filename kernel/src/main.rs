@@ -316,6 +316,8 @@ extern "C" fn kmain() -> ! {
     guard::run("power management", drivers::power::init);
     let _ = vfs::mkdir_p("/proc/driver", 0o555, 0, 0);
     let _ = vfs::create("/proc/driver/failed", Kind::Dev(Device::Attr(399)), 0o444, 0, 0);
+    let _ = vfs::create("/proc/driver/net", Kind::Dev(Device::Attr(2103)), 0o444, 0, 0);
+    let _ = vfs::create("/proc/driver/escape", Kind::Dev(Device::Attr(2104)), 0o444, 0, 0);
     if cmdline_arg("snd") != Some("off") && guard::run("sound", drivers::sound::init).is_none() { drivers::sound::free(); }
     drivers::bsod::init();
     drivers::aml::init_files();
