@@ -28,6 +28,10 @@ An edition such as the desktop first looks for a manifest of its own,
 `<Server>/stable-<VARIANT_ID>.manifest`. Its bundle has the files of that edition
 as well. If there is none, `stable.manifest` is used.
 
+64-bit ARM has a channel of its own: `stable-aarch64.manifest`, whose bundle is
+`freetnu-<version>-aarch64.tnuup`. A bundle made for the other processor is
+refused.
+
 The live system is not updated: it starts afresh at every boot
 (`apply --live` does it all the same). `check --porcelain` prints `key=value`
 lines for programs.
@@ -101,7 +105,8 @@ GitHub Actions (`.github/workflows/release.yml`) does everything:
 - **Every push and pull request:** builds the ISO and the bundle, boots the ISO
   in QEMU (`tools/ci/smoke.txt`), and uploads the result as a workflow artifact.
 - **A `vX.Y.Z` tag:** also publishes the GitHub release "FreeTNU X.Y.Z" with
-  the ISO, the bundle, `stable.manifest`, `stable.manifest.sig` and `SHA256SUMS`.
+  the ISO, the bundle, `stable.manifest`, `stable.manifest.sig` and `SHA256SUMS`,
+  and the same for 64-bit ARM (`stable-aarch64.manifest`, `SHA256SUMS-aarch64`).
   From then on, every installed FreeTNU sees the update.
 
 ```

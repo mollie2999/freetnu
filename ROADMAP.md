@@ -166,6 +166,18 @@
 - [x] Read-only disks: `BLKROGET`, `EPERM` on write, `mount` falls back to
   read-only; `dd` reports read errors
 
+## Done (0.5.20, 64-bit ARM)
+
+- [x] The kernel, the base system, installer, packages and updates for
+  `aarch64`: virtual machines and computers with UEFI and ACPI
+  ([docs/arm64.md](docs/arm64.md)); editions `minimal` and `server`
+- [x] The OpenBSD drivers for network, Wi-Fi and USB adapters on it
+- [x] virtio-gpu in 2D
+
+Next for ARM: devices of the platform (USB, SD card and network of a Raspberry
+Pi, with memory the processor's caches do not cover), keyboards and touchpads on
+I2C of Snapdragon laptops, device trees, a desktop; phones after that.
+
 ## Towards 1.0
 
 The goal of 1.0: a kernel comparable to FreeBSD, a real alternative to

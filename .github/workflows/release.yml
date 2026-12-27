@@ -132,6 +132,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          submodules: true
 
       - name: Version
         id: ver
@@ -152,7 +153,7 @@ jobs:
         run: |
           sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
           sudo apt-get update || true
-          sudo apt-get install -y --no-install-recommends xorriso qemu-system-arm qemu-efi-aarch64 build-essential dosfstools ipxe-qemu
+          sudo apt-get install -y --no-install-recommends xorriso qemu-system-arm qemu-efi-aarch64 build-essential clang lld llvm dosfstools ipxe-qemu
 
       - uses: dtolnay/rust-toolchain@stable
         with:
