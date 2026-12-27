@@ -63,18 +63,21 @@ fn axis(code: u16, min: i32, max: i32) -> Abs {
     Abs { code, min, max, fuzz: span >> 8, flat: span >> 4, res: 0 }
 }
 
+/// The number of the highest of the buttons in a list, counted from its first
+fn span(f: &Field) -> u16 { f.lmax.saturating_sub(f.lmin).clamp(0, 127) as u16 }
+
 fn pad(fields: Vec<Field>, who: &Who) -> Option<Part> {
     let mut s = spec(who, "");
     let mut to: Vec<(Field, To)> = Vec::new();
     let base = if fields[0].top == GAMEPAD { 0x130 } else { 0x120 };
-    let button = |n: u16| if n <= 16 { base + n - 1 } else { (0x2C0 + n - 17).min(0x2FF) };
+    let button = |n: u16| if n <= 16 { base + n - 1 } else { 0x2C0 + (n - 17).min(0x3F) };
     let mut hats = 0;
     for f in &fields {
         // axes in the order Linux gives them; one that is taken gets the next free one
         let mut free = |s: &mut Spec, mut c: u16| { while s.abs.iter().any(|a| a.code == c) { c += 1; if c >= HAT0X { return None; } } s.abs.push(axis(c, f.lmin, f.lmax)); Some(To::Axis(c)) };
         let t = match (f.page, f.usage) {
             (9, n) if f.variable && n > 0 => Some(To::Key(button(n))),
-            (9, n) => { for i in 0..=(f.lmax - f.lmin).clamp(0, 127) as u16 { s.keys.push(button((n + i).max(1))); } Some(To::Key(0)) }
+            (9, n) => { for i in 0..=span(f) { s.keys.push(button(n.saturating_add(i).max(1))); } Some(To::Key(0)) }
             (1, u @ 0x30..=0x38) if f.variable && !f.relative => free(&mut s, u & 0xF),
             (1, 0x39) if f.variable && hats < 4 => { let c = HAT0X + 2 * hats; hats += 1; for c in [c, c + 1] { s.abs.push(Abs { code: c, min: -1, max: 1, ..Abs::default() }); } Some(To::Hat(c)) }
             (1, u @ 0x90..=0x93) => Some(To::Key([0x220, 0x221, 0x223, 0x222][u as usize - 0x90])),
@@ -88,7 +91,7 @@ fn pad(fields: Vec<Field>, who: &Who) -> Option<Part> {
     let rid = fields[0].rid;
     let dev = evdev::add(s)?;
     // (where the first stick rests: nothing moves before the first report)
-    for (f, t) in &to { if let To::Axis(c) = t { if f.lmin >= 0 && *c < 2 { dev.emit(EV_ABS, *c, (f.lmin + f.lmax + 1) / 2); } } }
+    for (f, t) in &to { if let To::Axis(c) = t { if f.lmin >= 0 && *c < 2 { dev.emit(EV_ABS, *c, ((f.lmin as i64 + f.lmax as i64 + 1) / 2) as i32); } } }
     Some(Part { dev, rid, fields: Vec::new(), sort: Sort::Pad(to) })
 }
 
@@ -133,13 +136,13 @@ impl Part {
                         To::Key(0) => {
                             let on = touchpad::usages(f, data);
                             let base = if f.top == GAMEPAD { 0x130 } else { 0x120 };
-                            for n in f.usage.max(1)..=f.usage.saturating_add((f.lmax - f.lmin).clamp(0, 127) as u16) { d.emit(EV_KEY, if n <= 16 { base + n - 1 } else { (0x2C0 + n - 17).min(0x2FF) }, on.contains(&(n as i32)) as i32); }
+                            for n in f.usage.max(1)..=f.usage.saturating_add(span(f)) { d.emit(EV_KEY, if n <= 16 { base + n - 1 } else { 0x2C0 + (n - 17).min(0x3F) }, on.contains(&(n as i32)) as i32); }
                         }
                         To::Key(k) => d.emit(EV_KEY, k, (v != 0) as i32),
-                        To::Axis(c) => d.emit(EV_ABS, c, v.clamp(f.lmin, f.lmax)),
+                        To::Axis(c) => d.emit(EV_ABS, c, v.max(f.lmin).min(f.lmax)),
                         To::Hat(c) => {
                             // eight directions (or four), clockwise from above; anything else is the middle
-                            let n = f.lmax - f.lmin + 1;
+                            let n = f.lmax.saturating_sub(f.lmin).saturating_add(1);
                             let i = if (f.lmin..=f.lmax).contains(&v) { (v - f.lmin) * if n <= 4 { 2 } else { 1 } } else { 8 };
                             let (x, y) = [(0, -1), (1, -1), (1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1), (0, 0)][i.clamp(0, 8) as usize];
                             d.emit(EV_ABS, c, x); d.emit(EV_ABS, c + 1, y);
@@ -161,7 +164,7 @@ impl Part {
             Sort::Touch { slots, next, frame, expect } => {
                 // the fingers of a frame can come in several reports: the first says how many there are
                 let count = self.fields.iter().find(|f| f.page == 0x0D && f.usage == 0x54).map(|f| value(f, data) as usize);
-                let most = self.fields.iter().filter_map(|f| f.finger).max().map_or(1, |n| n + 1);
+                let most = self.fields.iter().filter_map(|f| f.finger).max().map_or(1, |n| (n + 1).min(64));
                 match count { Some(c) if c > 0 => { frame.clear(); *expect = c.min(64); } None => { frame.clear(); *expect = most; } _ => {} }
                 for n in 0..most {
                     if frame.len() >= *expect { break; }

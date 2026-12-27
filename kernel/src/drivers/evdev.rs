@@ -268,7 +268,7 @@ impl DevFile for File {
         if d.len() < 24 { return -22; }
         for e in d.chunks_exact(24) {
             let (typ, code, v) = parse(e);
-            if matches!(typ, EV_LED | EV_SND | EV_REP) { self.dev.emit(typ, code, v); if let Some(m) = &self.dev.maker { m.q.lock().push_back(input::event(typ, code, v)); crate::proc::event(); } }
+            if matches!(typ, EV_LED | EV_SND | EV_REP) { self.dev.emit(typ, code, v); if let Some(m) = &self.dev.maker { m.told(input::event(typ, code, v)); } }
         }
         self.dev.sync();
         (d.len() / 24 * 24) as i64
@@ -284,6 +284,13 @@ fn parse(e: &[u8]) -> (u16, u16, i32) { (u16::from_le_bytes([e[16], e[17]]), u16
 
 pub struct Uinput { spec: Mutex<Spec>, dev: Mutex<Option<Arc<Evdev>>>, q: Mutex<VecDeque<[u8; 24]>> }
 struct Maker(Arc<Uinput>);
+impl Uinput {
+    /// Something for the program behind the device (the oldest goes when it does not read).
+    fn told(&self, e: [u8; 24]) {
+        { let mut q = self.q.lock(); if q.len() >= 1024 { q.pop_front(); } q.push_back(e); }
+        crate::proc::event();
+    }
+}
 
 pub fn uinput(flags: u32) -> i64 {
     let mut s = Spec::default();
@@ -337,6 +344,8 @@ impl Maker {
             0x64..=0x6E => {
                 let (mut s, v) = (self.0.spec.lock(), arg as u16);
                 if arg >= [0x20, 0x300, 0x10, 0x40, 8, 0x10, 8, 0x80, 0, 0x11, 0x20][nr as usize - 0x64] { return Err(-22); }
+                let list = match nr { 0x65 => &s.keys, 0x66 => &s.rel, 0x68 => &s.msc, 0x69 => &s.led, 0x6A => &s.snd, 0x6D => &s.sw, _ => &s.props };
+                if nr != 0x64 && nr != 0x67 && nr != 0x6B && list.contains(&v) { return Ok(0); }
                 match nr { 0x64 => { if v == EV_REP { s.repeats = true; } } 0x65 => s.keys.push(v), 0x66 => s.rel.push(v), 0x67 => if !s.abs.iter().any(|a| a.code == v) { s.abs.push(Abs { code: v, ..Abs::default() }); },
                     0x68 => s.msc.push(v), 0x69 => s.led.push(v), 0x6A => s.snd.push(v), 0x6D => s.sw.push(v), 0x6E => s.props.push(v), _ => {} } // (no effects)
             }

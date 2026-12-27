@@ -33,7 +33,8 @@ impl File {
     fn tell(&self, ty: u32, rest: &[u8]) {
         let mut e = Vec::from(ty.to_le_bytes());
         e.extend_from_slice(rest);
-        self.0.q.lock().push_back(e);
+        // (nobody reads: as on Linux, no more than 32 wait)
+        { let mut q = self.0.q.lock(); if q.len() < 32 { q.push_back(e); } }
         crate::proc::event();
     }
     fn destroy(&self) -> bool {
@@ -74,7 +75,10 @@ impl crate::fs::devfile::DevFile for File {
             }
             INPUT2 => {
                 let Some(r) = d.get(6..6 + r16(4)) else { return -22 };
-                match self.0.h.lock().as_mut() { Some(h) => { h.report(r); } None => return -22 }
+                // (taken out: nothing is locked while a key does what it does)
+                let Some(mut h) = self.0.h.lock().take() else { return -22 };
+                h.report(r);
+                *self.0.h.lock() = Some(h);
                 crate::proc::event();
             }
             DESTROY => { if !self.destroy() { return -22; } self.tell(STOP, &[]); }
