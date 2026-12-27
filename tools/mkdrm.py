@@ -4,7 +4,7 @@
 usage: tools/mkdrm.py --kernel KERNEL --out DIR [--work DIR] [IMAGE...]
   KERNEL   the kernel binary the images are for
   DIR      gets drm.kmod, the drivers (i915, radeon, amdgpu, bochs, xe,
-           nouveau) and modules.pci, which says which card wants which
+           nouveau, virtio_gpu) and modules.pci, which says which card wants which
   IMAGE    only these (drm is always made)
 
 drm.kmod is OpenBSD's port of Linux's DRM core with the glue in
@@ -27,6 +27,7 @@ IMAGES = {
     "bochs": ([], ["bochs_drm"], []),
     "xe": ([], ["xe_entry", "xe_stubs", "linux_drm"], []),
     "nouveau": ([], ["nouveau_entry", "linux_drm"], []),
+    "virtio_gpu": ([], ["virtio_gpu_entry", "virtio_gpu_mem", "virtio_core"], []),
 }
 # an image is position independent, unlike OpenBSD's kernel, and has the
 # hardening of the rest of the C in the kernel (kernel/build.rs)
@@ -122,6 +123,7 @@ def main():
         for line in d.read(f"{SRC}/{GLUE}/cards.list").splitlines():
             if line.split()[1] in names: f.write(line + "\n")
         if "bochs" in names: f.write("1234:1111 bochs\n")
+        if "virtio_gpu" in names: f.write("1af4:1050 virtio_gpu\n")
     return 0
 
 if __name__ == "__main__": sys.exit(main())

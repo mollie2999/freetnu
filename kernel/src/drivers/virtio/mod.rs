@@ -197,17 +197,21 @@ fn wait(mut f: impl FnMut() -> bool, ms: u64) -> bool {
     f()
 }
 
+/// I/O, memory, bus master; INTx off: nothing here waits for an interrupt.
+fn enable(d: &PciDevice) {
+    let cmd = pci::read32(d.bus, d.dev, d.func, 0x04);
+    pci::write32(d.bus, d.dev, d.func, 0x04, (cmd & 0xFFFF) | 0x7 | (1 << 10));
+    // MSI-X off as well: enabled, it would move the legacy device configuration
+    if let Some(c) = crate::drivers::irq::find_cap(d, 0x11) {
+        let v = pci::read32(d.bus, d.dev, d.func, c);
+        if v & (1 << 31) != 0 { pci::write32(d.bus, d.dev, d.func, c, v & !(1 << 31)); }
+    }
+}
+
 impl Device {
     /// Find the transport, reset the device and announce a driver.
     pub fn open(d: &PciDevice) -> Result<Device, &'static str> {
-        // I/O, memory, bus master; INTx off: nothing here waits for an interrupt
-        let cmd = pci::read32(d.bus, d.dev, d.func, 0x04);
-        pci::write32(d.bus, d.dev, d.func, 0x04, (cmd & 0xFFFF) | 0x7 | (1 << 10));
-        // MSI-X off as well: enabled, it would move the legacy device configuration
-        if let Some(c) = crate::drivers::irq::find_cap(d, 0x11) {
-            let v = pci::read32(d.bus, d.dev, d.func, c);
-            if v & (1 << 31) != 0 { pci::write32(d.bus, d.dev, d.func, c, v & !(1 << 31)); }
-        }
+        enable(d);
         let t = match modern_caps(d) {
             Some(t) => t,
             None => {

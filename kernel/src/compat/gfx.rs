@@ -65,6 +65,8 @@ fn ops() -> Option<&'static Ops> { unsafe { OPS.load(Ordering::Acquire).as_ref()
 /// Does a driver image drive the display (rather than the firmware
 /// framebuffer of drivers/drm.rs)?
 pub fn active() -> bool { CARD.lock().is_some() }
+/// ... and does it calculate too (3D)?
+pub fn renders() -> bool { CARD.lock().as_ref().is_some_and(|c| c.render) }
 
 // ------------------------------------------------------------ errors
 

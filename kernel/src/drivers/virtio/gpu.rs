@@ -5,6 +5,11 @@
 //! second. To everything above it is a linear frame buffer like the
 //! firmware's: the text consoles, /dev/fb0 and drivers/drm.rs draw on it.
 //! (virtio 1.2, 5.7)
+//!
+//! Once there is a root file system virtio_gpu.kmod takes the device
+//! (compat/bsd/freetnu/drm/virtio_gpu_entry.c): pointer, resizing, 3D. Then
+//! this file only tells it which lines of the console were drawn on, and has
+//! the device back if that driver fails, or for the last picture.
 use super::{addr, Device, Seg, Virtq, VENDOR};
 use crate::arch::pit;
 use crate::drivers::console::{self, FbInfo, FBINFO};
@@ -12,7 +17,8 @@ use crate::drivers::fb::{self, Framebuffer};
 use crate::drivers::net::Dma;
 use crate::drivers::pci::{self, PciDevice};
 use crate::mm::{phys_to_virt, pmm};
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::ffi::c_int;
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use spin::Mutex;
 
 const GET_DISPLAY_INFO: u32 = 0x100;
@@ -47,6 +53,13 @@ struct Gpu {
 }
 
 static GPU: Mutex<Option<Gpu>> = Mutex::new(None);
+/// The device while virtio_gpu.kmod has it, with the memory it takes to use it
+/// without that driver: there may be none to get when that is needed.
+static SPARE: Mutex<Option<Gpu>> = Mutex::new(None);
+/// virtio_gpu.kmod's `flush` (gfx.h), 0 without it.
+static FLUSH: AtomicUsize = AtomicUsize::new(0);
+static SENDING: AtomicBool = AtomicBool::new(false);
+static SENT: AtomicU64 = AtomicU64::new(0);
 /// The memory of the picture: first byte, length.
 static AT: (AtomicU64, AtomicU64) = (AtomicU64::new(0), AtomicU64::new(0));
 
@@ -87,13 +100,17 @@ pub fn probe() {
 
 fn size(w: u32, h: u32) -> u64 { (w as u64 * h as u64 * 4).next_multiple_of(4096) }
 
-fn attach(d: &PciDevice) -> Result<Gpu, &'static str> {
+fn prepare(d: &PciDevice) -> Result<Gpu, &'static str> {
     let mut dev = Device::open(d)?;
     dev.negotiate(0, 0)?;
     let vq = match dev.queue(0, 16) { Ok(q) => q, Err(e) => { dev.fail(); return Err(e); } };
     let Some(page) = Dma::new(4096) else { dev.fail(); return Err("out of memory"); };
-    dev.driver_ok();
-    let mut g = Gpu { dev, vq, page, phys: 0, w: USUAL.0, h: USUAL.1, pending: 0, last: 0 };
+    Ok(Gpu { dev, vq, page, phys: 0, w: USUAL.0, h: USUAL.1, pending: 0, last: 0 })
+}
+
+fn attach(d: &PciDevice) -> Result<Gpu, &'static str> {
+    let mut g = prepare(d)?;
+    g.dev.driver_ok();
     if g.ask(GET_DISPLAY_INFO, &[], 24 + 16 * 24) == Some(OK_DISPLAY_INFO) {
         let n = |o: usize| u32::from_le_bytes(g.page.slice(ANSWER + 24 + o, 4).try_into().unwrap());
         let (w, h, on) = (n(8), n(12), n(16));
@@ -128,6 +145,16 @@ impl Gpu {
             && self.ask(RESOURCE_ATTACH_BACKING, &[PICTURE, 1, a as u32, (a >> 32) as u32, size(w, h) as u32, 0], 24) == Some(OK_NODATA)
             && self.ask(SET_SCANOUT, &[0, 0, w, h, 0, PICTURE], 24) == Some(OK_NODATA)
     }
+    /// From a device in any state to one that shows the picture.
+    fn begin(&mut self) -> Result<(), &'static str> {
+        self.pending = 0;
+        super::enable(&self.dev.pci);
+        self.dev.restart()?;
+        self.dev.negotiate(0, 0)?;
+        self.dev.program(&mut self.vq)?;
+        self.dev.driver_ok();
+        if self.show() { Ok(()) } else { Err("the picture does not come back") }
+    }
     /// Send the lines that were drawn on. Never waits.
     fn step(&mut self) {
         while self.pending > 0 && self.vq.pop().is_some() { self.pending -= 1; }
@@ -147,10 +174,74 @@ impl Gpu {
 }
 
 /// Timer tick (interrupt context: only ever try the lock).
-pub fn tick() { if let Some(mut g) = GPU.try_lock() { if let Some(g) = g.as_mut() { g.step(); } } }
+pub fn tick() {
+    if FLUSH.load(Ordering::Relaxed) == 0 {
+        if let Some(mut g) = GPU.try_lock() { if let Some(g) = g.as_mut() { g.step(); } }
+        return;
+    }
+    let now = pit::uptime_ms();
+    if !fb::waiting() && !fb::MAPPED.load(Ordering::Relaxed) || now.saturating_sub(SENT.load(Ordering::Relaxed)) < FRAME_MS || SENDING.swap(true, Ordering::AcqRel) { return; }
+    SENT.store(now, Ordering::Relaxed);
+    // (that driver sleeps)
+    crate::kthread::WORK.queue(|| {
+        let f = FLUSH.load(Ordering::Acquire);
+        let h = FBINFO.lock().map_or(0, |i| i.height);
+        if let Some((y0, y1)) = fb::drawn(h).filter(|_| f != 0) {
+            let f: extern "C" fn(c_int, c_int) -> c_int = unsafe { core::mem::transmute(f) };
+            if f(y0 as c_int, y1 as c_int) != 0 { fb::painted(y0, y1); }
+        }
+        SENDING.store(false, Ordering::Release);
+    });
+}
+
+/// virtio_gpu.kmod takes this device.
+extern "C" fn release(bus: c_int, dev: c_int, func: c_int) {
+    let is = |d: &PciDevice| (d.bus as c_int, d.dev as c_int, d.func as c_int) == (bus, dev, func);
+    let mut spare = SPARE.lock();
+    if spare.is_some() { return; }
+    let mut ours = GPU.lock();
+    if ours.is_some() && !ours.as_ref().is_some_and(|g| is(&g.dev.pci)) { return; }
+    let d = pci::DEVICES.lock().iter().find(|d| is(d)).copied();
+    *spare = match (ours.take(), d) {
+        (Some(g), _) => Some(g),
+        (None, Some(d)) => prepare(&d).map_err(|e| crate::klog!("vtgpu {}: {}", addr(&d), e)).ok(),
+        _ => None,
+    };
+    if let Some(g) = spare.as_mut() { let _ = g.dev.reset(); }
+}
+
+/// ... and has made the picture the console draws on now.
+extern "C" fn flusher(f: usize) {
+    let Some(i) = *FBINFO.lock() else { return };
+    AT.0.store(i.phys, Ordering::Relaxed);
+    AT.1.store(size(i.width as u32, i.height as u32), Ordering::Relaxed);
+    FLUSH.store(f, Ordering::Release);
+    fb::watch(i.height);
+}
+
+pub fn export_symbols() {
+    crate::kmod::export("freetnu_gfx_virtio", release as *const () as u64);
+    crate::kmod::export("freetnu_gfx_flusher", flusher as *const () as u64);
+}
+
+/// The driver has failed, or nothing will run any more: the device without
+/// it, showing what the console draws on. A reset gives a virtio-vga that
+/// never got a picture from us the firmware's back. (No waiting for locks:
+/// who holds them may be stopped.)
+pub fn take_back() {
+    let (Some(mut spare), Some(mut ours)) = (SPARE.try_lock(), GPU.try_lock()) else { return };
+    let Some(mut g) = spare.take() else { return };
+    FLUSH.store(0, Ordering::Release);
+    if let Some(i) = FBINFO.try_lock().and_then(|i| *i).filter(|i| owns(i.phys) && i.pitch == i.width * 4) { (g.phys, g.w, g.h) = (i.phys, i.width as u32, i.height as u32); }
+    if g.phys == 0 { let _ = g.dev.reset(); return; }
+    if let Err(e) = g.begin() { crate::klog!("vtgpu: {}", e); return; }
+    fb::painted(0, g.h as usize);
+    *ours = Some(g);
+}
 
 /// The last picture before nothing runs any more: send it and wait a moment.
 pub fn last() {
+    take_back();
     let Some(mut g) = GPU.try_lock() else { return };
     let Some(g) = g.as_mut() else { return };
     fb::painted(0, g.h as usize);
@@ -168,10 +259,5 @@ pub fn last() {
 pub fn resume() {
     let mut g = GPU.lock();
     let Some(g) = g.as_mut() else { return };
-    let ok = g.dev.restart().and_then(|_| g.dev.negotiate(0, 0)).and_then(|_| g.dev.program(&mut g.vq));
-    g.pending = 0;
-    match ok {
-        Ok(()) => { g.dev.driver_ok(); if !g.show() { crate::klog!("vtgpu: the picture does not come back"); } fb::painted(0, g.h as usize); }
-        Err(e) => crate::klog!("vtgpu: {}", e),
-    }
+    match g.begin() { Ok(()) => fb::painted(0, g.h as usize), Err(e) => crate::klog!("vtgpu: {}", e) }
 }

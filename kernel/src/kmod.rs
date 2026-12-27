@@ -797,6 +797,7 @@ pub fn init() {
     crate::drivers::gpu::export_symbols();
     crate::drivers::pcipower::export_symbols();
     crate::compat::gfx::export_symbols();
+    crate::drivers::virtio::gpu::export_symbols();
     crate::compat::nvidia::export_symbols();
     let id = build_id();
     if id.is_empty() { crate::klog!("kmod: this kernel has no build id: driver images cannot be loaded"); }

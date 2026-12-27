@@ -224,6 +224,7 @@ fn load_display_driver() -> Result<(), i64> {
     if crate::kmod::loaded(&name) { return Ok(()); }
     crate::kmod::load(&name).map_err(|e| {
         crate::klog!("gpu: driver '{}' was not started: the display stays on the firmware framebuffer", name);
+        super::virtio::gpu::take_back();
         e
     })
 }
@@ -239,7 +240,7 @@ pub fn give_up(nvidia: bool) {
         pci::write32(d.bus, d.dev, d.func, 4, c & !4 | 0x400);
         unbind(&d);
     }
-    if !nvidia { crate::klog!("gpu: the display stays on the firmware framebuffer"); }
+    if !nvidia { crate::klog!("gpu: the display stays on the firmware framebuffer"); super::virtio::gpu::take_back(); }
 }
 
 /// The display controller the firmware lit the screen with.
@@ -739,6 +740,8 @@ pub fn outlives_s3() -> Result<(), &'static str> {
     if gpus.iter().any(|g| bound_driver(&g.pci) == Some("nvidia")) { return Err("the NVIDIA driver cannot do it yet"); }
     match gpus.iter().find(|g| g.boot) {
         None => Ok(()),
+        // (what its programs have made is only in the host's memory)
+        Some(g) if bound_driver(&g.pci) == Some("virtio_gpu") && crate::compat::gfx::renders() => Err("the 3D of this virtual machine would be lost"),
         Some(g) if bound_driver(&g.pci).is_some() || bochs(&g.pci) => Ok(()),
         Some(_) => Err("no driver could light the screen again"),
     }
