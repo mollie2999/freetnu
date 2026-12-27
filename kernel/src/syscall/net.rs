@@ -161,12 +161,12 @@ fn sys_sendmsg(tf: &mut TrapFrame, fd: u64, msg: u64, flags: u32) -> i64 {
     let (f, s) = match sock_of(fd) { Ok(x) => x, Err(e) => return e };
     let m = match read_msghdr(msg) { Ok(m) => m, Err(e) => return e };
     let (name, namelen, iov, iovlen, control, controllen) = (m[0], m[1] as u32, m[2], m[3], m[4], m[5]);
-    let mut data = alloc::vec::Vec::new();
-    if iovlen > 1024 { return EINVAL; }
-    for i in 0..iovlen {
-        let v: [u64; 2] = match get(iov + i * 16) { Ok(v) => v, Err(e) => return e };
-        match uslice(v[0], v[1] as usize) { Ok(b) => data.extend_from_slice(b), Err(e) => return e }
-    }
+    // (a stream takes a part, a datagram is never that long)
+    let data = match super::fs::iovecs(iov, iovlen).and_then(|v| super::fs::gather(&v)) {
+        Ok((_, false)) if !socket::is_stream(&s) => return crate::net::ip::EMSGSIZE,
+        Ok((d, _)) => d,
+        Err(e) => return e,
+    };
     let dst = if name != 0 && namelen > 0 { match uslice(name, (namelen as usize).min(128)) { Ok(v) => Some(v.to_vec()), Err(e) => return e } } else { None };
     // SCM_RIGHTS, SCM_CREDENTIALS
     let mut fds = alloc::vec::Vec::new();

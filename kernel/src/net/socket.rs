@@ -543,6 +543,7 @@ const MAX_WANT: usize = 64 << 20;
 const EMORE: i64 = -4095;
 
 /// Is it a stream over TCP (whose data MSG_TRUNC drops unread)?
+pub fn is_stream(s: &SocketRef) -> bool { s.with(|n| n.sockets.get(&s.id).is_some_and(|so| so.stype == SOCK_STREAM)) }
 pub fn is_tcp(s: &SocketRef) -> bool { s.with(|n| n.sockets.get(&s.id).is_some_and(|so| so.stype == SOCK_STREAM && matches!(so.domain, Domain::Inet | Domain::Inet6))) }
 /// Room for one recvmsg: no more than is there, of a stream.
 pub fn room(s: &SocketRef, asked: usize, flags: u32) -> usize {

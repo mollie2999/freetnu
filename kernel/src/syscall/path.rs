@@ -187,9 +187,9 @@ impl At {
         if !crate::fs::overlay::any() { return Ok(n); }
         let link = matches!(n.inner.lock().kind, vfs::Kind::Symlink(_));
         let walked = if self.pos.is_some() { None } else { let r = mount::global_pos(); mount::walk_from(&r, (*r).clone(), &self.path, !link, None).ok().map(|f| f.pos) };
-        let Some(p) = walked.as_ref().or(self.pos.as_ref().map(|p| &p.0)) else { return Ok(n) };
+        let Some(p) = walked.as_ref().or(self.pos.as_ref().map(|p| &p.0)) else { return crate::fs::overlay::nameless(&n) };
         let k = p.chain.len();
-        if k < 2 || !Arc::ptr_eq(&p.last().node, &n) { return Ok(n); }
+        if k < 2 || !Arc::ptr_eq(&p.last().node, &n) || is_root(p.last()) { return crate::fs::overlay::nameless(&n); }
         let new = crate::fs::overlay::copy_up(&p.chain[k - 2].1.node, &p.chain[k - 1].0, &n, empty)?;
         if let Some((p, None)) = &mut self.pos { if let Some(l) = p.chain.last_mut() { l.1.node = new.clone(); } }
         self.node = Some(new.clone());

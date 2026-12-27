@@ -92,6 +92,7 @@ pub fn dispatch(tf: &mut TrapFrame, n: u64, a: u64, b: u64, c: u64, d: u64, e: u
         247 => sys_waitid(tf, a as u32, b as u32, c, d as u32, e),
         273 => proc::with_current(|p| if b != if p.c32.on { 12 } else { 24 } { EINVAL } else { p.robust = a; 0 }),
         274 => {
+            if a != 0 { if let Err(e) = super::pidfd::may_look(a as u32) { return e; } }
             let Some(head) = (if a == 0 { Some(proc::with_current(|p| p.robust)) } else { proc::PROCS.lock().get(&(a as u32)).map(|p| p.robust) }) else { return ESRCH };
             let r = if proc::with_current(|p| p.c32.on) { put(b, head as u32).and_then(|_| put(c, 12u32)) } else { put(b, head).and_then(|_| put(c, 24u64)) };
             match r { Ok(()) => 0, Err(e) => e }
@@ -106,7 +107,7 @@ pub fn dispatch(tf: &mut TrapFrame, n: u64, a: u64, b: u64, c: u64, d: u64, e: u
         322 => sys_execve(tf, a as i64, b, c, d, e),
         // FreeTNU private calls
         500 => sys_proclist(a, b),
-        501 => match uslice_mut(a, b as usize) { Ok(s) => crate::log::dmesg(s) as i64, Err(e) => e },
+        501 => match uslice_mut(a, (b as usize).min(1 << 20)) { Ok(s) => crate::log::dmesg(s) as i64, Err(e) => e },
         103 => sys_syslog(a as i32, b, c as i64),
         502 => sys_keymap(a, b),
         503 => match uslice_mut(a, b as usize) { Ok(s) => { let l = crate::drivers::keyboard::layout(); let l = l.as_bytes(); let k = l.len().min(s.len()); s[..k].copy_from_slice(&l[..k]); k as i64 } Err(e) => e },
@@ -529,7 +530,14 @@ struct TnuSysInfo { uptime_ms: u64, total_kb: u64, free_kb: u64, procs: u64, hea
 fn sys_sysinfo_tnu(out: u64) -> i64 {
     let (total, free) = crate::mm::pmm::stats();
     let (ht, hu) = crate::mm::heap::stats();
-    let (nodes, bytes) = vfs::count_nodes(&vfs::root());
+    // (counted anew once in a while: it goes through all of them)
+    static COUNTED: spin::Mutex<Option<(u64, usize, u64)>> = spin::Mutex::new(None);
+    let now = crate::arch::pit::uptime_ms();
+    let old = *COUNTED.lock();
+    let (nodes, bytes) = match old {
+        Some((at, n, b)) if now - at < 3000 => (n, b),
+        _ => { let (n, b) = vfs::count_nodes(&vfs::root()); *COUNTED.lock() = Some((now, n, b)); (n, b) }
+    };
     let si = TnuSysInfo {
         uptime_ms: crate::arch::pit::uptime_ms(), total_kb: total * 4, free_kb: free * 4,
         procs: proc::count() as u64, heap_total: ht as u64, heap_used: hu as u64, boot_time: crate::time::boot_time(),

@@ -473,7 +473,7 @@ pub fn open_how(tf: &mut TrapFrame, dirfd: i64, p: u64, flags: u32, mode: u32, h
     if let Some(Device::Blk(b)) = dev { if flags & O_EXCL != 0 && flags & O_PATH == 0 && crate::drivers::block::claimed(b as usize) { return -16; } }
     // the memory of a program: for those who may debug it (its owner's other
     // programs may not, when it has more rights than they)
-    let of = match node.inner.lock().kind { Kind::Proc(ProcFile::PidMem(pid)) if flags & O_PATH == 0 => Some(pid), _ => None };
+    let of = match node.inner.lock().kind { Kind::Proc(p) if flags & O_PATH == 0 => p.private(), _ => None };
     if let Some(Err(e)) = of.map(super::pidfd::may_look) { return if e == EPERM { EACCES } else { e }; }
     let f = file::open_node(node, path, flags & !(O_CREAT | O_EXCL | O_TRUNC | O_CLOEXEC));
     if let Some(pos) = at.pos() { f.lock().place(pos); }
@@ -501,7 +501,7 @@ fn in_turns(fd: u64, len: u64, mut one: impl FnMut(u64, u64) -> i64) -> i64 {
         done += r as u64;
         if (r as u64) < n { break; }
         crate::cgroup::charge();
-        if proc::with_current(|p| p.kill.is_some() || p.sig.pending & 1 << 8 != 0) { break; }
+        if ending() { break; }
         crate::arch::smp::breathe();
     }
     done as i64
@@ -575,11 +575,36 @@ fn pread_piece(tf: &mut TrapFrame, fd: u64, buf: u64, len: u64, off: i64, write:
     r
 }
 
+/// All of them together are no longer than one read or write can be.
 pub fn iovecs(iov: u64, cnt: u64) -> Result<Vec<(u64, u64)>, i64> {
     if cnt > 1024 { return Err(EINVAL); }
     let mut v = Vec::with_capacity(cnt as usize);
-    for i in 0..cnt { let x: [u64; 2] = get(iov + i * 16)?; v.push((x[0], x[1])); }
+    let mut left = 0x7fff_f000u64;
+    for i in 0..cnt {
+        let x: [u64; 2] = get(iov.wrapping_add(i * 16))?;
+        if x[1] > i64::MAX as u64 { return Err(EINVAL); }
+        let n = x[1].min(left);
+        left -= n;
+        v.push((x[0], n));
+    }
     Ok(v)
+}
+
+/// What a device, a pipe or a socket takes or gives in one call.
+const MOST: u64 = 1 << 24;
+
+/// The pieces in one buffer, MOST bytes of them, and whether that is all.
+/// (The same memory can be named a thousand times: the sum counts.)
+pub fn gather(v: &[(u64, u64)]) -> Result<(Vec<u8>, bool), i64> {
+    let all: u64 = v.iter().map(|p| p.1).sum();
+    let mut buf = Vec::new();
+    if buf.try_reserve_exact(all.min(MOST) as usize).is_err() { return Err(ENOMEM); }
+    for &(base, len) in v {
+        let n = len.min(MOST - buf.len() as u64);
+        buf.extend_from_slice(uslice(base, n as usize)?);
+        if n < len { return Ok((buf, false)); }
+    }
+    Ok((buf, true))
 }
 
 fn sys_prwv(tf: &mut TrapFrame, fd: u64, iov: u64, cnt: u64, off: i64, write: bool) -> i64 {
@@ -589,7 +614,7 @@ fn sys_prwv(tf: &mut TrapFrame, fd: u64, iov: u64, cnt: u64, off: i64, write: bo
     let mut total = 0i64;
     for (base, len) in v {
         if len == 0 { continue; }
-        let r = sys_pread(tf, fd, base, len, off + total, write);
+        let r = sys_pread(tf, fd, base, len, off.saturating_add(total), write);
         if r < 0 { return if total > 0 { total } else { r }; }
         total += r;
         if (r as u64) < len { break; }
@@ -599,13 +624,28 @@ fn sys_prwv(tf: &mut TrapFrame, fd: u64, iov: u64, cnt: u64, off: i64, write: bo
 
 fn gathered(f: &FileRef) -> bool { file::node_of(f).is_some_and(|n| matches!(n.inner.lock().kind, Kind::File(_) | Kind::Shm(_))) }
 
+/// Between two pieces of a readv or writev that has done `total` bytes: a
+/// device has done enough at some point, with a file the others get their
+/// turn. False: no more. (Nothing is held.)
+fn turn(file: bool, total: i64, last: &mut i64) -> bool {
+    if !file { return (total as u64) < MOST; }
+    if total - *last < PIECE as i64 { return true; }
+    *last = total;
+    if ending() { return false; }
+    crate::cgroup::charge();
+    crate::arch::smp::breathe();
+    true
+}
+
 fn sys_readv(tf: &mut TrapFrame, fd: u64, iov: u64, cnt: u64, _off: i64) -> i64 {
     let f = match get_fd_for(fd, false) { Ok(f) => f, Err(e) => return e };
     let v = match iovecs(iov, cnt) { Ok(v) => v, Err(e) => return e };
-    let mut total = 0i64;
+    let (mut total, mut last, file) = (0i64, 0i64, gathered(&f));
     for (base, len) in v {
+        if !turn(file, total, &mut last) { break; }
+        let len = if file { len } else { len.min(MOST - total as u64) };
         if len == 0 { continue; }
-        if len > PIECE && gathered(&f) {
+        if len > PIECE && file {
             let r = sys_read(tf, fd, base, len);
             if r < 0 { return if total > 0 { total } else { r }; }
             total += r;
@@ -629,15 +669,16 @@ fn sys_writev(tf: &mut TrapFrame, fd: u64, iov: u64, cnt: u64, _off: i64) -> i64
     // sockets and pipes: gather into one write so records are not split
     let gather = !matches!(f.lock().kind, FileKind::Node(_));
     if gather {
-        let mut buf = Vec::new();
-        for (base, len) in &v { match uslice(*base, *len as usize) { Ok(s) => buf.extend_from_slice(s), Err(e) => return e } }
+        let buf = match self::gather(&v) { Ok(b) => b.0, Err(e) => return e };
         let r = io_result(tf, file::write(&f, &buf));
         return sigpipe(r);
     }
-    let mut total = 0i64;
+    let (mut total, mut last, file) = (0i64, 0i64, gathered(&f));
     for (base, len) in v {
+        if !turn(file, total, &mut last) { break; }
+        let len = if file { len } else { len.min(MOST - total as u64) };
         if len == 0 { continue; }
-        if len > PIECE && gathered(&f) {
+        if len > PIECE && file {
             let r = sys_write(tf, fd, base, len);
             if r < 0 { return if total > 0 { total } else { r }; }
             total += r;
@@ -665,9 +706,12 @@ fn sys_sendfile(tf: &mut TrapFrame, out: u64, inp: u64, offp: u64, count: u64) -
     }
     let mut buf = vec![0u8; count.min(256 * 1024) as usize];
     let saved = fi.lock().offset;
-    if offp != 0 { match get::<i64>(offp) { Ok(o) => fi.lock().offset = o as u64, Err(e) => return e } }
+    if offp != 0 {
+        if !seekable(&fi) { return ESPIPE; }
+        match get::<i64>(offp) { Ok(o) if o < 0 => return EINVAL, Ok(o) => fi.lock().offset = o as u64, Err(e) => return e }
+    }
     let n = match file::read(&fi, &mut buf) {
-        Io::Done(n) if n < 0 => return n,
+        Io::Done(n) if n < 0 => { if offp != 0 { fi.lock().offset = saved; } return n; }
         Io::Done(n) => n as usize,
         Io::Block(b) => { if offp != 0 { fi.lock().offset = saved; } proc::block_current(tf, b); return 0; }
     };
@@ -805,7 +849,8 @@ fn sys_lseek(fd: u64, off: i64, whence: u32) -> i64 {
         return 0;
     }
     let size = match size { Ok(s) => s, Err(e) => return e };
-    let new = match whence { 0 => off, 1 => g.offset as i64 + off, 2 => size + off, 3 => if off < size { off } else { return -6 }, 4 => size, _ => return EINVAL };
+    let new = match whence { 0 => off, 1 => match (g.offset as i64).checked_add(off) { Some(o) => o, None => return EINVAL }, 2 => match size.checked_add(off) { Some(o) => o, None => return EINVAL },
+        3 => if off >= 0 && off < size { off } else { return -6 }, 4 => if off >= 0 && off < size { size } else { return -6 }, _ => return EINVAL };
     if new < 0 { return EINVAL; }
     g.offset = new as u64;
     new
@@ -899,6 +944,7 @@ fn truncate_node(n: &Node, len: i64) -> i64 {
 /// the file to off+len (memfd users such as xkbcommon rely on it).
 fn sys_fallocate(fd: u64, mode: u32, off: i64, len: i64) -> i64 {
     if off < 0 || len <= 0 { return EINVAL; }
+    if off.checked_add(len).is_none() { return -27; } // EFBIG
     let f = match get_fd_for(fd, true) { Ok(f) => f, Err(e) => return e };
     let Some(n) = file::node_of(&f) else { return -19 };
     // 1 keep the size, 2 punch a hole (only with 1), 0x10 zero the range;
@@ -1223,7 +1269,8 @@ fn sys_getdents(fd: u64, buf: u64, len: u64, is64: bool) -> i64 {
     let f = match get_fd(fd) { Ok(f) => f, Err(e) => return e };
     let Some(node) = file::node_of(&f) else { return ENOTDIR };
     vfs::ensure_dir(&node);
-    let out = match uslice_mut(buf, len as usize) { Ok(s) => s, Err(e) => return e };
+    // (looking at the buffer touches each page of it)
+    let out = match uslice_mut(buf, (len as u32 as usize).min(1 << 20)) { Ok(s) => s, Err(e) => return e };
     let mut pos = 0usize;
     let mut full = false;
     // one record; false when there is no room for it
@@ -1587,12 +1634,14 @@ fn sys_fchmod(fd: u64, mode: u32) -> i64 {
 fn chown_node(n: &Node, uid: u32, gid: u32) -> i64 {
     let (Some(uid), Some(gid)) = (real_id(uid, false), real_id(gid, true)) else { return EINVAL };
     let (ouid, ogid) = { let g = n.inner.lock(); (g.uid, g.gid) };
-    let (ok, keep) = proc::with_current(|p| {
+    let (ok, own, keep) = proc::with_current(|p| {
         let (over, mine) = (p.inode_capable(ouid, ogid, CAP_CHOWN), p.uid == ouid);
         // the owner may give it to a group it is in
-        (over || (uid == u32::MAX || mine && uid == ouid) && (gid == u32::MAX || mine && (gid == ogid || p.in_group(gid))), p.capable(CAP_FSETID))
+        (over || (uid == u32::MAX || mine && uid == ouid) && (gid == u32::MAX || mine && (gid == ogid || p.in_group(gid))), over || mine, p.capable(CAP_FSETID))
     });
     if !ok { return EPERM; }
+    // nobody else's file loses its set-user-id bit by a call that changes nothing
+    if !own { return 0; }
     let mut g = n.inner.lock();
     if uid != u32::MAX { g.uid = uid; }
     if gid != u32::MAX { g.gid = gid; }
@@ -1725,7 +1774,7 @@ fn sys_select(tf: &mut TrapFrame, nfds: i32, r: u64, w: u64, x: u64, tv: u64, ps
     };
     if ready > 0 { write_back(&ro, &wo, &xo); return ready; }
     let ms = if tv == 0 { -1 } else if pselect { match timespec_ms(tv) { Ok(m) => m, Err(e) => return e } } else {
-        match get::<[i64; 2]>(tv) { Ok(t) => t[0] * 1000 + (t[1] + 999) / 1000, Err(e) => return e }
+        match get::<[i64; 2]>(tv) { Ok(t) if t[0] < 0 || t[1] < 0 => return EINVAL, Ok(t) => t[0].saturating_mul(1000).saturating_add(t[1].saturating_add(999) / 1000), Err(e) => return e }
     };
     match wait_deadline(ms) {
         Err(()) => { write_back(&ro, &wo, &xo); 0 }

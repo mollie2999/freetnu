@@ -20,6 +20,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
+#include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/sendfile.h>
 #include <sys/socket.h>
@@ -365,6 +366,15 @@ static int dies(void (*f)(void *), void *arg) {
     waitpid(c, &st, 0);
     return WIFSIGNALED(st) ? WTERMSIG(st) : 0;
 }
+/// Why it is not executed; 0: it is.
+static int exec_error(const char *path) {
+    int st;
+    fflush(stdout);
+    pid_t c = fork();
+    if (!c) { execl(path, path, (char *)0); _exit(errno); }
+    waitpid(c, &st, 0);
+    return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+}
 static void touch(void *p) { (void)*(volatile char *)p; }
 
 #define MAP(len, prot, flags, fd, off) syscall(SYS_mmap, 0L, (long)(len), (long)(prot), (long)(flags), (long)(fd), (long)(off))
@@ -459,7 +469,7 @@ static void mappings(void) {
     NO(mprotect(m, 4096, 5), EACCES);
     munmap(m, 4096);
     close(f);
-    NO(execl("/tmp/rights.l/prog", "prog", (char *)0), EACCES);
+    IS(exec_error("/tmp/rights.l/prog") == EACCES);
     NO(access("/tmp/rights.l/prog", X_OK), EACCES);
     YES(mknod(D "/null", S_IFCHR | 0666, 0x103));
     NO(open(D "/null", O_RDWR), EACCES);
@@ -498,7 +508,7 @@ static void user_paths(void) {
     NO(access(D "/d/f", F_OK), EACCES);
     NO(readlink(D "/d/ln", b, sizeof b), EACCES);
     NO(getxattr(D "/d/f", "user.x", b, sizeof b), EACCES);
-    NO(execl(D "/d/prog", "prog", (char *)0), EACCES);
+    IS(exec_error(D "/d/prog") == EACCES);
     NO(chdir(D "/d"), EACCES);
     NO(chdir(D "/d/sub"), EACCES);
     NO(mkdir(D "/d/open/new", 0755), EACCES);
@@ -595,12 +605,243 @@ static void paths(void) {
     system("rm -rf " D);
 }
 
+// ------------------------------------------------------------ files and tasks
+
+static char me[128];                  // this program
+static const char *BITS = "/tmp/rights.s";
+static int mode_of(const char *p) { struct stat st; return stat(p, &st) ? -1 : (int)(st.st_mode & 07777); }
+static void user_files(void) {
+    char b[4096]; int f, p[2], q[2], fd[3];
+    prctl(PR_SET_DUMPABLE, 1);        // (it was root before)
+    // a call that changes nothing takes nobody's set-user-id bit away
+    chown(BITS, -1, -1); lchown(BITS, -1, -1);
+    f = open(BITS, O_RDONLY); syscall(SYS_fchown, f, -1, -1); close(f);
+    NO(chown(BITS, 1000, -1), EPERM);
+    NO(chown(BITS, -1, 1000), EPERM);
+    IS(mode_of(BITS) == 04755);
+    // on one's own a change does
+    put("/tmp/rights.o", "x", 04755);
+    YES(chown("/tmp/rights.o", -1, 1000));
+    IS(mode_of("/tmp/rights.o") == 0755);
+    unlink("/tmp/rights.o");
+    // where things are in a program is not for everybody
+    static const char *closed[] = { "maps", "smaps", "smaps_rollup", "environ", "auxv", "io", "mem", "fdinfo/0", "task/1/maps", "task/1/auxv" };
+    for (int i = 0; i < 10; i++) {
+        sprintf(b, "/proc/1/%s", closed[i]);
+        f = open(b, O_RDONLY);
+        is(f < 0 && errno == EACCES, b);
+        if (f >= 0) close(f);
+        if (i == 7 || strstr(b, "task")) continue;
+        sprintf(b, "/proc/self/%s", closed[i]);
+        YES(f = open(b, O_RDONLY));
+        close(f);
+    }
+    static const char *opened[] = { "stat", "status", "cmdline", "statm", "comm", "limits", "cgroup" };
+    for (int i = 0; i < 7; i++) { sprintf(b, "/proc/1/%s", opened[i]); f = open(b, O_RDONLY); is(f >= 0 && read(f, b + 64, 1000) > 0, opened[i]); close(f); }
+    // nor does a file opened before show the program that came after
+    if (pipe(p) || pipe2(q, O_CLOEXEC)) exit(1);
+    pid_t c = fork();
+    if (!c) { read(p[0], b, 1); execl(me, me, "pause", (char *)0); _exit(1); }
+    close(q[1]);
+    static const char *kept[] = { "maps", "auxv", "environ" };
+    for (int i = 0; i < 3; i++) { sprintf(b, "/proc/%d/%s", c, kept[i]); fd[i] = open(b, O_RDONLY); IS(read(fd[i], b, 64) > 0 && !lseek(fd[i], 0, SEEK_SET) && read(fd[i], b, 64) > 0); }
+    write(p[1], "x", 1);
+    read(q[0], b, 1);                 // (closed by the exec)
+    for (int i = 0; i < 3; i++) { lseek(fd[i], 0, SEEK_SET); is(read(fd[i], b, 64) == 0, kept[i]); close(fd[i]); }
+    sprintf(b, "/proc/%d/maps", c);
+    f = open(b, O_RDONLY); IS(f >= 0 && read(f, b, 64) > 0); close(f);
+    kill(c, SIGKILL); waitpid(c, 0, 0);
+    close(p[0]); close(p[1]); close(q[0]);
+    // the list of locks of another task
+    void *head; size_t n;
+    NO(syscall(SYS_get_robust_list, 1, &head, &n), EPERM);
+    YES(syscall(SYS_get_robust_list, 0, &head, &n));
+    YES(syscall(SYS_get_robust_list, getpid(), &head, &n));
+}
+static void files(void) {
+    char b[64]; int f, g;
+    put(BITS, "x", 04755);
+    as(1000, user_files);
+    unlink(BITS);
+    // an overlay: what is below stays as it is, by whatever way one comes
+    system("rm -rf " D);
+    static const char *dirs[] = { "", "/low", "/up", "/work", "/m" };
+    for (int i = 0; i < 5; i++) { sprintf(b, D "%s", dirs[i]); mkdir(b, 0755); }
+    put(D "/low/f", "low", 0644); put(D "/low/g", "low", 0644); put(D "/low/h", "low", 0644); put(D "/low/one", "low", 0644);
+    YES(mount("overlay", D "/m", "overlay", 0, "lowerdir=" D "/low,upperdir=" D "/up,workdir=" D "/work"));
+    f = open(D "/m/f", O_RDONLY);
+    YES(unlink(D "/m/f"));
+    sprintf(b, "/proc/self/fd/%d", f);
+    g = open(b, O_RDWR);
+    if (g >= 0) { write(g, "new", 3); close(g); }
+    truncate(b, 1); fchmod(f, 0777); syscall(SYS_fchown, f, 5, 5); fsetxattr(f, "user.x", "1", 1, 0);
+    close(f);
+    f = open(D "/m/g", O_RDONLY);
+    put(D "/up.g", "x", 0600);
+    YES(rename(D "/m/h", D "/m/g"));
+    fchmod(f, 0777);
+    close(f);
+    struct stat st;
+    // a file mounted by itself
+    put(D "/one", "", 0644);
+    YES(mount(D "/m/one", D "/one", 0, MS_BIND, 0));
+    f = open(D "/one", O_RDWR);
+    if (f >= 0) { write(f, "new", 3); close(f); }
+    chmod(D "/one", 0777);
+    YES(umount(D "/one"));
+    IS(holds(D "/low/one", "low") && mode_of(D "/low/one") == 0644);
+    IS(holds(D "/low/f", "low") && mode_of(D "/low/f") == 0644 && !stat(D "/low/f", &st) && st.st_uid == 0);
+    IS(holds(D "/low/g", "low") && mode_of(D "/low/g") == 0644);
+    // a file of one's own under another name or none is
+    f = open(D "/m/new", O_CREAT | O_RDWR, 0600);
+    YES(rename(D "/m/new", D "/m/new2"));
+    YES(syscall(SYS_fchmod, f, 0640));
+    IS(mode_of(D "/m/new2") == 0640);
+    YES(unlink(D "/m/new2"));
+    YES(syscall(SYS_fchmod, f, 0600));
+    close(f);
+    // and below, by its own name, it can be changed
+    YES(chmod(D "/low/one", 0600));
+    YES(umount(D "/m"));
+    system("rm -rf " D);
+}
+
+// ------------------------------------------------------------ sizes and lengths
+
+/// A program of one segment: it ends with the byte at `at`.
+static void program(const char *path, uint64_t memsz, uint64_t off, uint64_t at) {
+    struct { uint8_t id[16]; uint16_t type, machine; uint32_t version; uint64_t entry, phoff, shoff; uint32_t flags; uint16_t eh, ph, phnum, sh, shnum, str;
+        uint32_t ptype, pflags; uint64_t offset, vaddr, paddr, filesz, memsz, align; uint8_t code[24]; } e = {
+        .id = { 0x7f, 'E', 'L', 'F', 2, 1, 1 }, .type = 2, .machine = 62, .version = 1, .entry = 0x400078, .phoff = 64, .eh = 64, .ph = 56, .phnum = 1,
+        .ptype = 1, .pflags = 7, .offset = off, .vaddr = 0x400000, .filesz = 144 - off, .memsz = memsz, .align = 4096,
+        .code = { 0x48, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0x0f, 0xb6, 0x38, 0xb8, 60, 0, 0, 0, 0x0f, 0x05 } };
+    memcpy(e.code + 2, &at, 8);
+    unlink(path);
+    int f = open(path, O_CREAT | O_WRONLY, 0755);
+    if (write(f, &e, sizeof e) != sizeof e) { perror(path); exit(1); }
+    close(f);
+}
+static int runs(const char *path) {
+    int st;
+    fflush(stdout);
+    pid_t c = fork();
+    if (!c) { execl(path, path, (char *)0); _exit(errno == ENOEXEC ? 101 : 100); }
+    waitpid(c, &st, 0);
+    return WIFEXITED(st) ? WEXITSTATUS(st) : 1000 + WTERMSIG(st);
+}
+static long mem_free(void) {
+    char b[2048] = ""; int f = open("/proc/meminfo", O_RDONLY);
+    read(f, b, sizeof b - 1); close(f);
+    return atol(strstr(b, "MemFree:") + 8);
+}
+static void sizes(void) {
+    char *m, *big; unsigned char v[16]; int p[2], s[2], f; long t, r;
+    // a program with room for much more than there is
+    program("/tmp/rights.e", 1L << 40, 0, 0x8000000000);
+    t = ms(); IS(runs("/tmp/rights.e") == 0); IS(ms() - t < 1500);
+    program("/tmp/rights.e", 0x3000, 0, 0x401234); IS(runs("/tmp/rights.e") == 0);
+    program("/tmp/rights.e", 0x1000, 0, 0x400001); IS(runs("/tmp/rights.e") == 'E');
+    program("/tmp/rights.e", 0x1000, 8, 0x400001); IS(runs("/tmp/rights.e") == 101);
+    unlink("/tmp/rights.e");
+
+    // mincore
+    YES(m = mmap(0, 4 * 4096, 3, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    YES(syscall(SYS_mincore, m, 3 * 4096 + 1, v));
+    NO(syscall(SYS_mincore, m, 4 * 4096, 8), EFAULT);
+    munmap(m + 4096, 4096);
+    NO(syscall(SYS_mincore, m, 4 * 4096, v), ENOMEM);
+    NO(syscall(SYS_mincore, m, -1L, v), ENOMEM);
+    NO(syscall(SYS_mincore, m, -4096L, v), ENOMEM);
+    YES(big = mmap(0, 1L << 38, 0, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0));
+    t = ms();
+    NO(syscall(SYS_mincore, big, 1L << 38, 8), EFAULT);
+    IS(ms() - t < 300);
+    munmap(big, 1L << 38);
+
+    // populate: all of it, and a signal ends it
+    YES(big = mmap(0, 1L << 40, 3, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0));
+    YES(madvise(big, 64 << 20, 23));
+    IS(syscall(SYS_mincore, big, 4096, v) == 0 && big[(64 << 20) - 1] == 0);
+    munmap(big, 1L << 40);
+    NO(madvise(m + 4096, 4096, 23), ENOMEM);
+
+    // so many mappings and no more
+    YES(big = mmap(0, 1L << 34, 0, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0));
+    long k = 0;
+    while (k < 1L << 22 && !mprotect(big + k * 4096, 4096, 1)) k += 2;
+    IS(errno == ENOMEM && k > 100000 && k < 1L << 21);
+    YES(munmap(big, 1L << 34));
+    YES(m = mmap(0, 4096, 3, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+
+    // places in a file
+    put("/tmp/rights.z", "0123456789", 0644);
+    f = open("/tmp/rights.z", O_RDWR);
+    const long END = 0x7fffffffffffffff;
+    NO(pwrite(f, "x", 1, END), EFBIG);
+    IS(pwrite(f, "xyz", 3, END - 1) < 2);
+    IS(pread(f, v, 4, END) == 0 && pread(f, v, 4, END - 1) == 0);
+    lseek(f, 4, SEEK_SET);
+    NO(lseek(f, END, SEEK_CUR), EINVAL);
+    NO(lseek(f, END, SEEK_END), EINVAL);
+    NO(lseek(f, -5, SEEK_CUR), EINVAL);
+    IS(lseek(f, 0, SEEK_CUR) == 4 && lseek(f, -1, SEEK_END) == 9);
+    NO(lseek(f, 10, SEEK_DATA), ENXIO); NO(lseek(f, 10, SEEK_HOLE), ENXIO); IS(lseek(f, 3, SEEK_HOLE) == 10);
+    NO(syscall(SYS_fallocate, f, 0, END, 10), EFBIG);
+    off_t o = -1;
+    if (pipe2(p, O_NONBLOCK)) exit(1);
+    NO(sendfile(p[1], f, &o, 4), EINVAL);
+    o = 2; IS(sendfile(p[1], f, &o, 4) == 4 && o == 6 && read(p[0], v, 16) == 4 && !memcmp(v, "2345", 4));
+    NO(sendfile(p[1], p[0], &o, 4), ESPIPE);
+    o = END; IS(sendfile(p[1], f, &o, 4) == 0);
+    struct iovec w[2] = { { v, 4 }, { v, -1L } };
+    NO(readv(f, w, 2), EINVAL); NO(writev(f, w, 2), EINVAL);
+    close(f); unlink("/tmp/rights.z");
+    struct timeval tv = { -1, 0 };
+    NO(syscall(SYS_select, 0, 0L, 0L, 0L, &tv), EINVAL);
+    tv.tv_sec = END;
+    write(p[1], "x", 1);
+    fd_set rs; FD_ZERO(&rs); FD_SET(p[0], &rs);
+    IS(syscall(SYS_select, p[0] + 1, &rs, 0L, 0L, &tv) == 1);
+    read(p[0], v, 1);
+    // a directory listed into a buffer that is said to be larger than it is
+    f = open("/", O_RDONLY | O_DIRECTORY);
+    YES(big = mmap(0, 2 << 20, 3, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    IS(syscall(SYS_getdents64, f, big, 0x7fffffff) > 0);
+    close(f);
+
+    // the same memory named a thousand times
+    struct iovec *many = calloc(1024, sizeof *many);
+    YES(big = mmap(0, 64 << 20, 1, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    for (int i = 0; i < 1024; i++) many[i] = (struct iovec){ big, 64 << 20 };
+    long had = mem_free();
+    t = ms();
+    r = writev(p[1], many, 1024); IS(r > 0 && r <= 1 << 24);
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, s)) exit(1);
+    struct msghdr h = { .msg_iov = many, .msg_iovlen = 1024 };
+    r = sendmsg(s[0], &h, 0); IS(r > 0 && r <= 1 << 24);
+    close(s[0]); close(s[1]);
+    if (socketpair(AF_UNIX, SOCK_DGRAM, 0, s)) exit(1);
+    NO(sendmsg(s[0], &h, 0), EMSGSIZE);
+    close(s[0]); close(s[1]);
+    IS(ms() - t < 1500);
+    IS(mem_free() > had - (48 << 10));
+    f = open("/dev/zero", O_RDONLY);
+    YES(m = mmap(0, 1 << 20, 3, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    for (int i = 0; i < 1024; i++) many[i] = (struct iovec){ m, 1 << 20 };
+    IS(readv(f, many, 1024) > 0);
+    close(f); close(p[0]); close(p[1]);
+    free(many);
+}
+
 static const struct { const char *name; void (*f)(void); } SECTIONS[] = {
     { "descriptors", descriptors }, { "mappings", mappings }, { "paths", paths },
+    { "files", files }, { "sizes", sizes },
 };
 
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "nothing")) return 0;
+    if (argc == 2 && !strcmp(argv[1], "pause")) { sleep(30); return 0; }
+    if (readlink("/proc/self/exe", me, sizeof me - 1) < 0) return 1;
     signal(SIGPIPE, SIG_IGN);
     for (unsigned i = 0; i < sizeof SECTIONS / sizeof *SECTIONS; i++) {
         int want = argc < 2;

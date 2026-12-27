@@ -53,6 +53,17 @@ pub enum ProcFile { Meminfo, Uptime, Cpuinfo, Version, Release, Cmdline, Mounts,
     /// /proc/sys/debug/exception-trace
     FaultTrace, DropCaches }
 
+impl ProcFile {
+    /// What only those may see who may look into the task (its memory, where
+    /// things are in it, its files): the task.
+    pub fn private(self) -> Option<u32> {
+        match self {
+            ProcFile::PidMem(p) | ProcFile::PidMaps(p) | ProcFile::PidSmaps(p, _) | ProcFile::PidEnviron(p) | ProcFile::PidAuxv(p) | ProcFile::PidIo(p) | ProcFile::PidStack(p) | ProcFile::PidFdInfo(p, _) => Some(p),
+            _ => None,
+        }
+    }
+}
+
 pub enum Kind {
     File(Vec<u8>),
     Dir(BTreeMap<String, Arc<Node>>),
@@ -139,6 +150,9 @@ impl Inner {
 pub struct Node {
     pub ino: u64,
     pub inner: Mutex<Inner>,
+    /// An overlay has shown it, a file of a lower directory: it is changed by
+    /// its name in that directory, and by no other way.
+    pub lower: core::sync::atomic::AtomicBool,
 }
 
 static NEXT_INO: AtomicU64 = AtomicU64::new(1);
@@ -162,6 +176,7 @@ impl Node {
     pub fn new(kind: Kind, mode: u32, uid: u32, gid: u32) -> Arc<Node> { Node::numbered(NEXT_INO.fetch_add(1, Ordering::Relaxed), kind, mode, uid, gid) }
     fn numbered(ino: u64, kind: Kind, mode: u32, uid: u32, gid: u32) -> Arc<Node> {
         Arc::new_cyclic(|me| Node {
+            lower: core::sync::atomic::AtomicBool::new(false),
             ino,
             inner: Mutex::new(Inner { kind, mode, uid, gid, mtime: crate::time::now(), nlink: 1, ver: NEXT_VER.fetch_add(1, Ordering::Relaxed), dirty_from: 0,
                 on_disk: false, loaded: true, disk: 0, disk_size: 0, saved_ver: 0, img: 0, vol: 0,
