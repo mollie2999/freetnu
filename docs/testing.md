@@ -170,6 +170,12 @@ writing, on a disk slowed down to 20 MB/s (SATA, NVMe, virtio-blk and USB unless
 some are named). Then `e2fsck` looks at the file system, and every file for which
 `fsync` had returned must have its contents.
 
+`tests/volumes/rounds.sh DEVICE TYPE NAME SECONDS`, run in the system on several
+disks at the same time, writes files that grow together, unmounts, mounts again
+and compares; the `fsck` of each file system has the last word.
+`tests/foreign-fs/run.sh DIR` compares Btrfs and XFS disks made by Linux with
+what the same code reads from them on the host.
+
 How long a slow disk makes *other* programs wait is seen with a disk that QEMU
 slows down (`-drive ...,throttling.bps-write=10000000`), a program that wants to
 run every few milliseconds, and `/proc/lock_stat`, which tells who held the
