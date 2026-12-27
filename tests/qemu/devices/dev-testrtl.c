@@ -9,7 +9,8 @@
  *   ssid= pass=  a network with WPA2 ("FreeTNU-RTL", "freetnu-wifi") on channel 36, or 6 where there is no 5 GHz;
  *                the open one is on channel 6, or 11: SSID-Open
  *   fw=          the file that has to arrive in the card; else anything does
- *   msi=0        no message ever arrives; lose=N: every Nth does not
+ *   msi=0        no message ever arrives; lose=N: every Nth does not; intx=1: the card has none, but a wire;
+ *                intx=2: and now and then the wire is only touched: a request that is gone before the CPU asks whose it was
  *   hang=1       the card hangs in a transfer until that part of it is reset
  *   log=1        what the driver does, on stderr (2: and each register that it writes); what it does wrong is always told, as "rtl: ERROR"
  */
@@ -69,7 +70,7 @@ struct Rtl {
     NICState *nic;
     NICConf conf;
     char *chip, *ssid, *pass, *fw;
-    uint32_t msi, lose, hang, log;
+    uint32_t msi, lose, intx, hang, log;
     const Chip *c;
     uint8_t *reg, *ram, *pages, *file;              /* the registers, the firmware's memory, the memory for frames, fw= */
     gsize file_n;
@@ -80,7 +81,7 @@ struct Rtl {
     uint32_t at[NQ], rx_at, tag, fw_n, fw_at, kicks;
     unsigned irqs, errors, tx, rxn, lost;
     QEMUBH *bh;
-    QEMUTimer *cpu, *eapol, *beacon;
+    QEMUTimer *blip, *cpu, *eapol, *beacon;
     GQueue rx;
     /* the network */
     Ap ap[2], *ap_on;
@@ -110,7 +111,14 @@ static void irq(Rtl *s)
             if (s->msi && !(s->lose && s->irqs % s->lose == 0)) { msi_notify(&s->dev, 0); }
         }
     } else { pci_set_irq(&s->dev, v); }
+    if (s->log > 1 && s->level != v) { fprintf(stderr, "rtl: %.2f ms: interrupt %d\n", qemu_clock_get_us(QEMU_CLOCK_VIRTUAL) / 1e3, v); }
     s->level = v;
+}
+static void touch(void *o)
+{
+    Rtl *s = o;
+    if (!s->level && s->on) { pci_set_irq(&s->dev, 1); pci_set_irq(&s->dev, 0); }
+    timer_mod(s->blip, now() + 200);
 }
 static void raise_irq(Rtl *s, uint32_t a, uint32_t bits) { S(s, a, L(s, a) | bits); irq(s); }
 
@@ -657,7 +665,7 @@ static void rtl_write(void *o, hwaddr at, uint64_t val, unsigned size)
 {
     Rtl *s = o; uint32_t a = at & ~3, sh = (at & 3) * 8, m = (size == 4 ? ~0u : (1u << size * 8) - 1) << sh, old = L(s, a), v = (old & ~m) | ((uint32_t)val << sh & m), w = v & m, *r;
     if ((at & 3) + size > 4) { ERR(s, "%u bytes are written at %x", size, (int)at); }
-    if (s->log > 1) { fprintf(stderr, "rtl: %x = %x (%u)\n", (int)at, (uint32_t)val, size); }
+    if (s->log > 1) { fprintf(stderr, "rtl: %.2f ms: %x = %x (%u)\n", qemu_clock_get_us(QEMU_CLOCK_VIRTUAL) / 1e3, (int)at, (uint32_t)val, size); }
     if (off(s, a)) { return; }
     if ((r = radio(s, a))) { rf_write(s, (r - s->rf[0]) / 256, (r - s->rf[0]) % 256, (*r & ~m) | w); return; }
     if (!s->c->big && (s->reg[0x80] & 1) && a >= 0x1000 && a < 0x2000) {
@@ -774,9 +782,11 @@ static void rtl_realize(PCIDevice *dev, Error **errp)
     memory_region_init_io(&s->bar, OBJECT(s), &rtl_ops, s, "testrtl", s->c->bar);
     pci_register_bar(dev, 0, PCI_BASE_ADDRESS_SPACE_IO, &s->io);
     pci_register_bar(dev, 2, PCI_BASE_ADDRESS_MEM_TYPE_64, &s->bar);
-    if (msi_init(dev, 0x50, 1, true, false, errp)) { return; }
+    if (!s->intx && msi_init(dev, 0x50, 1, true, false, errp)) { return; }
     pcie_endpoint_cap_init(dev, 0x70);
     s->bh = qemu_bh_new(work, s);
+    s->blip = timer_new_ms(QEMU_CLOCK_VIRTUAL, touch, s);
+    if (s->intx > 1) { timer_mod(s->blip, now() + 200); }
     s->cpu = timer_new_ms(QEMU_CLOCK_VIRTUAL, cpu_step, s); s->eapol = timer_new_ms(QEMU_CLOCK_VIRTUAL, eapol_step, s);
     s->beacon = timer_new_ms(QEMU_CLOCK_VIRTUAL, beacon_step, s); timer_mod(s->beacon, now() + 100);
     g_queue_init(&s->rx);
@@ -798,7 +808,7 @@ static const Property rtl_props[] = {
     DEFINE_PROP_STRING("chip", Rtl, chip), DEFINE_PROP_STRING("fw", Rtl, fw),
     DEFINE_PROP_STRING("ssid", Rtl, ssid), DEFINE_PROP_STRING("pass", Rtl, pass),
     DEFINE_PROP_UINT32("msi", Rtl, msi, 1), DEFINE_PROP_UINT32("lose", Rtl, lose, 0),
-    DEFINE_PROP_UINT32("hang", Rtl, hang, 0), DEFINE_PROP_UINT32("log", Rtl, log, 0),
+    DEFINE_PROP_UINT32("intx", Rtl, intx, 0), DEFINE_PROP_UINT32("hang", Rtl, hang, 0), DEFINE_PROP_UINT32("log", Rtl, log, 0),
 };
 static void rtl_class(ObjectClass *c, const void *d)
 {
