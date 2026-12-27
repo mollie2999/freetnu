@@ -31,7 +31,7 @@ pub enum Device {
     /// ALSA: 0 /dev/snd/controlC0, 1 /dev/snd/pcmC0D0p, 2 timer, 3 /dev/snd/pcmC0D0c (drivers::sound)
     Snd(u8),
     /// usbfs /dev/bus/usb/BBB/DDD: bus << 8 | device number (drivers::xhci)
-    Usb(u16),
+    Usb(u16, u32),
     /// cameras, /dev/videoN (drivers::uvc)
     Video(u8),
     /// /dev/tty: the terminal of whoever opens it

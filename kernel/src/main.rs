@@ -446,6 +446,8 @@ extern "C" fn kmain() -> ! {
     let host = vfs::read_file("/etc/hostname").and_then(|d| String::from_utf8(d).ok()).map(|s| String::from(s.trim())).unwrap_or(String::from("freetnu"));
     *syscall::HOSTNAME.lock() = host;
 
+    drivers::xhci::settle();
+
     // -------------------------------------------------------------- userland
     proc::init();
     // a driver knows its place on the bus only once it has attached

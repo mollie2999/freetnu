@@ -10,6 +10,8 @@ use alloc::vec::Vec;
 /// What there is to know of a new device.
 pub struct Info {
     pub bus: u8, pub num: u8,
+    /// its number that is never used again (xhci.rs)
+    pub uid: u32,
     /// the directory of the controller
     pub pci: String,
     /// ports from the controller to the device
@@ -104,7 +106,7 @@ pub fn add(i: &Info) {
         let p = node(i.bus, i.num);
         dir(p.rsplit_once('/').unwrap().0);
         let _ = vfs::unlink(&p, false);
-        let _ = vfs::create(&p, Kind::Dev(Device::Usb((i.bus as u16) << 8 | (i.num - 1) as u16)), 0o664, 0, group(&i.desc));
+        let _ = vfs::create(&p, Kind::Dev(Device::Usb((i.bus as u16) << 8 | (i.num - 1) as u16, i.uid)), 0o664, 0, group(&i.desc));
     }
     crate::net::uevent("add", &at, "usb", &ue);
     interfaces(i, &at, &n);
@@ -176,7 +178,7 @@ fn root(of: &Info) -> Info {
     desc.extend_from_slice(&[9, 4, 0, 0, 1, 9, 0, 0, 0]);
     desc.extend_from_slice(&[7, 5, 0x81, 3, 4, 0, 12]);
     let pci = of.pci.rsplit('/').next().unwrap_or("");
-    Info { bus: of.bus, num: 1, pci: of.pci.clone(), ports: Vec::new(), speed: 4, desc, names: [String::from("FreeTNU"), String::from("USB controller"), String::from(pci)], hub_ports: of.root_ports, root_ports: 0 }
+    Info { bus: of.bus, num: 1, uid: 0, pci: of.pci.clone(), ports: Vec::new(), speed: 4, desc, names: [String::from("FreeTNU"), String::from("USB controller"), String::from(pci)], hub_ports: of.root_ports, root_ports: 0 }
 }
 
 fn number(bus: u8, num: u8) -> String { format!("/sys/dev/char/189:{}", (bus as u32 - 1) * 128 + num as u32 - 1) }

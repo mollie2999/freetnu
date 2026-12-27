@@ -71,8 +71,12 @@ fn run(deep: bool) -> bool {
     if ok {
         quiet = true;
         super::touchpad::suspend();
-        ok = crate::compat::bsd::activate(QUIESCE);
-        if !ok { crate::klog!("PM: a device refuses to be suspended"); }
+        ok = super::xhci::hold();
+        if !ok { crate::klog!("PM: a USB device is being set up and takes too long"); }
+        else {
+            ok = crate::compat::bsd::activate(QUIESCE);
+            if !ok { crate::klog!("PM: a device refuses to be suspended"); }
+        }
         crate::compat::nvidia::power(false);
         crate::net::with(|n| for i in n.ifs.iter_mut() { i.driver.suspend(); });
     }
@@ -94,6 +98,7 @@ fn run(deep: bool) -> bool {
     }
     power::freeze(1, 0);
     crate::proc::runq::mark_all();
+    super::xhci::go_on();
     if quiet {
         super::touchpad::resume();
         crate::compat::bsd::activate(WAKEUP);

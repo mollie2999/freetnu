@@ -161,7 +161,7 @@ pub fn rdev_of(d: Device) -> u64 {
         Device::Blk(b) => return crate::drivers::block::rdev(b as usize),
         Device::BootFile(_) | Device::Attr(_) | Device::Efi(_) => return 0,
         Device::Snd(d) => (116, crate::drivers::sound::minor(d) as u64),
-        Device::Usb(u) => (189, ((u >> 8) as u64).saturating_sub(1) * 128 + (u & 0xFF) as u64),
+        Device::Usb(u, _) => (189, ((u >> 8) as u64).saturating_sub(1) * 128 + (u & 0xFF) as u64),
         Device::Video(n) => (81, n as u64),
         Device::Input(i) => (13, 64 + i as u64),
         Device::Ptmx => (5, 2),
@@ -1095,9 +1095,9 @@ fn sys_ioctl(tf: &mut TrapFrame, fd: u64, req: u32, arg: u64) -> i64 {
                 crate::drivers::sound::Ioctl::Block(dl) => { proc::block_current(tf, proc::Block::Files(alloc::vec![(f.clone(), 4)], dl)); 0 }
             }
         }
-        Some(Device::Usb(u)) => {
-            let (key, nonblock) = { let g = f.lock(); (&*g as *const crate::fs::file::OpenFile as usize, g.flags & O_NONBLOCK != 0) };
-            match crate::drivers::xhci::usbfs_ioctl(u, key, req as u64, arg, nonblock) {
+        Some(Device::Usb(u, uid)) => {
+            let (key, nonblock, write) = { let g = f.lock(); (&*g as *const crate::fs::file::OpenFile as usize, g.flags & O_NONBLOCK != 0, g.flags & O_ACCMODE != O_RDONLY) };
+            match crate::drivers::xhci::usbfs_ioctl(u, uid, key, req as u32 as u64, arg, nonblock, write) {
                 crate::drivers::xhci::UIoctl::Done(v) => v,
                 crate::drivers::xhci::UIoctl::Block(dl) => { proc::block_current(tf, proc::Block::Files(alloc::vec![(f.clone(), 4)], dl)); 0 }
             }
