@@ -614,6 +614,9 @@ def main():
         for n in uniq(BASE_PKGS + (DESKTOP_PKGS + LIVE_DESKTOP_PKGS if DESKTOP else []) + (SERVER_PKGS if SERVER else [])):
             if n not in idx: print(f"  warning: {n} is not in universev2 yet: left out of this image")
         preinstall(BASE_PKGS + (DESKTOP_PKGS + LIVE_DESKTOP_PKGS if DESKTOP else []) + (SERVER_PKGS if SERVER else []), idx)
+        # what nginx' install script does (none runs here): the welcome page
+        site, own = f"{STAGE}/usr/share/nginx/http-default_server.conf", f"{STAGE}/etc/nginx/http.d"
+        if os.path.exists(site) and not os.listdir(own): shutil.copy(site, f"{own}/default.conf")
         # caches the package triggers build (GSettings, MIME, fonts...): made on first boot
         os.makedirs(f"{STAGE}/var/tpkg", exist_ok=True)
         open(f"{STAGE}/var/tpkg/triggers-pending", "w").write("all\n")
