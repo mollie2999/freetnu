@@ -13,6 +13,7 @@
  *   align=1      the rings must lie on 4 or 8 KB
  *   irq=0        no interrupt ever arrives
  *   loss=N       every Nth frame of the station is not heard
+ *   air=N        the air carries N Mbit/s (0: a frame takes no time): only then do frames gather into aggregates
  *   log=1        what the driver does, on stderr; what it does wrong is always told, as "brcm: ERROR"
  */
 #include "qemu/osdep.h"
@@ -56,7 +57,7 @@ enum { MACCONTROL = 0x120, MACCOMMAND = 0x124, MACINTSTATUS = 0x128, MACINTMASK 
 #define MI_TXS (1u << 29)
 
 typedef struct { int chan; bool wpa; uint8_t bssid[6]; char ssid[33]; } Ap;
-typedef struct { int chan, n; bool data; uint8_t *b; } Msg;
+typedef struct { int chan, n; bool data; int64_t at; uint8_t *b; } Msg;
 typedef struct { uint32_t ctl, ptr, lo, hi, cur; } Ring;    /* cur: which descriptor */
 
 struct Brcm {
@@ -65,7 +66,7 @@ struct Brcm {
     NICState *nic;
     NICConf conf;
     char *ssid, *pass;
-    uint32_t chip, otp, align, irq, loss, log;
+    uint32_t chip, otp, align, irq, loss, air, log, top;
     /* the backplane */
     uint32_t erom[64], cc[0x400], pcie[0x400], ioctl[CORES], reset[CORES];
     uint32_t pmu[3][16], ind[0x400];
@@ -76,14 +77,14 @@ struct Brcm {
     uint8_t *shm, *scr, *ihr, *tpl, *ucode;
     uint32_t ucode_n;
     bool runs;
-    int64_t tsf_base, psm_at;
+    int64_t tsf_base, psm_at, air_until;
     uint16_t phy[0x2000], radio[0x10000], rcm[0x20], rcm_at, tblhi;
     uint32_t *tbl;
     Ring tx[6], rx;
     GQueue agg[6], out;
     uint32_t txs[256][2], txs_r, txs_w;
     QEMUBH *bh;
-    QEMUTimer *beacons, *psm, *noise, *eapol;
+    QEMUTimer *beacons, *psm, *noise, *eapol, *sent_by, *here_by;
     /* the network */
     Ap ap[2], *on;
     int step;
@@ -215,6 +216,7 @@ static void rx_flush(Brcm *s)
         uint32_t at, fl; int n, off = (s->rx.ctl & 0xfe) >> 1, pad, fn = g->n, hdr = 0;
         uint8_t b[2600] = { 0 }, *f = g->b, *p;
         bool cck = f[0] != 0x88 && g->chan <= 14 && !(s->on && s->on->chan == g->chan && g->data), ht = f[0] == 0x88;
+        if (g->at > qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL)) { timer_mod_ns(s->here_by, g->at); break; }    /* (nobody answers in no time) */
         g_queue_pop_head(&s->out);
         if (g->data && s->dozes) { g_queue_push_tail(&s->out, g); if (!later) { later = g; } continue; }
         if ((shm(s, 0xa0) & 0xff) != g->chan || !wanted(s, f)) { if (s->log > 1) { SAY(s, "not received: %02x for channel %d (on %d), address %04x %04x %04x", f[0], g->chan, shm(s, 0xa0) & 0xff, s->rcm[0], s->rcm[1], s->rcm[2]); } g_free(g->b); g_free(g); continue; }
@@ -223,12 +225,12 @@ static void rx_flush(Brcm *s)
         pad = f[0] == 0x88 ? 2 : 0;
         p = b + off + pad; hdr = 6;
         if (cck) { p[0] = 10; p[1] = 4; stw_le_p(p + 2, (fn + 4) * 8); }
-        else if (ht) { p[0] = 7; stw_le_p(p + 1, fn + 4); p[3] = 7; }
+        else if (ht) { p[0] = 7; stw_le_p(p + 1, fn + 4); p[3] = 0x87; }
         else { uint32_t sig = 0xb | (fn + 4) << 5; p[0] = sig; p[1] = sig >> 8; p[2] = sig >> 16; }
         memcpy(p + hdr, f, fn); stl_le_p(p + hdr + fn, crc32(0, f, fn));
         stw_le_p(b, pad + hdr + fn + 4);
-        stw_le_p(b + 4, (cck ? 0 : ht ? 3 : 1) | (g->chan > 14 ? 0x400 : 0)); stw_le_p(b + 6, 0xcece); stw_le_p(b + 8, 10 << 10 | 0xce);
-        stw_le_p(b + 16, pad ? 4 : 0); stw_le_p(b + 18, 0x100); stw_le_p(b + 20, tsf(s)); stw_le_p(b + 22, g->chan << 3 | (g->chan > 14 ? 0x800 : 0) | (lcn(s) ? 8 & 7 : 4));
+        stw_le_p(b + 4, (cck ? 0 : ht ? 2 : 1) | (g->chan > 14 ? 0x400 : 0)); stw_le_p(b + 6, 0xcece); stw_le_p(b + 8, 10 << 10 | 0xce);
+        stw_le_p(b + 16, pad ? 4 : 0); stw_le_p(b + 18, 0x100); stw_le_p(b + 20, tsf(s)); stw_le_p(b + 22, g->chan << 3 | (g->chan > 14 ? 0x800 : 0) | 4);    /* (LCN is 8, and the field has three bits: what a real 4313 says here is not known) */
         if (off + pad + hdr + fn + 4 > n) { ERR(s, "a buffer of %d bytes for a frame of %d", n, fn); }
         else { pci_dma_write(&s->dev, at, b, off + pad + hdr + fn + 4); }
         if (s->log > 1 && f[0] != 0x80) { SAY(s, "received: %02x of %d bytes", f[0], fn); }
@@ -243,6 +245,7 @@ static void air(Brcm *s, Ap *a, const uint8_t *f, int n, bool data)
     if (g_queue_get_length(&s->out) > 600) { return; }
     g = g_new0(Msg, 1);
     g->chan = a->chan; g->n = n; g->b = g_memdup2(f, n); g->data = data;
+    g->at = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 200000;
     g_queue_push_tail(&s->out, g);
     qemu_bh_schedule(s->bh);
 }
@@ -456,19 +459,21 @@ static bool sound(Brcm *s, int fifo, Msg *g, bool agg)
 }
 static void transmit(Brcm *s, int fifo)
 {
-    GQueue *q = &s->agg[fifo]; Msg *g; int k = g_queue_get_length(q), i = 0, start = 0; uint64_t got = 0; uint16_t id = 0; bool agg = false, ours = true;
+    GQueue *q = &s->agg[fifo]; Msg *g; int k = g_queue_get_length(q), bytes = 0, mcs = 0, i = 0, start = 0; uint64_t got = 0; uint16_t id = 0; bool agg = false, ours = true;
+    /* (what is sent again may stand behind newer ones: the acknowledgement counts from the oldest) */
+    for (GList *l = q->head; l; l = l->next) { int seq = lduw_le_p(((Msg *)l->data)->b + 118 + 22) >> 4; if (l == q->head || ((start - seq) & 0xfff) < 0x800) { start = seq; } }
     while ((g = g_queue_pop_head(q))) {
         uint8_t *t = g->b, *f = t + 118; bool heard, ok; int seq;
         agg = lduw_le_p(t) & 0x600; ok = sound(s, fifo, g, agg);
-        if (i == 0) { id = lduw_le_p(t + 76); }
+        if (i == 0) { id = lduw_le_p(t + 76); mcs = t[112]; }
         if (ok) {
             seq = lduw_le_p(f + 22) >> 4;
-            if (i == 0) { start = seq; }
             ours = !memcmp(f + 4, s->ap[0].bssid, 6) || !memcmp(f + 4, s->ap[1].bssid, 6);
             heard = !s->loss || !ours || ++s->sent % s->loss;
             if (!heard) { s->lost++; }
-            if (f[1] & 8) { s->resent++; }
+            if (agg) { if (((s->top - seq) & 0xfff) < 0x800 && s->top) { s->resent++; } else { s->top = seq; } }
             if (agg && ((seq - start) & 0xfff) >= 64) { ERR(s, "an aggregate from %d to %d", start, seq); heard = false; }
+            if (agg && got >> ((seq - start) & 63) & 1) { ERR(s, "frame %d is twice in an aggregate", seq); }
             if (agg && k > 1 && f[0] != 0x88) { ERR(s, "frame %02x in an aggregate", f[0]); }
             if (heard && ours) { got |= 1ull << ((seq - start) & 63); }
             if (heard) {
@@ -476,11 +481,12 @@ static void transmit(Brcm *s, int fifo)
                 if ((f[0] & 0x0c) == 0x08) { sent_data(s, f, g->n - 118); } else { sent_mgmt(s, f, g->n - 118); }
             }
         }
-        i++; g_free(g->b); g_free(g);
+        i++; bytes += g->n; g_free(g->b); g_free(g);
     }
+    if (s->air) { s->air_until = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 60000 + bytes * 8000ll / s->air; timer_mod_ns(s->sent_by, s->air_until); }
     if (agg) {
         s->aggs++; s->in_aggs += k;
-        if (!(s->aggs % 2000)) { SAY(s, "%u aggregates with %u frames; %u lost, %u repeated", s->aggs, s->in_aggs, s->lost, s->resent); }
+        if (!(s->aggs % 1000)) { SAY(s, "%u aggregates with %u frames; %u lost, %u repeated; the last with rate MCS %d%s", s->aggs, s->in_aggs, s->lost, s->resent, mcs & 0x7f, mcs & 0x80 ? ", 40 MHz" : ""); }
         if (got) {
             status(s, (uint32_t)id << 16 | (got & 15) << 12 | 0x62, start << 4);
             status(s, (got >> 8 & 0xffffff) << 8 | 0x20 | (got >> 4 & 15) << 1, got >> 32);
@@ -493,7 +499,7 @@ static void tx_run(Brcm *s)
     static const int order[] = { 3, 2, 1, 0, 4, 5 };
     for (int i = 0; i < 6; i++) {
         int fifo = order[i]; Ring *r = &s->tx[fifo];
-        while (mac_on(s) && (r->ctl & 1) && !(r->ctl & 2) && r->cur != ring_last(s, r) && s->txs_w - s->txs_r < 200) {
+        while (mac_on(s) && (!s->air || qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) >= s->air_until) && (r->ctl & 1) && !(r->ctl & 2) && r->cur != ring_last(s, r) && s->txs_w - s->txs_r < 200) {
             uint32_t at, fl = 0; int n; Msg *g = g_new0(Msg, 1); uint8_t b[2800]; bool first = true;
             char what[24]; snprintf(what, sizeof(what), "transmit ring %d", fifo);
             while (!(fl & 1u << 30)) {
@@ -544,7 +550,7 @@ static void d11_reset(Brcm *s)
     s->runs = false; s->ctl = 1u << 10 | 1u << 26; s->ints = s->mask = s->rxints = s->rxmask = 0; s->txs_r = s->txs_w = 0;
     memset(s->tx, 0, sizeof(s->tx)); memset(&s->rx, 0, sizeof(s->rx)); memset(s->rcm, 0, sizeof(s->rcm));
     memset(s->d11, 0, sizeof(s->d11));
-    timer_del(s->psm); timer_del(s->noise);
+    timer_del(s->psm); timer_del(s->noise); timer_del(s->sent_by); timer_del(s->here_by); s->air_until = 0;
     irq(s);
 }
 
@@ -868,6 +874,7 @@ static void brcm_realize(PCIDevice *dev, Error **errp)
     pcie_endpoint_cap_v1_init(dev, 0xd0);
     s->bh = qemu_bh_new(run, s);
     s->beacons = timer_new_ms(QEMU_CLOCK_VIRTUAL, beacon_step, s); s->psm = timer_new_ms(QEMU_CLOCK_VIRTUAL, psm_step, s);
+    s->sent_by = timer_new_ns(QEMU_CLOCK_VIRTUAL, run, s); s->here_by = timer_new_ns(QEMU_CLOCK_VIRTUAL, run, s);
     s->noise = timer_new_ms(QEMU_CLOCK_VIRTUAL, noise_step, s); s->eapol = timer_new_ms(QEMU_CLOCK_VIRTUAL, eapol_step, s);
     for (int i = 0; i < 6; i++) { g_queue_init(&s->agg[i]); }
     g_queue_init(&s->out);
@@ -887,7 +894,7 @@ static const Property brcm_props[] = {
     DEFINE_NIC_PROPERTIES(Brcm, conf),
     DEFINE_PROP_STRING("ssid", Brcm, ssid), DEFINE_PROP_STRING("pass", Brcm, pass),
     DEFINE_PROP_UINT32("chip", Brcm, chip, 4313), DEFINE_PROP_UINT32("otp", Brcm, otp, 0), DEFINE_PROP_UINT32("align", Brcm, align, 0),
-    DEFINE_PROP_UINT32("irq", Brcm, irq, 1), DEFINE_PROP_UINT32("loss", Brcm, loss, 0), DEFINE_PROP_UINT32("log", Brcm, log, 0),
+    DEFINE_PROP_UINT32("irq", Brcm, irq, 1), DEFINE_PROP_UINT32("loss", Brcm, loss, 0), DEFINE_PROP_UINT32("air", Brcm, air, 0), DEFINE_PROP_UINT32("log", Brcm, log, 0),
 };
 static void brcm_class(ObjectClass *c, const void *d)
 {
