@@ -1,0 +1,24 @@
+# Two USB disks with file systems, one of them behind a hub, through both kinds of suspend:
+#  -device qemu-xhci,id=x -device usb-hub,bus=x.0,port=1 -device usb-storage,bus=x.0,port=1.1,drive=d1,serial=ONE -device usb-storage,bus=x.0,port=2,drive=d2,serial=TWO
+#  -device usb-kbd,bus=x.0,port=3   (d1, d2: 64 MB each, ext4)
+WAIT login:
+SEND root\n
+WAIT assword
+SEND freetnu\n
+WAIT #
+SEND mkdir -p /mnt/u /mnt/v; umount /dev/sda /dev/sdb 2>/dev/null; mount /dev/sda /mnt/u; mount /dev/sdb /mnt/v; for d in u v; do dd if=/dev/urandom of=/mnt/$d/f bs=1M count=8 2>/dev/null; done; cat /mnt/u/f /mnt/v/f | md5sum; sync; echo A"ONE"\n
+WAIT AONE
+SEND echo mem > /sys/power/state; echo A"TWO"\n
+SLEEP 6
+MON system_wakeup
+WAIT ATWO
+SEND echo 3 > /proc/sys/vm/drop_caches; cat /mnt/u/f /mnt/v/f | md5sum; echo A"THREE"\n
+WAIT ATHREE
+SEND echo freeze > /sys/power/state; echo A"FOUR"\n
+SLEEP 6
+MON sendkey shift
+WAIT AFOUR
+SEND echo 3 > /proc/sys/vm/drop_caches; cat /mnt/u/f /mnt/v/f | md5sum; echo new > /mnt/u/g; sync; mount | grep /mnt/; cat /mnt/u/g; dmesg | tail -20; echo A"FIVE"\n
+WAIT AFIVE
+SEND poweroff\n
+SLEEP 3

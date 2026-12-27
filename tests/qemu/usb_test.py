@@ -30,6 +30,14 @@ def usb_ok(log):
 def disks(t): return X + drive(t, "d1", 32) + drive(t, "d2", 32) + drive(t, "d3", 40) + "-device usb-storage,id=u1,bus=x.0,drive=d1,port=1 -device usb-hub,bus=x.0,port=2 -device usb-storage,id=u2,bus=x.0,drive=d2,port=2.1 "
 def disks_ok(log): return [("both keep what is written", "sda SAME" in log and "sdb SAME" in log), ("a new one is there", "40M" in after(log, "AA1"))]
 
+def slept(t):
+    a = drive(t, "d1", 64) + drive(t, "d2", 64); m = shutil.which("mke2fs") or "/opt/homebrew/opt/e2fsprogs/sbin/mke2fs"
+    for d in ("d1", "d2"): subprocess.run([m, "-q", "-t", "ext4", f"{t}/{d}.img"], check=True)
+    return X + a + "-device usb-hub,bus=x.0,port=1 -device usb-storage,bus=x.0,port=1.1,drive=d1,serial=ONE -device usb-storage,bus=x.0,port=2,drive=d2,serial=TWO -device usb-kbd,bus=x.0,port=3 "
+def slept_ok(log):
+    sums = re.findall(r"^([0-9a-f]{32})  -", log, re.M)
+    return [("what was written is there after both", len(sums) == 3 and len(set(sums)) == 1), ("it slept twice", len(re.findall(r"PM: suspend exit$", log, re.M)) == 2), ("the disks can be written", bool(re.search("^new$", log, re.M)))]
+
 def events(log, n):
     import base64
     m = re.search(rf"BEGIN{n}\s+([A-Za-z0-9+/=\s]*?)END{n}", log); b = base64.b64decode(re.sub(r"\s", "", m[1])) if m else b""
@@ -113,6 +121,7 @@ CASES = {
         f"-fw_cfg name=opt/freetnu.cmdline,string=fail={w} ", fail_ok(w)) for w in ("usbfs", "snd")},
     "usb": ("usb", usb, usb_ok),
     "usb-disk": ("usb-disk", disks, disks_ok),
+    "usb-sleep": ("usb-sleep", slept, slept_ok),
     "mouse": ("mouse", lambda t: X + "-device usb-testmouse,bus=x.0 ", mouse_ok),
     **{f"mousedown{i}": ("mousedown", lambda t, a=a: X + f"-device usb-testmouse,bus=x.0,down=1{a} ", ok("PASS")) for i, a in enumerate(("", ",boot=1", ",boot=2", ",full=1"))},
     "phone": ("phone", lambda t: X, phone_ok),
