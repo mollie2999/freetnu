@@ -288,9 +288,14 @@ are still simpler than Linux's:
 - **Devices.** USB audio, the microphones and buttons of Bluetooth headsets and
   files over Bluetooth are new and have not met a real device yet, nor printing a
   real printer.
-- **Wi-Fi.** The newest Realtek and Qualcomm chips have no driver. WPA3 works with
-  Intel's cards from Wi-Fi 5 on and Qualcomm's Wi-Fi 6 and 7, not with the others;
-  it was tested with a simulated radio only.
+- **Wi-Fi.** Recent Realtek chips, Qualcomm's QCA6174 and QCA9377 and some of
+  MediaTek's have drivers since 0.6.0, which were written for Linux; none of them has
+  met a real card yet. Broadcom's BCM4313, 43142, 43224, 4352 and 4360, and Realtek's
+  RTL8723BE, 8812AE and 8821AE have none. WPA3 needs a driver that protects management
+  frames (see [docs/wifi.md](docs/wifi.md)); it was tested with a simulated radio only.
+- **Not supported yet:** the microphones of AMD laptops, sound over SoundWire, the MIPI
+  cameras of the newest Intel laptops, the PCI Express side of Thunderbolt docks, and
+  LTE modems that are not a network adapter by themselves.
 - **Containers.** Podman runs, pulls and builds containers, for the administrator
   and for ordinary users, with limits of memory, processors, processes and disk
   traffic. Docker works for the administrator; Kubernetes has not been tried.
@@ -298,7 +303,8 @@ are still simpler than Linux's:
   no driver: a Raspberry Pi has no USB and no network, a laptop with a Snapdragon
   processor no keyboard. There is no desktop for it yet.
 - **Untested hardware paths.** These are tested in QEMU and only partly on the
-  reference laptop: HDA codecs other than QEMU's, touchpads, and other vendors'
+  reference laptop: HDA codecs other than QEMU's, touchpads (those on the PS/2 port,
+  of Synaptics, ALPS and Elantech, in simulation only), and other vendors'
   ACPI quirks. Please report problems with the file that `sudo tnu-report`
   writes (read it first: it names networks and addresses).
 

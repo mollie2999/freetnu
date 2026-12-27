@@ -17,6 +17,16 @@ FreeTNU's own code is under the BSD 2-Clause license (see `LICENSE`).
   lists them and the commit they come from. Each file keeps its copyright
   notice and licence (ISC and BSD). FreeTNU's changes are inside
   `#ifdef __FreeTNU__`. The files in `kernel/compat/bsd/freetnu` are ours.
+- **Wireless drivers written for Linux** (`kernel/compat/bsd/linuxwlan`): `rtw88`
+  and `rtw89` (Realtek), `ath9k` and `ath10k` (Qualcomm Atheros), `mt76` (MediaTek).
+  Only files that carry a permissive licence (ISC, BSD) or offer one beside the GPL,
+  and are used under it; `linuxwlan/SYNC` lists them and where they come from (Linux
+  and FreeBSD's copies). What they stand on there, `linuxwlan/core` and
+  `linuxwlan/include`, is ours. They are separate images, loaded for cards that have
+  no other driver.
+- **iPhone hotspot** (`kernel/compat/bsd/freetnu/if_ipheth.c`): written for OpenBSD's
+  interfaces after the protocol as FreeBSD's `if_ipheth.c` (BSD 2-Clause) and Linux's
+  driver describe it. The file has the notices.
 - **Firmware** is not in this repository: the universev2 packages
   `iwx-firmware`, `wifi-firmware` and `bsd-firmware` ship it under its makers'
   redistribution licences, which are in the packages.

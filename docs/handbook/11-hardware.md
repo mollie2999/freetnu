@@ -107,9 +107,30 @@ V4L2, such as Firefox. `ls /dev/video*` shows whether one was found.
 ## Wi-Fi cards
 
 `wifi hw` names the card and its driver, or says that there is none. Intel,
-Realtek (older), Atheros, Ralink, MediaTek and Broadcom have drivers, from
-OpenBSD. Without one: recent Realtek chips (RTL8821CE, 8822CE, 8852) and some
-of Qualcomm (QCA6174, QCA9377). A small USB adapter is the way out.
+Realtek, Atheros, Ralink and MediaTek have drivers, from OpenBSD and Linux, and
+some of Broadcom's. Without one: Broadcom BCM4313, 43142, 43224, 4352 and 4360,
+Realtek RTL8723BE, 8812AE and 8821AE. A small USB adapter is the way out; those
+that show a CD with their Windows driver first are switched over by themselves.
+
+## Internet through a phone
+
+Plug the phone in with a cable that carries data, and switch its sharing on:
+
+- **Android**: *Settings, Network, Hotspot and tethering, USB tethering*.
+- **iPhone**: *Settings, Personal Hotspot*. Unlock it and answer *Trust* when it
+  asks. That question needs the package `usbmuxd`, which the desktop editions have.
+
+The connection is there a few seconds later (`ip addr` shows it, `ue0`,
+`urndis0`, `cdce0` or `ipheth0`). `cat /proc/driver/net` says what is plugged in and
+why a network does not work.
+
+## Touchpads
+
+Two fingers scroll and three make gestures on touchpads that are connected by I2C
+(most laptops since about 2015) and on those of Synaptics, ALPS and Elantech on the
+PS/2 port (before that). What the system does not know is a mouse.
+`cat /proc/driver/touchpad` names the pad. `nopad` on the kernel's command line
+makes a PS/2 touchpad a mouse again.
 
 ## Disks
 

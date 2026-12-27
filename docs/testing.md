@@ -153,6 +153,12 @@ well (`tests/qemu/mouse.txt`), `dev-testphone.c` a phone with four
 configurations that leaves the bus when it is told to change too often
 (`tests/qemu/phone.txt`). A card whose interrupts never arrive is had by
 booting with `irq.lose=` and the name of its driver (`tests/qemu/lostirq.txt`).
+With `apple=1` the phone is an iPhone, with `apple=2` one of the newer kind, which
+puts many frames in a transfer (`tests/qemu/iphone.txt`). `dev-teststick.c` is a
+Wi-Fi adapter that begins as a CD (`tests/qemu/stick.txt`), `dev-testwifi.c` a PCI
+card with any number whose registers answer nonsense (`tests/qemu/deadwifi.txt`).
+`devices/ps2-pad.patch` makes QEMU's PS/2 mouse a touchpad of Synaptics or Elantech
+(`tests/qemu/ps2pad.txt`).
 
 `tests/qemu/cgroup.txt` checks control groups (`tests/progs/cgroup.c`), and
 `dev-testgpu.c` is the discrete GPU of a laptop, as far as its power goes: PCI

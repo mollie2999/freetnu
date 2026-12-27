@@ -62,7 +62,8 @@ wherever the access point offers it, also in networks that have WPA2 as well.
   that also has WPA2, WPA2 is used.
 
 It needs a driver that can protect management frames: Intel from Wi-Fi 5 on
-(`iwm`, `iwx`) and Qualcomm's Wi-Fi 6 and 7 (`qwx`). With the others,
+(`iwm`, `iwx`), Qualcomm's Wi-Fi 6 and 7 (`qwx`), and those written for Linux
+where the driver says that the card can. With the others,
 `/proc/net/wlan` says `wpa3: not with this driver`; they join networks in
 WPA2/WPA3 mode with WPA2.
 
@@ -104,10 +105,36 @@ All of OpenBSD's wireless drivers, PCI and USB (`drivers::wlan::PORTED`):
 | Broadcom | bwi bwfm | BCM43xx AirForce, FullMAC PCIe and USB |
 | Others | malo acx pgt upgt atw atu wi an zyd | Marvell 88W8335, TI, Prism, ADMtek, Atmel, WaveLAN, Aironet, ZyDAS |
 
-Recognized but without a driver, because OpenBSD has none: Realtek
-RTL8821CE, 8822BE/CE, 8723DE, 8852AE/BE/CE, 8922AE (FreeBSD's rtw88 and
-rtw89), Qualcomm Atheros QCA6174, QCA9377, QCA988x (ath10k), Marvell's Wi-Fi 5
-and MediaTek MT7615/MT7663. `wifi hw` says so.
+## Drivers written for Linux
+
+OpenBSD has no driver for many cards of the last ten years. For those the
+drivers are Linux's own, as far as their licence allows it (ISC, BSD):
+
+| Image | Chips |
+|---|---|
+| `rtw88` | Realtek Wi-Fi 5: RTL8723DE, 8821CE, 8822BE, 8822CE, 8814AE; USB 8723DU, 8811AU/8821AU, 8812AU, 8814AU, 8811CU/8821CU, 8822BU, 8822CU |
+| `rtw89` | Realtek Wi-Fi 6 and 7: RTL8851BE, 8852AE, 8852BE, 8852BTE, 8852CE, 8922AE; USB 8851BU, 8852AU, 8852BU, 8852CU |
+| `ath9k` | Qualcomm Atheros Wi-Fi 4 that `athn` does not know: AR9462, AR9565, QCA9565 and relatives |
+| `ath10k` | Qualcomm Atheros Wi-Fi 5: QCA6174, QCA9377, QCA988x, QCA9984 |
+| `mt76` | MediaTek MT7603, 7615, 7663, MT76x2, and MT7921/7925 cards that `mwx` does not know |
+
+They run on a layer of our own (`kernel/compat/bsd/linuxwlan`), which is to them
+what Linux's mac80211 is, on top of OpenBSD's net80211. That one still scans, joins
+and does the encryption handshake, so passphrases, WPA3 and roaming are the same
+for every card.
+
+Each family is a file in `/lib/modules/freetnu`, loaded at the start only when
+there is a card for it that no other driver has taken. If one fails, the computer
+goes on without it, and `/proc/driver/failed` says why. `rtw89=off` (or the name
+of another) on the kernel's command line leaves one off for good.
+
+USB adapters that show a CD with their Windows driver first ("driver-free"
+adapters) are told to become network adapters.
+
+Still without a driver: Broadcom BCM4313, 43142, 43224, 43225, 4352 and 4360,
+Realtek RTL8723BE, 8812AE, 8821AE and 8192EE, Marvell's Wi-Fi 5. Their drivers
+exist only under licences that we cannot use here, or need parts that do. A small
+USB adapter is the way out. `wifi hw` names the card and says so.
 
 ### Firmware
 
@@ -129,7 +156,9 @@ that we do not have: `dmesg | grep firmware` names the file, which goes in
 
 The whole path (scan, WPA2, WPA3, a wrong passphrase, DHCP, traffic with aggregated
 frames) runs in every test build on a simulated radio below OpenBSD's
-net80211. **No real wireless card has run these drivers on FreeTNU yet.** If
+net80211, and on one below the layer for Linux's drivers
+(`wlansim=linux`, `linuxwlan/sim`). `tests/qemu/deadwifi.txt` starts every driver
+on cards that answer nonsense: they have to give up without harm. **No real wireless card has run these drivers on FreeTNU yet.** If
 yours does not work, please open an issue with `dmesg` and `lspci -nn`; the
 kernel options for finding out more:
 
@@ -145,6 +174,11 @@ RTL8150, 8152, 8153, 8156 (url, ure), Aquantia (uaq), SMSC and Microchip
 (kue), and by class CDC Ethernet, NCM and RNDIS (cdce, uncm, urndis): most
 phones sharing their connection by USB. An adapter may be plugged in at any
 time: it gets an address by itself (`dhclient -w`, the network service).
+
+An iPhone shares its connection in a way of its own (`ipheth`). With the package
+`usbmuxd` (part of the desktop editions) it asks whether to trust this computer
+when it is plugged in; it has to be unlocked, and *Personal Hotspot* switched on.
+Tried with a simulated phone only.
 
 ## Testing without hardware: the `wlansim` radio
 
