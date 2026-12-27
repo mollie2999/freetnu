@@ -74,6 +74,8 @@ impl Ldisc {
     }
     pub fn flush(&mut self) { self.ready.clear(); self.line.clear(); }
     pub fn available(&self) -> usize { self.ready.len() }
+    /// Would a program that waits for something find it?
+    pub fn waiting(&self) -> bool { !self.ready.is_empty() || self.eof > 0 }
     pub fn has_input(&self) -> bool {
         !self.ready.is_empty() || self.eof > 0 || (self.t.lflag & ICANON == 0 && self.t.cc[VMIN] == 0)
     }

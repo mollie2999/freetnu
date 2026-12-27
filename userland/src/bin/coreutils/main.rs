@@ -19,6 +19,7 @@ mod tar;
 mod find;
 mod misc;
 mod sed;
+mod stty;
 mod text;
 use misc::*;
 use text::*;
@@ -40,7 +41,7 @@ const UTILS: &[(&str, Util)] = &[
     ("reset", |_| { print!("\x1bc"); term::cooked(); 0 }), ("rev", rev), ("rm", files::rm), ("rmdir", files::rmdir), ("seq", seq),
     ("sha256sum", sums), ("sha1sum", sums), ("sha512sum", sums), ("md5sum", sums), ("cksum", cksum), ("od", od),
     ("sed", sed::main), ("awk", awk::main), ("fgrep", grep), ("paste", paste), ("comm", comm), ("fold", fold), ("tac", tac), ("expand", expand), ("unexpand", expand), ("strings", strings), ("split", split),
-    ("timeout", timeout), ("nohup", nohup), ("nologin", |_| { println!("This account is not available."); 1 }), ("nice", nice), ("install", install), ("truncate", truncate), ("mkfifo", mkfifo), ("getconf", getconf), ("sleep", sleep), ("sort", sort), ("stat", extra::stat), ("stty", stty), ("sysctl", sysctl), ("sync", |_| { tnu::sys::sync(); 0 }), ("ktrace", ktrace),
+    ("timeout", timeout), ("nohup", nohup), ("nologin", |_| { println!("This account is not available."); 1 }), ("nice", nice), ("install", install), ("truncate", truncate), ("mkfifo", mkfifo), ("getconf", getconf), ("sleep", sleep), ("sort", sort), ("stat", extra::stat), ("stty", stty::stty), ("sysctl", sysctl), ("sync", |_| { tnu::sys::sync(); 0 }), ("ktrace", ktrace),
     ("tail", tail), ("tar", tar::tar), ("tee", tee), ("test", test), ("[", test), ("top", top), ("touch", files::touch),
     ("tr", tr), ("true", |_| 0), ("tty", |_| { match sys::readlink("/proc/self/fd/0") { Ok(p) if p.starts_with("/dev/") => { println!("{}", if p == "/dev/console" { "/dev/tty1" } else { &p }); 0 } _ => { println!("not a tty"); 1 } } }), ("umount", mount::umount),
     ("uname", uname), ("uniq", uniq), ("uptime", uptime), ("users", whoami), ("watch", watch), ("wc", wc),
@@ -824,27 +825,6 @@ fn kbdmap(a: &[String]) -> i32 {
     let r = t.menu("Keyboard", "Choose your keyboard layout:", &items, start);
     t.end();
     match r { Some(i) => set_keymap(&items[i].0), None => 1 }
-}
-
-fn stty(a: &[String]) -> i32 {
-    match a.get(1).map(|s| s.as_str()) {
-        Some("raw") => term::set_mode(0), Some("sane") | Some("cooked") => term::cooked(),
-        Some("-echo") => term::set_mode(term::get_mode() & !term::MODE_ECHO), Some("echo") => term::set_mode(term::get_mode() | term::MODE_ECHO),
-        // a serial line cannot say how large the terminal at its other end is
-        Some("rows" | "cols" | "columns") => {
-            let (mut c, mut r) = term::size();
-            for w in a[1..].chunks(2) {
-                let n = w.get(1).and_then(|n| n.parse::<u16>().ok()).filter(|n| *n > 0);
-                match (w[0].as_str(), n) { ("rows", Some(n)) => r = n as usize, ("cols" | "columns", Some(n)) => c = n as usize, _ => { eprintln!("usage: stty rows N cols N"); return 1; } }
-            }
-            let ws = [r as u16, c as u16, 0, 0];
-            let e = sys::ioctl(0, 0x5414, ws.as_ptr() as u64);
-            if e < 0 { return err("stty", "cannot set the size", e); }
-        }
-        Some("size") => { let (c, r) = term::size(); println!("{} {}", r, c); }
-        _ => { let m = term::get_mode(); let (c, r) = term::size(); println!("rows {}; columns {}; {}icanon {}echo {}isig", r, c, if m & 1 != 0 { "" } else { "-" }, if m & 2 != 0 { "" } else { "-" }, if m & 4 != 0 { "" } else { "-" }); }
-    }
-    0
 }
 
 fn clear(_: &[String]) -> i32 { print!("\x1b[2J\x1b[H"); 0 }

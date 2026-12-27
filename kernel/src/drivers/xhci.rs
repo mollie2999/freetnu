@@ -2544,6 +2544,8 @@ pub fn control(uid: u32, setup: [u8; 8], data: &mut [u8]) -> Result<usize, i64> 
 }
 
 /// Low, full, high or super speed, as xHCI numbers them.
+/// Bus and number of a device, as the outside knows them.
+pub fn place_of(uid: u32) -> Option<(u8, u8)> { with_uid(uid, |hc, di| Ok((hc.index as u8 + 1, hc.devs[di].slot + 1))).ok() }
 pub fn speed(uid: u32) -> u32 { with_uid(uid, |hc, di| Ok(hc.devs[di].speed)).unwrap_or(0) }
 
 /// Keep transfers going to or from an endpoint.

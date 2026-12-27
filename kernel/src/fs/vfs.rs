@@ -19,7 +19,8 @@ pub const S_IFBLK: u32 = 0o060000;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Device {
     /// virtual terminal tty1..tty6 (0-based)
-    Vt(u8), Console, Null, Zero, Random, Urandom, Kmsg, Fb, Kbd, Full, Tun, Uhid, Uinput, Rfkill, /// /dev/mapper/control (drivers::block::dm)
+    Vt(u8), Console, Null, Zero, Random, Urandom, Kmsg, Fb, Kbd, Full, Tun, Uhid, Uinput, Rfkill, /// USB serial: ttyACM or ttyUSB, and its number
+    TtyUsb(bool, u8), /// /dev/mapper/control (drivers::block::dm)
     DmControl, Blk(u16), BootFile(u8), Input(u8), Ptmx, PtyM(u16), Pts(u16), Dri, Card(u8),
     /// NVIDIA's driver: 255 /dev/nvidiactl, 254 /dev/nvidia-modeset, n /dev/nvidiaN
     Nvidia(u8),

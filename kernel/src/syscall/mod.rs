@@ -301,6 +301,7 @@ pub(super) fn dispatch_inner(tf: &mut TrapFrame) {
     crate::drivers::laptop::poll();
     crate::drivers::xhci::service();
     crate::drivers::xhci::service_usbfs();
+    crate::drivers::ttyusb::service();
     crate::drivers::uvc::service();
     crate::drivers::uaudio::service();
     crate::drivers::firmware::service();

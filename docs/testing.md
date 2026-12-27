@@ -91,6 +91,10 @@ an address for the first 1300 ms, as the firmware of some laptops does.
 `screen=1` (and `ssdt.py ssdt.bin 40 screen`) puts a touch screen beside it on
 the same controller: `tests/qemu/touchscreen.txt`, with a sleep in the middle.
 
+USB serial adapters: `tests/qemu/serial/run.sh ISO` has QEMU's (an FTDI) with an
+echo at its other end; `tests/progs/serial.c` sends 400 KB both ways at once,
+does not read for a while, tries the requests of Linux, and has it pulled out.
+
 Game controllers, pens, touch screens and `/dev/uinput` are checked by
 `tests/progs/inputdev.c` (`tests/qemu/inputdev.txt`), which makes the devices
 itself through `/dev/uhid`. Microsoft's controllers speak a language of their
