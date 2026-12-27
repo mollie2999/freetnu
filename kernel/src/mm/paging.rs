@@ -342,6 +342,7 @@ impl AddressSpace {
             if translate(self.pml4, v).is_none() {
                 let Some(f) = pmm::alloc_zeroed() else { return false };
                 if !map(self.pml4, v, f, flags | U) { pmm::free(f); return false; }
+                crate::cgroup::page();
             } else if let Some(pte) = walk(self.pml4, v, false, true) {
                 // widen permissions if segments share a page
                 if flags & W != 0 { *pte |= W; }
@@ -618,7 +619,11 @@ impl AddressSpace {
     /// not a read-only page, not a page still shared copy-on-write.
     pub fn user_page(&self, v: u64, write: bool) -> Option<u64> {
         if !user_ok(self.pml4, v, write) && !(self.fault(v, write) && user_ok(self.pml4, v, write)) { return None; }
-        translate(self.pml4, v)
+        let e = walk(self.pml4, v, false, false)?.get();
+        let p = e & ADDR | v & 0xfff;
+        // (the memory of a device is there only if somebody mapped it so)
+        if e & (DEV | NOFREE) != 0 && !is_mapped(kernel_pml4(), phys_to_virt(p) as u64) { return None; }
+        Some(p)
     }
 
     /// Copy bytes into this address space (works whether or not it is active).

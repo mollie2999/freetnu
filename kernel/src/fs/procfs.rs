@@ -51,6 +51,7 @@ pub fn init() {
     let _ = vfs::write_file("/proc/sys/user/max_mnt_namespaces", b"15000\n", 0o444);
     let _ = vfs::mkdir_p("/proc/sys/vm", 0o555, 0, 0);
     let _ = vfs::write_file("/proc/sys/vm/overcommit_memory", b"0\n", 0o444);
+    let _ = vfs::write_file("/proc/sys/vm/max_map_count", format!("{}\n", crate::syscall::mem::MOST_MAPS).as_bytes(), 0o444);
     let _ = vfs::create("/proc/sys/vm/drop_caches", Kind::Proc(ProcFile::DropCaches), 0o200, 0, 0);
     let _ = vfs::mkdir_p("/proc/sys/debug", 0o555, 0, 0);
     let _ = vfs::create("/proc/sys/debug/exception-trace", Kind::Proc(ProcFile::FaultTrace), 0o644, 0, 0);

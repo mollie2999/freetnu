@@ -48,6 +48,8 @@ impl Vmas {
 
     fn put(&mut self, m: Vma) { self.map.insert(m.start, m); }
 
+    pub fn len(&self) -> usize { self.map.len() }
+
     /// Add a mapping; the range is free.
     pub fn add(&mut self, m: Vma) {
         let start = m.start;

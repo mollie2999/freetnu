@@ -2,7 +2,7 @@
 //! ABI so that unmodified musl/glibc binaries (Alpine packages, tuxjail)
 //! run; FreeTNU-specific calls live at 500+.
 pub mod fs;
-mod mem;
+pub mod mem;
 mod mount;
 pub mod net;
 pub use net::{admin_of, net_admin};
@@ -68,6 +68,9 @@ pub fn check(ptr: u64, len: usize, write: bool) -> Result<(), i64> {
     }
     Ok(())
 }
+
+/// Is the current program about to end? Long calls look at this now and then.
+pub fn ending() -> bool { proc::with_current(|p| p.kill.is_some() || p.sig.pending & 1 << 8 != 0) }
 
 pub fn uslice<'a>(ptr: u64, len: usize) -> Result<&'a [u8], i64> {
     check(ptr, len, false)?;

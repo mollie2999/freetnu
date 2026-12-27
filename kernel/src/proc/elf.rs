@@ -81,10 +81,16 @@ impl Prog {
             if tail && !space.write(filled, &ZEROES[..(split - filled) as usize]) { return Err(-14); }
             return Ok(());
         }
-        let data = self.bytes(off, filesz)?;
+        if filesz > 0 && off as u64 & 0xfff != vaddr & 0xfff { return Err(ENOEXEC); }
+        // the pages with something of the file in them; the rest, which can be
+        // any size, comes when it is touched
+        let full = if filesz > 0 { (filled + 0xfff) & !0xfff } else { start };
+        if end > full { space.munmap(full, end); }
         // map writable first so we can fill it, then set the final protection
-        if !space.map_user(start, end - start, crate::mm::paging::prot_flags(prot | PROT_WRITE)) { return Err(-12); }
-        if !space.write(vaddr, &data) { return Err(-14); }
+        if !space.map_user(start, full - start, crate::mm::paging::prot_flags(prot | PROT_WRITE)) { return Err(-12); }
+        for at in (0..filesz).step_by(1 << 20) {
+            if !space.write(vaddr + at as u64, &self.bytes(off + at, (filesz - at).min(1 << 20))?) { return Err(-14); }
+        }
         space.add_vma(Vma { start, end, prot, backing: Backing::Anon, name: "elf" });
         if prot & PROT_WRITE == 0 { space.mprotect(start, end, prot); }
         Ok(())
@@ -119,7 +125,7 @@ fn load_segments(space: &AddressSpace, f: &Prog, want_base: u64) -> Result<Loade
     let phoff = u64_at(d, 32) as usize;
     let phent = u16_at(d, 54) as usize;
     let phnum = u16_at(d, 56) as usize;
-    if phent < 56 { return Err(ENOEXEC); }
+    if phent != 56 || phnum > 65536 / 56 { return Err(ENOEXEC); }
     let at = u64_at(d, 24);
     let table = f.bytes(phoff, phent * phnum)?;
     let d = &table[..];
@@ -277,7 +283,7 @@ fn load_segments32(space: &AddressSpace, f: &Prog, want_base: u64) -> Result<Loa
     let phoff = u32_at(d, 28) as usize;
     let phent = u16_at(d, 42) as usize;
     let phnum = u16_at(d, 44) as usize;
-    if phent < 32 { return Err(ENOEXEC); }
+    if phent != 32 || phnum > 65536 / 32 { return Err(ENOEXEC); }
     let at = u32_at(d, 24) as u64;
     let table = f.bytes(phoff, phent * phnum)?;
     let d = &table[..];
