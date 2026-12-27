@@ -174,18 +174,20 @@ pub fn halt_forever() -> ! { loop { cli(); hlt(); } }
 
 /// "ARM Cortex-A76", as far as the number says so.
 pub fn brand_string(buf: &mut [u8; 48]) -> &str {
-    let m = sysreg!(read "midr_el1");
+    let name = name_of(sysreg!(read "midr_el1"));
+    let n = name.len().min(48);
+    buf[..n].copy_from_slice(&name.as_bytes()[..n]);
+    core::str::from_utf8(&buf[..n]).unwrap_or("?")
+}
+fn name_of(m: u64) -> &'static str {
     let (maker, part) = (m >> 24 & 0xff, m >> 4 & 0xfff);
-    let name = match (maker, part) {
+    match (maker, part) {
         (0x41, 0xd03) => "ARM Cortex-A53", (0x41, 0xd05) => "ARM Cortex-A55", (0x41, 0xd07) => "ARM Cortex-A57", (0x41, 0xd08) => "ARM Cortex-A72", (0x41, 0xd09) => "ARM Cortex-A73",
         (0x41, 0xd0a) => "ARM Cortex-A75", (0x41, 0xd0b) => "ARM Cortex-A76", (0x41, 0xd0c) => "ARM Neoverse N1", (0x41, 0xd0d) => "ARM Cortex-A77", (0x41, 0xd40) => "ARM Neoverse V1",
         (0x41, 0xd41) => "ARM Cortex-A78", (0x41, 0xd44) => "ARM Cortex-X1", (0x41, 0xd46) => "ARM Cortex-A510", (0x41, 0xd47) => "ARM Cortex-A710", (0x41, 0xd48) => "ARM Cortex-X2",
         (0x41, 0xd49) => "ARM Neoverse N2", (0x41, 0xd4d) => "ARM Cortex-A715", (0x41, 0xd4e) => "ARM Cortex-X3", (0x41, 0xd4f) => "ARM Neoverse V2",
         (0x51, 0x001) => "Qualcomm Oryon", (0x51, _) => "Qualcomm processor", (0x61, _) => "Apple processor", (0xc0, _) => "Ampere processor", (0, _) => "64-bit ARM processor (emulated)", _ => "64-bit ARM processor",
-    };
-    let n = name.len().min(48);
-    buf[..n].copy_from_slice(&name.as_bytes()[..n]);
-    core::str::from_utf8(&buf[..n]).unwrap_or("?")
+    }
 }
 pub fn vendor(buf: &mut [u8; 12]) -> &str {
     let m = sysreg!(read "midr_el1");
@@ -231,12 +233,60 @@ pub fn enable_features() -> (bool, bool, bool) {
     (true, true, pan)
 }
 
-/// A random number of the hardware, if it has one.
+/// A random number of the hardware, if it has one; or of the firmware or the
+/// host (TRNG_RND64).
 pub fn rdrand() -> Option<u64> {
-    if sysreg!(read "id_aa64isar0_el1") >> 60 & 15 == 0 { return None; }
+    if sysreg!(read "id_aa64isar0_el1") >> 60 & 15 == 0 {
+        static KNOWN: AtomicU64 = AtomicU64::new(0);
+        if KNOWN.load(Ordering::Relaxed) == 0 { KNOWN.store(if super::tables::psci() && firmware(0x8400_0050, 0).0 as i32 >= 0x1_0000 { 2 } else { 1 }, Ordering::Relaxed); }
+        if KNOWN.load(Ordering::Relaxed) == 1 { return None; }
+        let (e, _, _, v) = firmware(0xC400_0053, 64);
+        return (e == 0).then_some(v);
+    }
     let (v, ok): (u64, u64);
     unsafe { asm!("mrs {}, s3_3_c2_c4_0", "cset {}, ne", out(reg) v, out(reg) ok, options(nomem, nostack)); }
     (ok != 0).then_some(v)
+}
+
+/// MIDR_EL1 of every processor: they need not be the same.
+pub static KIND: [AtomicU64; crate::arch::smp::MAX_CPUS] = [const { AtomicU64::new(0) }; crate::arch::smp::MAX_CPUS];
+pub fn note_kind() { KIND[crate::arch::smp::id()].store(sysreg!(read "midr_el1"), Ordering::Relaxed); }
+
+/// /proc/cpuinfo, as Linux writes it for ARM (and the name).
+pub fn describe(s: &mut alloc::string::String) {
+    use core::fmt::Write;
+    const NAMES: [&str; 32] = ["fp", "asimd", "evtstrm", "aes", "pmull", "sha1", "sha2", "crc32", "atomics", "fphp", "asimdhp", "cpuid", "asimdrdm", "jscvt", "fcma", "lrcpc",
+        "dcpop", "sha3", "sm3", "sm4", "asimddp", "sha512", "sve", "asimdfhm", "dit", "uscat", "ilrcpc", "flagm", "ssbs", "sb", "paca", "pacg"];
+    let caps = hwcap().0;
+    let mut f = alloc::string::String::new();
+    for (i, n) in NAMES.iter().enumerate() { if caps >> i & 1 != 0 { if !f.is_empty() { f.push(' '); } f.push_str(n); } }
+    let hz = sysreg!(read "cntfrq_el0");
+    for i in 0..crate::arch::smp::count() {
+        let m = KIND[i].load(Ordering::Relaxed);
+        let _ = writeln!(s, "processor\t: {}\nmodel name\t: {}\nBogoMIPS\t: {}.{:02}\nFeatures\t: {}", i, name_of(m), hz / 500_000, hz / 5000 % 100, f);
+        let _ = writeln!(s, "CPU implementer\t: {:#04x}\nCPU architecture: 8\nCPU variant\t: {:#x}\nCPU part\t: {:#05x}\nCPU revision\t: {}\n", m >> 24 & 0xff, m >> 20 & 15, m >> 4 & 0xfff, m & 15);
+    }
+}
+
+/// A program read a register that says what the processor can do. Those are
+/// the kernel's, but HWCAP_CPUID promises an answer: what programs may use.
+/// (op1, CRn, CRm and op2 of `mrs`; None: not one of them)
+pub fn told(op1: u32, crn: u32, crm: u32, op2: u32) -> Option<u64> {
+    if op1 != 0 || crn != 0 || crm > 7 { return None; }
+    // fields of 4 bits that stay
+    let keep = |v: u64, at: &[u32]| at.iter().fold(0, |r, a| r | v & 15 << a);
+    Some(match (crm, op2) {
+        (0, 0) => sysreg!(read "midr_el1"),
+        (0, 5) => 1 << 31,
+        (0, 6) => sysreg!(read "revidr_el1"),
+        (0, _) => return None,
+        // levels: 64-bit programs only
+        (4, 0) => 0x11 | keep(sysreg!(read "id_aa64pfr0_el1"), &[16, 20, 48]),
+        (5, 0) => 6,
+        (6, 0) => keep(sysreg!(read "id_aa64isar0_el1"), &[4, 8, 12, 16, 20, 28, 32, 36, 40, 44, 48, 52]),
+        (6, 1) => keep(sysreg!(read "id_aa64isar1_el1"), &[0, 12, 16, 20, 36]),
+        _ => 0,
+    })
 }
 
 /// What programs learn of the processor (AT_HWCAP, AT_HWCAP2), as on Linux.
@@ -248,7 +298,7 @@ pub fn hwcap() -> (u64, u64) {
     let (fp, simd) = (f(p0, 16), f(p0, 20));
     put(fp != 15, 0); put(simd != 15, 1); put(true, 2);
     put(f(i0, 4) >= 1, 3); put(f(i0, 4) >= 2, 4); put(f(i0, 8) >= 1, 5); put(f(i0, 12) >= 1, 6); put(f(i0, 16) >= 1, 7); put(f(i0, 20) >= 2, 8);
-    put(fp == 1, 9); put(simd == 1, 10); put(f(i0, 28) >= 1, 12); put(f(i1, 12) >= 1, 13); put(f(i1, 16) >= 1, 14); put(f(i1, 20) >= 1, 15); put(f(i1, 0) >= 1, 16);
+    put(fp == 1, 9); put(simd == 1, 10); put(true, 11); put(f(i0, 28) >= 1, 12); put(f(i1, 12) >= 1, 13); put(f(i1, 16) >= 1, 14); put(f(i1, 20) >= 1, 15); put(f(i1, 0) >= 1, 16);
     put(f(i0, 32) >= 1, 17); put(f(i0, 36) >= 1, 18); put(f(i0, 40) >= 1, 19); put(f(i0, 44) >= 1, 20); put(f(i0, 12) >= 2, 21); put(f(i0, 48) >= 1, 23);
     put(f(i1, 20) >= 2, 26); put(f(i0, 52) >= 1, 27); put(f(i1, 36) >= 1, 29);
     (h, 0)
@@ -284,16 +334,17 @@ pub fn disarm() { sysreg!(write "mdscr_el1", 0); }
 /// that waits ends the sleep though it is masked.
 #[inline] pub fn sti_hlt() { hlt(); sti(); }
 pub fn nap(_: *const u8, _: u32, irqs: bool) { hlt(); if irqs { sti(); } }
-/// The firmware switches the computer off or starts it again (PSCI).
-pub fn psci(function: u32) -> i64 {
-    let r: i64;
-    let hvc = super::tables::psci_by_hvc();
+/// Ask the firmware, or the host of a virtual machine (SMCCC).
+fn firmware(function: u32, arg: u64) -> (i64, u64, u64, u64) {
+    let (r, a, b, c): (i64, u64, u64, u64);
     unsafe {
-        if hvc { asm!("hvc #0", inlateout("x0") function as u64 => r, out("x1") _, out("x2") _, out("x3") _, clobber_abi("C"), options(nostack)); }
-        else { asm!("smc #0", inlateout("x0") function as u64 => r, out("x1") _, out("x2") _, out("x3") _, clobber_abi("C"), options(nostack)); }
+        if super::tables::psci_by_hvc() { asm!("hvc #0", inlateout("x0") function as u64 => r, inlateout("x1") arg => a, out("x2") b, out("x3") c, clobber_abi("C"), options(nostack)); }
+        else { asm!("smc #0", inlateout("x0") function as u64 => r, inlateout("x1") arg => a, out("x2") b, out("x3") c, clobber_abi("C"), options(nostack)); }
     }
-    r
+    (r, a, b, c)
 }
+/// The firmware switches the computer off or starts it again (PSCI).
+pub fn psci(function: u32) -> i64 { firmware(function, 0).0 }
 pub unsafe fn reset() { psci(0x8400_0009); }
 pub fn off() { psci(0x8400_0008); }
 

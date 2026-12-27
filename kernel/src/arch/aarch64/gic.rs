@@ -146,6 +146,7 @@ pub fn init_cpu() {
         wr(g.cpu, 1);
     }
     switch(TIMER.load(Relaxed), true);
+    super::cpu::note_kind();
 }
 
 /// Let interrupt `n` come, or hold it back.

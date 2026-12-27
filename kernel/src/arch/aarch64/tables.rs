@@ -96,5 +96,7 @@ pub fn console() -> bool {
     true
 }
 
+/// Does the firmware answer calls at all? (FADT)
+pub fn psci() -> bool { find(b"FACP").is_some_and(|t| t.len() > 130 && u16at(t, 129) & 1 != 0) }
 /// Is the firmware called with HVC (a virtual machine) or SMC? (FADT)
 pub fn psci_by_hvc() -> bool { find(b"FACP").is_some_and(|t| t.len() > 130 && u16at(t, 129) & 2 != 0) }

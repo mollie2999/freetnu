@@ -14,7 +14,15 @@ pub struct Filter { prog: Vec<Insn>, prev: Option<Arc<Filter>>, depth: u32, /// 
     log: bool, /// SECCOMP_MODE_STRICT
     strict: bool }
 
+#[cfg(target_arch = "x86_64")]
 pub const ARCH_64: u32 = 0xC000_003E;
+#[cfg(target_arch = "aarch64")]
+pub const ARCH_64: u32 = 0xC000_00B7;
+/// read, write, exit and the return from a handler: all of the strict mode
+#[cfg(target_arch = "x86_64")]
+const STRICT: [u32; 4] = [0, 1, 60, 15];
+#[cfg(target_arch = "aarch64")]
+const STRICT: [u32; 4] = [63, 64, 93, 139];
 pub const ARCH_32: u32 = 0x4000_0003;
 /// as many filters on one task (each is run at every call)
 const MAX_DEPTH: u32 = 128;
@@ -105,7 +113,7 @@ pub fn check(nr: u32, arch: u32, ip: u64, args: [u64; 6]) -> Option<i64> {
     let mut at = Some(&f);
     while let Some(x) = at {
         let r = if x.strict {
-            let ok = if arch == ARCH_64 { matches!(nr, 0 | 1 | 15 | 60) } else { matches!(nr, 1 | 3 | 4 | 119 | 173) };
+            let ok = if arch == ARCH_64 { STRICT.contains(&nr) } else { matches!(nr, 1 | 3 | 4 | 119 | 173) };
             if ok { ALLOW } else { KILL_THREAD }
         } else { run(&x.prog, &d) };
         // the strictest wins (as a signed number the smallest), the newest filter first

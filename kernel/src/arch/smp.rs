@@ -756,5 +756,11 @@ fn publish_sysfs() {
         let p = alloc::format!("{}/online", d);
         let _ = vfs::unlink(&p, false);
         let _ = vfs::create(&p, Kind::File(alloc::vec::Vec::from(&b"1\n"[..])), 0o444, 0, 0);
+        #[cfg(target_arch = "aarch64")]
+        {
+            let _ = vfs::mkdir_p(&alloc::format!("{}/regs/identification", d), 0o755, 0, 0);
+            let v = super::cpu::KIND[i].load(core::sync::atomic::Ordering::Relaxed);
+            let _ = vfs::create(&alloc::format!("{}/regs/identification/midr_el1", d), Kind::File(alloc::format!("{:#018x}\n", v).into_bytes()), 0o444, 0, 0);
+        }
     }
 }

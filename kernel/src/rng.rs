@@ -66,7 +66,7 @@ impl State {
         }
         self.absorb64(self as *const _ as u64); // KASLR
         self.seeded = true;
-        crate::klog!("random: ChaCha20 generator seeded ({})", if hw == 8 { "RDRAND, timing" } else { "timing only: this CPU has no RDRAND" });
+        crate::klog!("random: ChaCha20 generator seeded ({})", if hw == 8 { "the processor, timing" } else { "timing: this processor has no generator of its own" });
     }
 
     /// The key of one request.

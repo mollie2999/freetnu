@@ -121,7 +121,7 @@ pub fn init(rsdp_addr: u64) -> Option<(u8, usize)> {
         if let Some((a, b)) = find(b"_S3_") { SLP3_A.store(a, Relaxed); SLP3_B.store(b, Relaxed); }
         let found = find(b"_S5_");
         if let Some((a, b)) = found { SLP_A.store(a, Relaxed); SLP_B.store(b, Relaxed); }
-        if found.is_none() { crate::klog!("ACPI: no \\_S5 package found: poweroff will use EFI or fall back"); }
+        if found.is_none() && cfg!(target_arch = "x86_64") { crate::klog!("ACPI: no \\_S5 package found: poweroff will use EFI or fall back"); }
         enable_power_button();
         Some((rev, n))
     }

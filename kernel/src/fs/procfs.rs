@@ -331,6 +331,9 @@ pub fn generate(p: ProcFile, space: u64) -> Vec<u8> {
             let idle: u64 = (0..crate::arch::smp::count()).map(crate::arch::smp::idle_ticks).sum();
             let _ = writeln!(s, "{}.{:02} {}.{:02}", us / 1_000_000, (us / 10_000) % 100, idle / 1000, idle / 10 % 100);
         }
+        #[cfg(target_arch = "aarch64")]
+        ProcFile::Cpuinfo => crate::arch::cpu::describe(&mut s),
+        #[cfg(target_arch = "x86_64")]
         ProcFile::Cpuinfo => {
             let mut b = [0u8; 48]; let mut v = [0u8; 12];
             let (c1, c7) = (crate::arch::cpu::cpuid(1, 0), crate::arch::cpu::cpuid(7, 0));

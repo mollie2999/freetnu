@@ -211,11 +211,24 @@ fn kind_of(f: &TrapFrame) -> (u64, u64) {
     }
 }
 
+/// `mrs` of a register about the processor, by a program: answered, and on.
+fn told(f: &mut TrapFrame) -> bool {
+    if f.rip & 3 != 0 { return false; }
+    let Some(at) = crate::mm::paging::translate(super::cpu::read_cr3(), f.rip) else { return false };
+    let i = unsafe { (crate::mm::phys_to_virt(at) as *const u32).read_volatile() };
+    if i >> 19 != 0b1101_0101_0011_1 { return false; }
+    let Some(v) = super::cpu::told(i >> 16 & 7, i >> 12 & 15, i >> 8 & 15, i >> 5 & 7) else { return false };
+    match i & 31 { 31 => {} 30 => f.lr = v, 29 => f.rbp = v, n => f.x[n as usize] = v }
+    f.rip += 4;
+    true
+}
+
 #[no_mangle]
 extern "C" fn trap_dispatch(frame: *mut TrapFrame) -> *mut TrapFrame {
     let f = unsafe { &mut *frame };
     match f.vector {
         0 => {
+            if matches!(f.esr >> 26 & 0x3f, 0 | 0x18) && f.from_user() && told(f) { return frame; }
             (f.vector, f.error) = kind_of(f);
             // the first use of a page that was marked as unused
             if f.vector == 14 && matches!(f.esr & 0x3f, 0x08..=0x0b) && f.far < crate::mm::paging::USER_TOP {
