@@ -480,6 +480,38 @@ impl<'a> Way<'a> {
     }
 }
 
+/// Through `base` and then `path` by the names alone: its text, if there is no
+/// link on the way, nothing is missing and `search` allows it all.
+/// Most paths are like this, and this writes nothing down for each name; what
+/// is wrong with the others, `Way` finds out.
+fn plain(base: &str, path: &str, search: Search) -> Option<String> {
+    let mut s = String::with_capacity(base.len() + path.len() + 2);
+    // the directories above, as many as ".." can still lead back to
+    let ups = path.split('/').filter(|c| *c == "..").count();
+    let mut above: Vec<Arc<Node>> = Vec::new();
+    let mut cur = root();
+    for (part, search) in [(base, None), (path, search)] {
+        for c in part.split('/').filter(|c| !c.is_empty() && *c != ".") {
+            if search.is_some_and(|f| !f(&cur)) { return None; }
+            if c == ".." {
+                if !cur.is_dir() { return None; }
+                if let Some(up) = above.pop() { cur = up; s.truncate(s.rfind('/')?); }
+                continue;
+            }
+            let next = child(&cur, c)?;
+            if matches!(next.inner.lock().kind, Kind::Symlink(_)) { return None; }
+            let dir = core::mem::replace(&mut cur, next);
+            if ups > 0 {
+                if above.len() > 2 * ups { above.drain(..above.len() - ups); }
+                above.push(dir);
+            }
+            s.push('/');
+            s.push_str(c);
+        }
+    }
+    Some(s)
+}
+
 /// `path` below `base` like `normalize`, but ".." after a symbolic link to a
 /// directory is the parent of that directory, not the place of the link. And
 /// how much of the text (in bytes) needs no more asking for permission: `base`,
@@ -490,7 +522,18 @@ pub fn physical(base: &str, path: &str, search: Search) -> Result<(String, usize
     let mut last = None;
     let mut at = 0;
     for c in path.split('/') { at += c.len(); if c == ".." { last = Some(at); } at += 1; }
-    let Some(last) = last else { return Ok((normalize(base, path), len(&normalize("/", base)))) };
+    let Some(last) = last else {
+        let s = normalize(base, path);
+        // (the working directory is nearly always written as `normalize` would)
+        let known = if s.starts_with(base) && matches!(s.as_bytes().get(base.len()), None | Some(b'/')) { base.len() } else { len(&normalize("/", base)) };
+        return Ok((s, known));
+    };
+    if let Some(mut s) = plain(base, &path[..last], search) {
+        let known = s.len();
+        for c in path[last..].split('/').filter(|c| !c.is_empty() && *c != ".") { s.push('/'); s.push_str(c); }
+        if s.is_empty() { s.push('/'); }
+        return Ok((s, known));
+    }
     let mut way = Way::new(None);
     // the names as they were given, and which of them are links
     let mut text: Vec<(String, bool)> = Vec::new();
@@ -524,6 +567,7 @@ pub fn physical(base: &str, path: &str, search: Search) -> Result<(String, usize
 /// `path` (absolute) with every symbolic link resolved; as it is if it leads
 /// nowhere.
 pub fn real(path: &str) -> String {
+    if let Some(s) = plain("", path, None) { return if s.is_empty() { String::from("/") } else { s }; }
     let mut w = Way::new(None);
     match w.go(path, true) { Ok(None) => w.text(), _ => String::from(path) }
 }
@@ -544,19 +588,31 @@ pub fn lookup(abs: &str, follow: bool) -> Result<Arc<Node>, i64> { lookup_as(abs
 /// every directory in which a name is looked for (see `physical`).
 pub fn lookup_as(abs: &str, follow: bool, from: usize, search: Search) -> Result<Arc<Node>, i64> {
     let mut cur = root();
-    let mut pos = 0;
+    // what is left to go: of `abs`, or of a link's text and what follows it
+    let (mut text, mut pos, mut links) = (alloc::borrow::Cow::Borrowed(abs), 0, 0);
+    let mut proc = false;
     loop {
-        let at = pos + abs[pos..].len() - abs[pos..].trim_start_matches('/').len();
-        if at == abs.len() { return Ok(cur); }
-        let c = abs[at..].split('/').next().unwrap_or("");
-        if pos >= from && search.is_some_and(|f| !f(&cur)) { return Err(if cur.is_dir() { -13 } else { -20 }); }
+        let at = text.len() - text[pos..].trim_start_matches('/').len();
+        if at == text.len() { return Ok(cur); }
+        let c = text[at..].split('/').next().unwrap_or("");
+        let ask = links > 0 || pos >= from;
+        if ask && search.is_some_and(|f| !f(&cur)) { return Err(if cur.is_dir() { -13 } else { -20 }); }
         pos = at + c.len();
         let next = match child(&cur, c) { Some(n) => n, None => return Err(if cur.is_dir() { -2 } else { -20 }) };
-        let link = matches!(next.inner.lock().kind, Kind::Symlink(_));
-        if link && (follow || !abs[pos..].trim_start_matches('/').is_empty()) { break; }
-        cur = next;
+        proc |= proc_space(cur.ino).is_some();
+        let rest = &text[pos..];
+        let to = match &next.inner.lock().kind { Kind::Symlink(t) if follow || !rest.trim_start_matches('/').is_empty() => Some(t.clone()), _ => None };
+        let Some(mut to) = to else { cur = next; continue };
+        // the way back is needed for "..", and to know whose a link in /proc is
+        if !ask || proc || to.split('/').any(|c| c == "." || c == "..") { break; }
+        links += 1;
+        if links > MAX_LINKS { return Err(-40); } // ELOOP
+        if to.is_empty() { return Err(-2); }
+        if to.starts_with('/') { cur = root(); }
+        to.push_str(rest);
+        (text, pos) = (alloc::borrow::Cow::Owned(to), 0);
     }
-    // most paths have no link: only now is it worth writing down the way
+    // most paths need no more than that: only now is the way written down
     let (had, rest) = abs.split_at(from.min(abs.len()));
     let mut w = Way::new(None);
     if w.go(had, true)?.is_some() { return Err(-2); }
