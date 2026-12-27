@@ -41,8 +41,39 @@ FreeTNU's own network stack as Ethernet frames, so IPv4/IPv6, DHCP, SLAAC and
 sockets work on `wlan0` as on a cable. Every wireless interface is `wlanN`.
 
 Supported: open networks, WPA2-Personal and WPA3-Personal (CCMP), with
-protected management frames. Not yet: networks of companies and universities
-that ask for a user name (802.1X/EAP), OWE. Refused: WEP, and WPA1/TKIP.
+protected management frames, and networks of companies and universities that ask
+for a user name (802.1X/EAP, with CCMP; not the 192-bit mode of WPA3).
+Not yet: OWE. Refused: WEP, and WPA1/TKIP.
+
+### Networks that ask for a user name (802.1X)
+
+What the station says to the server of the company (PEAP, TTLS, TLS, with
+certificates) is the work of `wpa_supplicant`, the program that Linux has for
+it, unchanged. The kernel shows it `nl80211`, the interface of Linux's wireless
+cards (`kernel/src/net/nl80211.rs`), as a card that does everything else itself:
+
+1. `wpa_supplicant` asks for scans and says which network (`CONNECT`, with an
+   802.1X key management); OpenBSD's net80211 associates.
+2. Frames of EAP pass between the program's packet socket and the access point
+   (`ieee80211_input.c` hands up those that are not keys).
+3. The key that comes out goes to the kernel (`SET_PMK`), which does the
+   four-way handshake, and does it again when the access point wants new keys.
+
+A station that is put out is not let in again by the kernel here: the program
+decides, because servers lock accounts after a few wrong passwords.
+
+`wifi connect NAME --identity WHO` writes the configuration (every value in
+hexadecimal), starts `wpa_supplicant` and watches what it says. Without a
+certificate of the company (`--ca`), the first attempt sends no password: it
+only learns the certificate of the server, which is shown, kept in
+`/etc/wlan.conf`, and from then on the only one that is accepted.
+
+`iw` works as well: `iw list`, `iw dev`, `iw dev wlan0 link`, `scan`,
+`station dump`. So do `wpa_supplicant` and `wpa_cli` by hand, also with
+passphrases (WPA2; WPA3 where the card has it). Older ways
+(`wext`, access points, monitor mode, raw frames) are not there.
+
+Test: `tests/eap/` (an access point in the kernel, hostapd as the RADIUS server).
 
 ### WPA3
 

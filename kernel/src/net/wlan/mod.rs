@@ -50,8 +50,12 @@ pub trait Station {
     fn state(&self) -> Seen;
     /// Networks in range.
     fn nodes(&self) -> Vec<Bss>;
-    /// `pass`: as it was typed, for WPA3 (none: only the key is known).
-    fn join(&mut self, ssid: &str, psk: Option<&[u8; 32]>, pass: Option<&str>);
+    /// `pass`: as it was typed, for WPA3 (none: only the key is known). `eap`:
+    /// a network with 802.1X, whose key `set_pmk` brings later.
+    fn join(&mut self, ssid: &str, psk: Option<&[u8; 32]>, pass: Option<&str>, eap: bool);
+    fn set_pmk(&mut self, bssid: &[u8; 6], pmk: &[u8; 32]);
+    /// The channels it may use: MHz, and whether it only listens there.
+    fn channels(&self) -> Vec<(u16, bool)>;
     fn leave(&mut self);
     /// Counters that are not zero, for `wifi status`.
     fn counters(&self) -> String;
@@ -60,7 +64,7 @@ pub trait Station {
 }
 
 /// What a `Station` says of itself; `refused` as in `Vap`.
-pub struct Seen { pub state: State, pub bss: Option<Bss>, pub akm: Akm, pub refused: u32, /* its card can do WPA3 */ pub wpa3: bool }
+pub struct Seen { pub state: State, pub bss: Option<Bss>, pub akm: Akm, pub refused: u32, /* its card can do WPA3 */ pub wpa3: bool, /* scans that came to their end */ pub scans: u32, /* times it was let in somewhere */ pub assocs: u32 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum State { Init, Scan, Auth, Assoc, Handshake, Run }
@@ -70,7 +74,7 @@ impl Bss {
 }
 
 #[derive(Clone)]
-pub struct Bss { pub bssid: [u8; 6], pub ssid: String, pub channel: u8, pub rssi: i8, /* WPA2 or WPA3 with a passphrase */ pub rsn: bool, /* "WPA", "WPA2-EAP"...: protected in a way that cannot be joined */ pub other: &'static str, pub privacy: bool, pub seen: u64, pub beacon_int: u16, pub sec: Rsn, /* the elements RSN and RSNX as they came */ pub ie: Vec<u8>, pub rsnx: Vec<u8> }
+pub struct Bss { pub bssid: [u8; 6], pub ssid: String, pub channel: u8, pub rssi: i8, /* WPA2 or WPA3 with a passphrase */ pub rsn: bool, /* "WPA", "WPA2-EAP"...: protected in a way that cannot be joined */ pub other: &'static str, pub privacy: bool, pub seen: u64, pub beacon_int: u16, /* MHz, 0: as the channel says */ pub freq: u16, /* the capability field */ pub cap: u16, pub sec: Rsn, /* the elements RSN and RSNX as they came */ pub ie: Vec<u8>, pub rsnx: Vec<u8> }
 
 /// What the RSN element of a network offers.
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -94,15 +98,15 @@ impl Rsn {
 
 /// How this station proves who it is.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Akm { Open, Psk, Psk256, Sae }
+pub enum Akm { Open, Psk, Psk256, Sae, /* 802.1X: a user name, or a certificate */ Eap, Eap256 }
 
 impl Akm {
     /// The version in the key frames: which MIC they carry.
-    pub(crate) fn version(self) -> u16 { match self { Akm::Sae => 0, Akm::Psk256 => 3, _ => 2 } }
+    pub(crate) fn version(self) -> u16 { match self { Akm::Sae => 0, Akm::Psk256 | Akm::Eap256 => 3, _ => 2 } }
     pub(crate) fn mic(self, kck: &[u8], m: &[u8]) -> [u8; 16] {
         if self.version() == 2 { crypto::hmac_sha1(kck, &[m])[..16].try_into().unwrap() } else { crypto::cmac(kck[..16].try_into().unwrap(), &[m]) }
     }
-    pub(crate) fn name(self) -> &'static str { match self { Akm::Open => "open", Akm::Psk | Akm::Psk256 => "WPA2", Akm::Sae => "WPA3" } }
+    pub(crate) fn name(self) -> &'static str { match self { Akm::Open => "open", Akm::Psk | Akm::Psk256 => "WPA2", Akm::Sae => "WPA3", Akm::Eap | Akm::Eap256 => "WPA2-EAP" } }
 }
 
 pub struct Vap {
@@ -154,6 +158,14 @@ pub struct Vap {
     pub old: bool,
     /// of a `Station`, as text
     pub counters: String,
+    /// `join` was for a network with 802.1X
+    pub eap: bool,
+    /// scans that came to their end
+    pub scans: u32,
+    /// times it was let in somewhere
+    pub assocs: u32,
+    /// what programs know through nl80211
+    pub nl: super::nl80211::Seen,
 }
 
 /// Why received data frames were kept or dropped (shown by `wifi status`).
@@ -163,7 +175,7 @@ pub struct RxStats { pub data: u64, pub ok: u64, pub no_key: u64, pub keyid: u64
 impl Vap {
     pub fn new() -> Vap {
         Vap { state: State::Init, ssid: String::new(), psk: None, bss: None, scan: Vec::new(), scan_ch: 0, scan_next: 0, timeout: 0, tries: 0,
-            seq: 0, aid: 0, anonce: [0; 32], snonce: [0; 32], prev_snonce: [0; 32], ptk: None, gtk: None, pn: 1, replay: 0, rx_pn: [0; 17], rx_gpn: 0, rx: RxStats::default(), rssi: -100, want_scan: false, pass: None, akm: Akm::Open, sae: None, no_sae: false, own_ie: Vec::new(), mfp: false, igtk: None, rx_ipn: 0, rx_mpn: 0, query: None, refused: 0, old: false, counters: String::new() }
+            seq: 0, aid: 0, anonce: [0; 32], snonce: [0; 32], prev_snonce: [0; 32], ptk: None, gtk: None, pn: 1, replay: 0, rx_pn: [0; 17], rx_gpn: 0, rx: RxStats::default(), rssi: -100, want_scan: false, pass: None, akm: Akm::Open, sae: None, no_sae: false, own_ie: Vec::new(), mfp: false, igtk: None, rx_ipn: 0, rx_mpn: 0, query: None, refused: 0, old: false, counters: String::new(), eap: false, scans: 0, assocs: 0, nl: Default::default() }
     }
     fn pmk(&self) -> Option<[u8; 32]> { if self.akm == Akm::Sae { self.sae.as_ref().filter(|s| s.has_keys()).map(|s| s.pmk()) } else { self.psk } }
     /// Back to looking for the network.
@@ -375,10 +387,15 @@ fn send_query(i: &mut Ifnet) {
 }
 
 /// User request: join `ssid`, optionally with a passphrase.
-pub fn join(n: &mut NetState, idx: u32, ssid: &str, pass: Option<&str>) -> i64 {
+pub fn join(n: &mut NetState, idx: u32, ssid: &str, pass: Option<&str>) -> i64 { join_with(n, idx, ssid, pass, None, false) }
+
+/// ... or with the key itself, or (`eap`) without one: wpa_supplicant finds it
+/// out with the network, and brings it by `set_pmk`.
+pub fn join_with(n: &mut NetState, idx: u32, ssid: &str, pass: Option<&str>, key: Option<[u8; 32]>, eap: bool) -> i64 {
     let Some(i) = n.ifp_mut(idx) else { return -19 };
     if i.wlan.is_none() { return -95; }
     let own = i.driver.station().is_some();
+    if eap && !own { return -95; }
     if !own && i.wlan.as_ref().unwrap().state == State::Run { send_deauth(i); }
     if let Some(w) = i.driver.wlan() { w.leave_bss(); }
     let psk = pass.map(|p| {
@@ -387,15 +404,22 @@ pub fn join(n: &mut NetState, idx: u32, ssid: &str, pass: Option<&str>) -> i64 {
             for j in 0..32 { k[j] = u8::from_str_radix(&p[j * 2..j * 2 + 2], 16).unwrap_or(0); }
         } else { crypto::pbkdf2_sha1(p.as_bytes(), ssid.as_bytes(), 4096, &mut k); }
         k
-    });
-    if let Some(s) = i.driver.station() { s.join(ssid, psk.as_ref(), pass.filter(|p| p.len() < 64)); }
+    }).or(key);
+    if let Some(s) = i.driver.station() { s.join(ssid, psk.as_ref(), pass.filter(|p| p.len() < 64), eap); }
     let v = i.wlan.as_mut().unwrap();
     v.ssid = String::from(ssid);
     v.psk = psk; v.pass = pass.map(String::from); v.no_sae = false;
-    v.bss = None; v.tries = 0; v.refused = 0;
+    v.bss = None; v.tries = 0; v.refused = 0; v.eap = eap; v.nl.joined(false);
     v.restart(0);
     if own { link_change(n, idx, false); }
     0
+}
+
+/// The key of 802.1X with the access point `bssid`.
+pub fn set_pmk(n: &mut NetState, idx: u32, bssid: &[u8; 6], pmk: &[u8; 32]) -> i64 {
+    let Some(i) = n.ifp_mut(idx) else { return -19 };
+    if !i.wlan.as_ref().is_some_and(|v| v.eap) { return -22; }
+    match i.driver.station() { Some(s) => { s.set_pmk(bssid, pmk); 0 } None => -95 }
 }
 
 pub fn scan(n: &mut NetState, idx: u32) -> i64 {
@@ -412,7 +436,7 @@ pub fn disconnect(n: &mut NetState, idx: u32) {
     let Some(i) = n.ifp_mut(idx) else { return };
     if let Some(s) = i.driver.station() { s.leave(); } else if i.wlan.as_ref().map(|v| v.state == State::Run).unwrap_or(false) { send_deauth(i); }
     if let Some(w) = i.driver.wlan() { w.leave_bss(); }
-    if let Some(v) = i.wlan.as_mut() { v.restart(0); v.state = State::Init; v.bss = None; v.pass = None; v.ssid.clear(); }
+    if let Some(v) = i.wlan.as_mut() { v.restart(0); v.state = State::Init; v.bss = None; v.pass = None; v.psk = None; v.eap = false; v.nl.joined(false); v.ssid.clear(); }
 }
 
 /// 10 Hz state machine driver: scanning dwell, auth/assoc timeouts.
@@ -425,11 +449,11 @@ pub fn periodic(n: &mut NetState) {
         if i.wlan.is_none() { continue; }
         if let Some(s) = i.driver.station() {
             // mirror the driver's own station; the list of networks once a second
-            let Seen { state, bss, akm, refused, wpa3 } = s.state();
+            let Seen { state, bss, akm, refused, wpa3, scans, assocs } = s.state();
             let v = i.wlan.as_mut().unwrap();
-            let nodes = if now >= v.scan_next { v.scan_next = now + 1000; Some((s.nodes(), s.counters())) } else { None };
+            let nodes = if now >= v.scan_next || scans != v.scans { v.scan_next = now + 1000; Some((s.nodes(), s.counters())) } else { None };
             if (state == State::Run) != (v.state == State::Run) { changed.push((i.index, state == State::Run)); }
-            v.state = state; v.akm = akm; v.refused = refused; v.old = !wpa3;
+            v.state = state; v.akm = akm; v.refused = refused; v.old = !wpa3; v.scans = scans; v.assocs = assocs;
             if let Some(b) = &bss { v.rssi = b.rssi; }
             v.bss = bss;
             let nodes = nodes.map(|(l, c)| { v.counters = c; l });
@@ -473,6 +497,7 @@ pub fn periodic(n: &mut NetState) {
                     send_probe(i, &ssid);
                 } else {
                     // scan done: choose the strongest matching BSS
+                    v.scans = v.scans.wrapping_add(1);
                     v.scan.retain(|b| now.saturating_sub(b.seen) < 60_000);
                     let best = v.scan.iter().filter(|b| !v.ssid.is_empty() && b.ssid == v.ssid).max_by_key(|b| b.rssi).cloned();
                     match best {
@@ -522,7 +547,7 @@ pub fn periodic(n: &mut NetState) {
 fn parse_bss(body: &[u8], bssid: [u8; 6], rssi: i8, now: u64) -> Option<Bss> {
     if body.len() < 12 { return None; }
     let cap = u16::from_le_bytes([body[10], body[11]]);
-    let mut b = Bss { bssid, ssid: String::new(), channel: 0, rssi, rsn: false, other: "", privacy: cap & 0x10 != 0, seen: now, beacon_int: u16::from_le_bytes([body[8], body[9]]), sec: Rsn::default(), ie: Vec::new(), rsnx: Vec::new() };
+    let mut b = Bss { bssid, ssid: String::new(), channel: 0, rssi, rsn: false, other: "", privacy: cap & 0x10 != 0, seen: now, beacon_int: u16::from_le_bytes([body[8], body[9]]), freq: 0, cap, sec: Rsn::default(), ie: Vec::new(), rsnx: Vec::new() };
     for (id, d) in ies(&body[12..]) {
         match id {
             0 => b.ssid = String::from_utf8_lossy(d).into_owned(),
@@ -937,7 +962,7 @@ pub fn status(n: &NetState, idx: u32) -> String {
     let _ = writeln!(s, "state: {:?}", v.state);
     if v.refused != 0 && v.state != State::Run { let _ = writeln!(s, "refused: {}", v.refused); }
     if v.old { let _ = writeln!(s, "wpa3: not with this driver"); }
-    if let Some(b) = &v.bss { let _ = writeln!(s, "ssid: {}\nbssid: {}\nchannel: {}\nsecurity: {}\nsignal: {} dBm", b.ssid, super::addr::fmt_mac(&b.bssid), b.channel, if b.rsn { match v.akm { Akm::Sae => "WPA3-SAE (CCMP)", Akm::Psk256 => "WPA2-PSK-SHA256 (CCMP)", _ => "WPA2-PSK (CCMP)" } } else if b.privacy { "WEP (unsupported)" } else { "open" }, v.rssi); }
+    if let Some(b) = &v.bss { let _ = writeln!(s, "ssid: {}\nbssid: {}\nchannel: {}\nsecurity: {}\nsignal: {} dBm", b.ssid, super::addr::fmt_mac(&b.bssid), b.channel, if v.akm == Akm::Eap { "WPA2-EAP (CCMP)" } else if v.akm == Akm::Eap256 { "WPA2-EAP-SHA256 (CCMP)" } else if b.rsn { match v.akm { Akm::Sae => "WPA3-SAE (CCMP)", Akm::Psk256 => "WPA2-PSK-SHA256 (CCMP)", _ => "WPA2-PSK (CCMP)" } } else if b.privacy { "WEP (unsupported)" } else { "open" }, v.rssi); }
     let r = &v.rx;
     if r.data != 0 { let _ = writeln!(s, "rx: {} data frames, {} delivered; dropped: {} no key, {} wrong key id, {} decrypt failed, {} replayed, {} unencrypted, {} not LLC; {} A-MSDU",
         r.data, r.ok, r.no_key, r.keyid, r.decrypt, r.replay, r.clear, r.llc, r.amsdu); }

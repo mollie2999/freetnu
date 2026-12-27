@@ -10,6 +10,8 @@ packages=pipewire wireplumber pipewire-pulse pipewire-alsa plasma-pa alsa-utils
 packages=bluedevil pipewire-spa-bluez bt-firmware sof-firmware
 # an iPhone asks whether this computer is trusted before it shares its network
 packages=usbmuxd
+# Wi-Fi of companies and universities, where one signs in with a name (eduroam)
+packages=wpa_supplicant
 # the GPU: firmware for the kernel's drivers, Vulkan and video for Intel and AMD
 packages=i915-firmware xe-firmware radeon-firmware amdgpu-firmware mesa-vulkan-intel mesa-vulkan-ati mesa-va-gallium intel-media-driver
 # in this order: the buses first, the login screen last

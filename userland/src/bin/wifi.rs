@@ -4,6 +4,9 @@
 //!   wifi scan                    list networks in range
 //!   wifi connect <ssid> [pass]   join a network (asks for the passphrase if
 //!                                needed), get an address with DHCP, save it
+//!   wifi connect <ssid> --identity <name>
+//!                                the network of a company or a university
+//!                                (802.1X, eduroam): wpa_supplicant does it
 //!   wifi disconnect              leave the current network
 //!   wifi saved | forget <ssid>   saved networks (/etc/wlan.conf, mode 0600)
 //!   wifi auto [on|off]           join the best saved network (used at boot)
@@ -53,8 +56,24 @@ fn main() -> i32 {
         "scan" if rest.first().map(|s| s.as_str()) == Some("--raw") => scan_raw(&dev),
         "scan" => scan(&dev, legacy),
         "connect" | "join" => {
-            let w: Vec<&String> = rest.iter().filter(|x| *x != "--no-save").collect();
             let save = !rest.iter().any(|x| x == "--no-save");
+            let mut w: Vec<&String> = rest.iter().filter(|x| *x != "--no-save").collect();
+            let mut eap = String::new();
+            for k in EAP_KEYS {
+                while let Some(p) = w.iter().position(|x| x.strip_prefix("--") == Some(k)) {
+                    if p + 1 >= w.len() { eprintln!("wifi: --{} needs a value", k); return 2; }
+                    let v = w.remove(p + 1);
+                    w.remove(p);
+                    eap = with_field(&eap, k, v);
+                }
+            }
+            if !eap.is_empty() {
+                let Some(ssid) = w.first() else { eprintln!("usage: wifi connect <ssid> --identity <name> [...]"); return 2 };
+                let given = match w.get(1) { Some(o) if *o == "--stdin" => tnu::io::read_line_stdin().map(|l| l.trim_end_matches(['\n', '\r']).to_string()), p => p.map(|p| p.to_string()) };
+                if let Some(p) = given { eap = with_field(&eap, "password", &p); }
+                if field(&eap, "identity").is_empty() { eprintln!("wifi: who are you there? --identity <name>"); return 2; }
+                return connect(&dev, ssid, Some(eap.as_str()), save, !legacy);
+            }
             match (w.first().copied(), w.get(1).copied()) {
                 // for other programs: the command line of a process is no place for a secret
                 (Some(ssid), Some(o)) if o == "--stdin" => { let pass = tnu::io::read_line_stdin().unwrap_or_default(); connect(&dev, ssid, Some(pass.as_str()), save, !legacy) }
@@ -62,7 +81,7 @@ fn main() -> i32 {
                 (None, _) => { eprintln!("usage: wifi connect <ssid> [passphrase | --stdin] [--no-save]"); 2 }
             }
         },
-        "disconnect" | "leave" | "down" => { let r = net::text_ioctl(SIOCSWLANLEAVE, &dev, &[]); drop_addr(&dev); report(r.map(|_| ()), "disconnected") }
+        "disconnect" | "leave" | "down" => { stop_supplicant(&dev); let r = net::text_ioctl(SIOCSWLANLEAVE, &dev, &[]); drop_addr(&dev); report(r.map(|_| ()), "disconnected") }
         "saved" | "list" => saved(),
         "forget" => match rest.first() { Some(s) => forget(s), None => { eprintln!("usage: wifi forget <ssid>"); 2 } },
         "auto" => match rest.first().map(|s| s.as_str()) {
@@ -82,6 +101,10 @@ fn help() {
     println!("  status                      current connection (default)");
     println!("  scan                        networks in range");
     println!("  connect <ssid> [pass]       join (asks for the passphrase if needed), DHCP, save");
+    println!("  connect <ssid> --identity <name> [--password <p>] [--anonymous <name>]");
+    println!("          [--method peap|ttls|tls|pwd] [--phase2 mschapv2|pap|gtc] [--ca <file>|system|none]");
+    println!("          [--domain <name>] [--cert <file> --key <file> [--key-password <p>]]");
+    println!("                              a company's or university's network (802.1X, eduroam)");
     println!("  disconnect                  leave the network");
     println!("  saved | forget <ssid>       saved networks");
     println!("  auto [on|off]               join the best saved network / enable at boot");
@@ -331,6 +354,14 @@ fn connect_locked(dev: &str, ssid: &str, pass: Option<&str>, save: bool, dhcp: b
         match sec.as_deref() {
             None => { eprintln!("wifi: '{}' is not in range (try 'wifi scan')", ssid); return 1; }
             Some("open") => {}
+            Some(s) if s.contains("EAP") => {
+                if !tnu::io::is_tty(0) { eprintln!("wifi: '{}' asks who you are: wifi connect '{}' --identity <name> --stdin", ssid, ssid); return 1; }
+                print!("User name for '{}': ", ssid);
+                tnu::io::flush();
+                let name = tnu::io::read_line_stdin().unwrap_or_default();
+                if name.trim().is_empty() { eprintln!("wifi: '{}' needs a user name", ssid); return 1; }
+                pass = Some(with_field("", "identity", name.trim()));
+            }
             Some("WEP") => { eprintln!("wifi: '{}' uses WEP, which is insecure and not supported", ssid); return 1; }
             Some(_) => {
                 pass = if tnu::io::is_tty(0) {
@@ -343,7 +374,16 @@ fn connect_locked(dev: &str, ssid: &str, pass: Option<&str>, save: bool, dhcp: b
             }
         }
     }
-    let pass = pass.unwrap_or_default();
+    let mut pass = pass.unwrap_or_default();
+    if pass.starts_with(EAP) {
+        if field(&pass, "password").is_empty() && field(&pass, "key").is_empty() {
+            let p = if tnu::io::is_tty(0) { read_secret(&format!("Password of '{}': ", field(&pass, "identity"))) } else { None };
+            let Some(p) = p.filter(|p| !p.is_empty()) else { eprintln!("wifi: '{}' needs a password", ssid); return 1 };
+            pass = with_field(&pass, "password", &p);
+        }
+        return connect_eap(dev, ssid, pass, save, dhcp);
+    }
+    stop_supplicant(dev);
     if let Ok(s) = get(dev) {
         let mut l = s.scan.iter().filter(|n| n.ssid == ssid).peekable();
         if !s.wpa3.is_empty() && l.peek().is_some() && l.all(|n| n.sec == "WPA3") {
@@ -395,8 +435,12 @@ fn connect_locked(dev: &str, ssid: &str, pass: Option<&str>, save: bool, dhcp: b
         let _ = net::text_ioctl(SIOCSWLANLEAVE, dev, &[]);
         return 1;
     }
+    joined(dev, ssid, &pass, save, dhcp)
+}
+
+fn joined(dev: &str, ssid: &str, pass: &str, save: bool, dhcp: bool) -> i32 {
     println!("\x1b[32mConnected\x1b[0m to '{}'.", ssid);
-    if save { save_network(ssid, &pass); }
+    if save { save_network(ssid, pass); }
     if dhcp {
         let r = process::run(&["/sbin/dhclient", "-b", dev]);
         if r != 0 { eprintln!("wifi: DHCP failed; configure an address with: ifconfig {} <addr>/<prefix>", dev); return 1; }
@@ -406,6 +450,135 @@ fn connect_locked(dev: &str, ssid: &str, pass: Option<&str>, save: bool, dhcp: b
 
 fn drop_addr(dev: &str) {
     if let Some(a) = net::ifinfo(dev).and_then(|i| i.addr).filter(|a| *a != [0; 4]) { let _ = net::del_addr(dev, a); }
+}
+
+// ---------------------------------------------------------------- networks that ask who you are (802.1X)
+
+/// What is kept of such a network where others have their passphrase:
+/// `eap:<TAB>key=value<TAB>...` (a passphrase has no tab in it).
+const EAP: &str = "eap:\t";
+const EAP_KEYS: [&str; 11] = ["identity", "password", "anonymous", "method", "phase2", "ca", "domain", "cert", "key", "key-password", "pin"];
+
+fn field<'a>(e: &'a str, k: &str) -> &'a str {
+    e.strip_prefix(EAP).unwrap_or("").split('\t').filter_map(|f| f.split_once('=')).find(|f| f.0 == k).map_or("", |f| f.1)
+}
+
+fn with_field(e: &str, k: &str, v: &str) -> String {
+    let mut f: Vec<String> = e.strip_prefix(EAP).unwrap_or("").split('\t').filter(|f| !f.is_empty() && f.split_once('=').is_none_or(|f| f.0 != k)).map(String::from).collect();
+    f.push(format!("{}={}", k, v.replace(['\t', '\n', '\r'], " ")));
+    format!("{}{}", EAP, f.join("\t"))
+}
+
+/// The configuration for wpa_supplicant; every value in hexadecimal, so that
+/// nothing in it can be taken for something else.
+fn supplicant_conf(ssid: &str, e: &str, probe: bool) -> String {
+    let hex = |s: &str| s.bytes().map(|b| format!("{:02x}", b)).collect::<String>();
+    let mut c = format!("ctrl_interface=/run/wpa_supplicant\nnetwork={{\n\tssid={}\n\tscan_ssid=1\n\tkey_mgmt=WPA-EAP WPA-EAP-SHA256\n", hex(ssid));
+    let mut put = |k: &str, v: &str| if !v.is_empty() { c.push_str(&format!("\t{}={}\n", k, hex(v))); };
+    for (k, name) in [("identity", "identity"), ("anonymous", "anonymous_identity"), ("password", "password"), ("domain", "domain_suffix_match"), ("cert", "client_cert"), ("key", "private_key"), ("key-password", "private_key_passwd")] { put(name, field(e, k)); }
+    match field(e, "ca") {
+        "none" => {}
+        "system" => put("ca_cert", "/etc/ssl/certs/ca-certificates.crt"),
+        "" => put("ca_cert", &if probe { String::from("probe://") } else { format!("hash://server/sha256/{}", field(e, "pin")) }),
+        f => put("ca_cert", f),
+    }
+    let inner = field(e, "phase2").to_ascii_uppercase();
+    let method = match field(e, "method") { "" if !field(e, "cert").is_empty() => String::from("TLS"), "" => String::from("PEAP TTLS"), m => m.to_ascii_uppercase() };
+    if method != "TLS" && method != "PWD" { put("phase2", &format!("auth={}", if inner.is_empty() { "MSCHAPV2" } else { &inner })); }
+    // (words of its own: no value of somebody else's gets here unchecked)
+    c.push_str(&format!("\teap={}\n}}\n", method.chars().filter(|c| c.is_ascii_alphanumeric() || *c == ' ').collect::<String>()));
+    c
+}
+
+fn supplicant_pid(dev: &str) -> Option<i32> {
+    let pid = fs::read_to_string(&format!("/run/wifi-{}.pid", dev)).ok()?.trim().parse::<i32>().ok().filter(|p| *p > 1)?;
+    fs::read_to_string(&format!("/proc/{}/comm", pid)).is_ok_and(|c| c.trim() == "wpa_supplicant").then_some(pid)
+}
+
+/// The wpa_supplicant of an earlier `wifi connect`, if one is there.
+fn stop_supplicant(dev: &str) {
+    if let Some(pid) = supplicant_pid(dev) {
+        sys::kill(pid, 15);
+        for _ in 0..30 { if supplicant_pid(dev).is_none() { break; } sys::sleep_ms(100); }
+        if supplicant_pid(dev).is_some() { sys::kill(pid, 9); sys::sleep_ms(100); }
+    }
+    for f in ["pid", "conf", "log"] { sys::unlink(&format!("/run/wifi-{}.{}", dev, f)); }
+}
+
+fn start_supplicant(dev: &str, conf: &str) -> Result<(), String> {
+    let Some(path) = process::find_in_path("wpa_supplicant") else { return Err(String::from("networks that ask for a user name need the package wpa_supplicant (sudo tpkg install wpa_supplicant)")) };
+    stop_supplicant(dev);
+    let (file, log) = (format!("/run/wifi-{}.conf", dev), format!("/run/wifi-{}.log", dev));
+    fs::write_mode(&file, conf.as_bytes(), 0o600).map_err(|e| format!("{}: {}", file, sys::strerror(e)))?;
+    let _ = net::set_flags(dev, 1, 0);
+    tnu::io::flush();
+    let pid = sys::fork();
+    if pid < 0 { return Err(String::from(sys::strerror(pid))); }
+    if pid == 0 {
+        // on its own from here: it stays as long as the network
+        sys::setsid();
+        let (null, out) = (sys::open("/dev/null", sys::O_RDWR, 0), sys::open(&log, sys::O_WRONLY | sys::O_CREAT | sys::O_APPEND, 0o600));
+        if null >= 0 { sys::dup2(null as i32, 0); }
+        if out >= 0 { sys::dup2(out as i32, 1); sys::dup2(out as i32, 2); }
+        sys::execve(&path, &["wpa_supplicant", "-D", "nl80211", "-i", dev, "-c", &file], &[String::from("PATH=/usr/sbin:/sbin:/usr/bin:/bin")]);
+        sys::exit(127);
+    }
+    let _ = fs::write_mode(&format!("/run/wifi-{}.pid", dev), format!("{}\n", pid).as_bytes(), 0o600);
+    Ok(())
+}
+
+fn connect_eap(dev: &str, ssid: &str, mut e: String, save: bool, dhcp: bool) -> i32 {
+    drop_addr(dev);
+    // the certificate that was accepted once counts also for another name
+    if field(&e, "ca").is_empty() && field(&e, "pin").is_empty() {
+        if let Some((_, old)) = saved_networks().into_iter().find(|(k, p)| k == ssid && !field(p, "pin").is_empty()) { e = with_field(&e, "pin", field(&old, "pin")); }
+    }
+    let probe = field(&e, "ca").is_empty() && field(&e, "pin").is_empty();
+    if let Err(why) = start_supplicant(dev, &supplicant_conf(ssid, &e, probe)) { eprintln!("wifi: {}", why); return 1; }
+    print!("Connecting to '{}'", ssid);
+    tnu::io::flush();
+    let log = format!("/run/wifi-{}.log", dev);
+    let mut probing = probe;
+    let mut why = String::from("no answer from the network");
+    for _ in 0..150 {
+        sys::sleep_ms(300);
+        print!("."); tnu::io::flush();
+        let t = fs::read_to_string(&log).unwrap_or_default();
+        let said = |w: &str| t.lines().rfind(|l| l.contains(w)).map(String::from);
+        if probing {
+            // it showed its certificate and nothing has been told to it yet
+            if let Some(l) = said("CTRL-EVENT-EAP-PEER-CERT depth=0 ") {
+                let hash = l.split("hash=").nth(1).and_then(|h| h.split_whitespace().next()).unwrap_or("").to_string();
+                let name = l.split("subject='").nth(1).and_then(|n| n.split('\'').next()).unwrap_or("?").to_string();
+                stop_supplicant(dev);
+                if hash.len() != 64 { why = String::from("the network shows no certificate that can be checked"); break; }
+                println!("\nThe server of '{}' is {}\n  certificate (SHA-256) {}", ssid, name, hash);
+                if tnu::io::is_tty(0) {
+                    print!("Send your password to it? From now on only this certificate is accepted. [y/N] ");
+                    tnu::io::flush();
+                    if !tnu::io::read_line_stdin().is_some_and(|l| matches!(l.trim(), "y" | "Y" | "yes")) { let _ = net::text_ioctl(SIOCSWLANLEAVE, dev, &[]); return 1; }
+                }
+                e = with_field(&e, "pin", &hash);
+                probing = false;
+                if let Err(w) = start_supplicant(dev, &supplicant_conf(ssid, &e, false)) { why = w; break; }
+                continue;
+            }
+        } else {
+            if said("CTRL-EVENT-CONNECTED").is_some() && get(dev).is_ok_and(|s| connected(&s)) { println!(); return joined(dev, ssid, &e, save, dhcp); }
+            if said("CTRL-EVENT-EAP-TLS-CERT-ERROR").is_some() {
+                why = String::from(if field(&e, "ca").is_empty() { "the server shows another certificate than the first time: ask who runs the network; 'wifi forget' accepts a new one" } else { "the certificate of the server is not the one that is asked for" });
+                break;
+            }
+            if said("CTRL-EVENT-EAP-FAILURE").is_some() { why = String::from("wrong user name or password"); break; }
+        }
+        if said("Failed to initialize driver").or(said("Failed to read or parse")).or(said("nl80211: ")).is_some_and(|_| supplicant_pid(dev).is_none()) { why = String::from("wpa_supplicant did not start"); break; }
+        if said("CTRL-EVENT-NETWORK-NOT-FOUND").is_some() { why = String::from("network not found"); }
+    }
+    println!();
+    eprintln!("wifi: could not connect to '{}' ({})", ssid, why);
+    stop_supplicant(dev);
+    let _ = net::text_ioctl(SIOCSWLANLEAVE, dev, &[]);
+    1
 }
 
 // ---------------------------------------------------------------- saved networks
@@ -444,7 +617,7 @@ fn saved() -> i32 {
     let n = saved_networks();
     if n.is_empty() { println!("No saved networks."); return 0; }
     println!("Saved networks (autoconnect {}):", if auto_enabled() { "on" } else { "off" });
-    for (k, p) in n { println!("  {:<32} {}", k, if p.is_empty() { "open" } else { "passphrase" }); }
+    for (k, p) in n { println!("  {:<32} {}", k, if p.is_empty() { String::from("open") } else if p.starts_with(EAP) { format!("as {}", field(&p, "identity")) } else { String::from("passphrase") }); }
     0
 }
 
@@ -526,7 +699,7 @@ fn menu(dev: &str) -> i32 {
         match l {
             "q" | "" => return 0,
             "r" => continue,
-            "d" => { let _ = net::text_ioctl(SIOCSWLANLEAVE, dev, &[]); println!("Disconnected."); }
+            "d" => { stop_supplicant(dev); let _ = net::text_ioctl(SIOCSWLANLEAVE, dev, &[]); println!("Disconnected."); }
             "h" => {
                 print!("SSID: "); tnu::io::flush();
                 let Some(ssid) = tnu::io::read_line_stdin() else { return 0 };
@@ -545,6 +718,7 @@ fn radio(dev: &str, what: Option<&str>) -> i32 {
     match what {
         Some("on") => { let r = net::set_flags(dev, 1, 0); report(if r < 0 { Err(r) } else { Ok(()) }, "radio on") }
         Some("off") => {
+            stop_supplicant(dev);
             let _ = net::text_ioctl(SIOCSWLANLEAVE, dev, &[]);
             let r = net::set_flags(dev, 0, 1);
             report(if r < 0 { Err(r) } else { Ok(()) }, "radio off")

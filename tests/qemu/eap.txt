@@ -1,0 +1,47 @@
+# A network that asks for a user name (docs/wifi.md, 802.1X), with
+# wpa_supplicant, iw and hostapd as they are. The image: tests/eap/disk.py,
+# kernel options `wlansim wlaneap`, no network card:
+#   QS_PORT=4860 tests/qemu/run.sh build/test/eap.iso tests/qemu/eap.txt -nic none
+WAIT login:
+SEND root\n
+WAIT assword
+SEND freetnu\n
+WAIT #
+SEND hostapd /opt/eap/hostapd.conf >/tmp/hostapd.log 2>&1 & sleep 1; eapap ap0 127.0.0.1 1812 testing >/tmp/ap.log 2>&1 & sleep 1\n
+SEND there() { ping -c 2 192.168.$1.1 | grep -q " 0% packet loss" && echo "$2: o""k"; }; no() { grep -q "$1" /tmp/w && echo "$2: o""k"; cat /tmp/w; }\n
+SEND iw dev wlan0 scan | grep -c "SSID: FreeTNU-" | grep -q 5 && echo "iw scan: o""k"\n
+WAIT iw scan: ok
+SEND wifi connect FreeTNU-EAP\n
+WAIT User name
+SEND alice\n
+WAIT Password of
+SEND wonder-land\n
+WAIT [y/N]
+SEND y\n
+WAIT bound to
+SEND there 81 peap; iw dev wlan0 link | grep -q "SSID: FreeTNU-EAP" && echo "iw link: o""k"\n
+WAIT peap: ok
+WAIT iw link: ok
+SEND wifi disconnect; wifi auto -q; there 81 again; pidof wpa_supplicant | wc -w | grep -q 1 && echo "one process: o""k"\n
+WAIT again: ok
+WAIT one process: ok
+SEND a=$(grep -c refused /tmp/ap.log); printf 'wrong\\n' | wifi connect FreeTNU-EAP --identity alice --stdin --no-save >/tmp/w 2>&1; no "wrong user name or password" wrong; sleep 4; [ $(($(grep -c refused /tmp/ap.log) - a)) = 1 ] && echo "asked once: o""k"\n
+WAIT wrong: ok
+WAIT asked once: ok
+SEND sed -i 's/pin=..../pin=0000/' /etc/wlan.conf; wifi connect FreeTNU-EAP >/tmp/w 2>&1; no "another certificate" pin\n
+WAIT pin: ok
+SEND C="--ca /opt/eap/ca.pem --no-save"; wifi connect FreeTNU-EAP --identity client.freetnu.test --cert /opt/eap/client.pem --key /opt/eap/client.key --domain freetnu.test $C; there 81 tls\n
+WAIT tls: ok
+SEND wifi connect FreeTNU-EAP --identity alice --password wonder-land --method ttls --phase2 pap $C; there 81 ttls\n
+WAIT ttls: ok
+SEND wifi connect FreeTNU-EAP --identity alice --password wonder-land --domain other.test $C >/tmp/w 2>&1; no "not the one that is asked for" domain\n
+WAIT domain: ok
+SEND wifi connect FreeTNU-WPA2 freetnu-wifi; there 77 wpa2; pidof wpa_supplicant || echo "gone: o""k"; wifi disconnect; sleep 1\n
+WAIT wpa2: ok
+WAIT gone: ok
+SEND wpa_supplicant -B -D nl80211 -i wlan0 -c /opt/eap/psk.conf; sleep 12; there 77 supplicant; wpa_cli status | grep wpa_state; killall wpa_supplicant; sleep 2; iw dev wlan0 link; ls /sys/class/ieee80211\n
+WAIT supplicant: ok
+WAIT COMPLETED
+WAIT Not connected
+SEND poweroff\n
+SLEEP 2

@@ -270,7 +270,8 @@ there the whole machine stands still, whatever the kernel does.
   `ktrace off` stops it. Read the result with `dmesg`.
 - `wlansim` on the kernel command line (boot menu: "WiFi test radio") gives
   `wlan0` with simulated open, WPA2 and WPA3 access points; see `docs/wifi.md`
-  and `tests/qemu/wifi.txt`.
+  and `tests/qemu/wifi.txt`. With `wlaneap` too there is an access point that asks for a user name:
+  `tests/eap/disk.py` makes the server for it, `tests/qemu/eap.txt` is the test.
 - `/proc/wlandevs`, `/proc/partitions`, `/proc/rootimage`, `/proc/pci` show
   what the drivers found.
 
