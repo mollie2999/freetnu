@@ -1,6 +1,10 @@
 //! CMOS real time clock -> UNIX time.
 use crate::arch::cpu::{inb, outb};
-use core::sync::atomic::{AtomicU64, AtomicU8, Ordering::Relaxed};
+use core::sync::atomic::{AtomicI64, AtomicU64, AtomicU8, Ordering::Relaxed};
+
+/// How far the clock is ahead of UTC, in seconds: Windows keeps it in local
+/// time (`time::zone`).
+pub static AHEAD: AtomicI64 = AtomicI64::new(0);
 
 fn read(reg: u8) -> u8 { unsafe { outb(0x70, reg); inb(0x71) } }
 fn updating() -> bool { read(0x0A) & 0x80 != 0 }
@@ -24,7 +28,8 @@ pub fn unix_time() -> u64 {
     }
     if b & 0x02 == 0 && h & 0x80 != 0 { h = ((h & 0x7F) + 12) % 24; }
     let year = 2000 + y as i64;
-    days_from_civil(year, mo as i64, d as i64) as u64 * 86400 + h as u64 * 3600 + m as u64 * 60 + s as u64
+    let t = days_from_civil(year, mo as i64, d as i64) * 86400 + h as i64 * 3600 + m as i64 * 60 + s as i64;
+    (t - AHEAD.load(Relaxed)).max(0) as u64
 }
 
 /// The CMOS register with the alarm's day of the month (FADT; 0: none).
@@ -45,12 +50,13 @@ pub fn set_alarm(t: u64) -> bool {
     let now = unix_time();
     if t <= now || t - now >= if day_reg == 0 { 86400 } else { 28 * 86400 } { return false; }
     let enc = |v: u8| if b & 0x04 == 0 { (v / 10) << 4 | v % 10 } else { v };
-    let (secs, h24) = (t % 86400, (t % 86400 / 3600) as u8);
+    let there = t.saturating_add_signed(AHEAD.load(Relaxed));
+    let (secs, h24) = (there % 86400, (there % 86400 / 3600) as u8);
     let h = if b & 0x02 != 0 { enc(h24) } else { enc(if h24 % 12 == 0 { 12 } else { h24 % 12 }) | if h24 >= 12 { 0x80 } else { 0 } };
     unsafe {
         for (r, v) in [(1, enc((secs % 60) as u8)), (3, enc((secs / 60 % 60) as u8)), (5, h)] { outb(0x70, r); outb(0x71, v); }
         if day_reg != 0 {
-            let d = enc(civil_from_days((t / 86400) as i64).2 as u8);
+            let d = enc(civil_from_days((there / 86400) as i64).2 as u8);
             let old = read(day_reg);
             outb(0x70, day_reg); outb(0x71, old & 0xC0 | d);
         }
@@ -62,6 +68,7 @@ pub fn set_alarm(t: u64) -> bool {
 
 /// Write UNIX time (UTC) to the CMOS clock, in the format it already uses.
 pub fn set_unix_time(t: u64) {
+    let t = t.saturating_add_signed(AHEAD.load(Relaxed));
     let days = (t / 86400) as i64;
     let secs = t % 86400;
     let (y, mo, d) = civil_from_days(days);

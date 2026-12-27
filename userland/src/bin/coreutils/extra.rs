@@ -804,7 +804,27 @@ pub fn logger(a: &[String]) -> i32 {
     st
 }
 
-pub fn hwclock(_: &[String]) -> i32 { println!("{}", stamp(time::now(), 0)); 0 }
+/// hwclock: the kernel sets the hardware clock whenever its own is set; what
+/// can be told here is whether it is in UTC or in local time.
+pub fn hwclock(a: &[String]) -> i32 {
+    let (mut keep, mut tell) = (None, false);
+    for x in &a[1..] { match x.as_str() {
+        "-r" | "--show" | "--get" | "-v" | "--verbose" | "--noadjfile" => {}
+        "-l" | "--localtime" => keep = Some("LOCAL"),
+        "-u" | "--utc" => keep = Some("UTC"),
+        "-w" | "--systohc" | "-s" | "--hctosys" | "--systz" => tell = true,
+        _ => { eprintln!("usage: hwclock [-r | -w | -s | --systz] [-l | -u]"); return 1 }
+    } }
+    if let (Some(k), true) = (keep, tell) {
+        let old = fs::read_to_string("/etc/adjtime").unwrap_or_default();
+        let l: Vec<&str> = old.lines().collect();
+        if let Err(e) = fs::write("/etc/adjtime", format!("{}\n{}\n{}\n", l.first().unwrap_or(&"0.0 0 0.0"), l.get(1).unwrap_or(&"0"), k).as_bytes()) { eprintln!("hwclock: /etc/adjtime: {}", sys::strerror(e)); return 1; }
+    }
+    if !tell { println!("{}", stamp(time::now(), 0)); return 0; }
+    let e = time::tell_clock(false);
+    if e < 0 { eprintln!("hwclock: {}", sys::strerror(e)); return 1; }
+    0
+}
 pub fn chvt(a: &[String]) -> i32 { let Some(n) = a.get(1).and_then(|x| x.parse::<u64>().ok()) else { eprintln!("usage: chvt number"); return 1 }; let f = sys::open("/dev/tty0", sys::O_RDWR, 0); let r = if f < 0 { f } else { sys::ioctl(f as i32, 0x5606, n) }; if r < 0 { err("chvt", &a[1], r) } else { 0 } }
 pub fn locale(a: &[String]) -> i32 {
     if a.get(1).is_some_and(|x| x == "-a") { println!("C\nC.UTF-8\nPOSIX"); return 0; }

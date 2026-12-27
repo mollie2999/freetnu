@@ -218,9 +218,15 @@ fn find_esp() -> Option<(String, u64, u64, u64)> {
     let dev = format!("/dev/{}", disk);
     let fd = sys::open(&dev, sys::O_RDONLY, 0);
     if fd < 0 { return None; }
-    let parts = diskfmt::gpt_partitions(fd as i32, ss).ok();
+    // another system on this disk has one too: ours is the one in fstab, or
+    // the one with the name the installer gives it and our kernel on it
+    let tab = fs::read_to_string("/etc/fstab").unwrap_or_default();
+    let ours = tab.lines().map(|l| l.split_whitespace().collect::<Vec<_>>()).find(|w| w.len() > 1 && w[1] == "/boot/efi").and_then(|w| w[0].strip_prefix("PARTUUID=").map(|u| u.trim_matches('"').to_string()));
+    let mut l = diskfmt::gpt_partitions(fd as i32, ss).unwrap_or_default();
+    if let Some(u) = ours { l.retain(|p| p.3.eq_ignore_ascii_case(&u)); } else { l.retain(|p| p.0 == "ESP"); }
+    if l.len() > 1 { l.retain(|p| diskfmt::read_fat32(fd as i32, p.1 * ss).is_ok_and(|t| t.get("boot/freetnu").is_some())); }
     sys::close(fd as i32);
-    let (_, start, len) = parts?.into_iter().find(|(n, _, _)| n == "ESP")?;
+    let (_, start, len, _) = l.into_iter().next()?;
     Some((dev, ss, start, len))
 }
 

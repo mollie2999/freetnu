@@ -1,18 +1,64 @@
 .\" FreeTNU manual page. BSD 2-Clause license, see LICENSE in the source tree.
-.Dd December 23, 2026
+.Dd December 27, 2026
 .Dt HWCLOCK 8
 .Os
 .Sh NAME
 .Nm hwclock
-.Nd show the time of the hardware clock
+.Nd the hardware clock: show the time, keep it in UTC or in local time
 .Sh SYNOPSIS
 .Nm
+.Op Fl r
+.Nm
+.Fl w | s | -systz
+.Op Fl l | u
 .Sh DESCRIPTION
-Prints the time.
-The kernel keeps the hardware clock and its own in step, so there is nothing
-to set here: use
-.Xr date 1 .
+The kernel reads the hardware clock at the start, and sets it whenever its own
+clock is set.
+Without options, or with
+.Fl r ,
+.Nm
+prints the time.
+.Pp
+The hardware clock is in UTC.
+Windows keeps it in local time: on a computer that has both systems, one of
+them shows the wrong hour after the other was used, until it asks a time
+server.
+FreeTNU can keep it in local time too:
+.Pp
+.Dl hwclock -w -l
+.Pp
+The options are:
+.Bl -tag -width "-w, --systohc"
+.It Fl r , -show
+Print the time.
+.It Fl w , -systohc
+Set the hardware clock from the time of the system.
+.It Fl s , -hctosys , Fl -systz
+The same here: the two do not differ.
+Used after the time zone was changed by other means than
+.Xr tzsetup 8 .
+.It Fl l , -localtime
+Together with one of the above: the hardware clock is in local time from now
+on.
+This is remembered in
+.Pa /etc/adjtime .
+.It Fl u , -utc
+The same for UTC.
+.El
+.Sh FILES
+.Bl -tag -width /etc/adjtime
+.It Pa /etc/adjtime
+The third line is
+.Ql LOCAL
+or
+.Ql UTC .
+.El
 .Sh EXIT STATUS
 .Ex -std
 .Sh SEE ALSO
-.Xr date 1
+.Xr date 1 ,
+.Xr tzsetup 8
+.Sh BUGS
+When summer time begins or ends while the computer is off, the hour is wrong
+at the next start, until a time server was asked or Windows has corrected the
+clock.

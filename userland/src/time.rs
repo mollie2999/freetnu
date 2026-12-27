@@ -294,6 +294,16 @@ pub fn set_zone(root: &str, zone: &str) -> Result<(), i64> {
     Ok(())
 }
 
+/// Is the hardware clock in local time, as Windows keeps it? (/etc/adjtime)
+pub fn clock_is_local() -> bool { crate::fs::read_to_string("/etc/adjtime").is_ok_and(|t| t.lines().nth(2).is_some_and(|l| l.trim() == "LOCAL")) }
+/// Tell the kernel how the hardware clock is kept. `start`: the time it has is
+/// what it read there, and nobody has corrected it yet.
+pub fn tell_clock(start: bool) -> i64 {
+    let t = now() as i64;
+    let ahead = if !clock_is_local() { 0 } else if start { t - from_local(t) } else { zone_at(t).0 };
+    crate::sys::clock_ahead((ahead / 60) as i32)
+}
+
 // ---------------------------------------------------------------- date and time in words
 
 pub const WDAYS_LONG: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];

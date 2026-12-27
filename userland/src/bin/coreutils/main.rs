@@ -513,7 +513,7 @@ fn who(_: &[String]) -> i32 { println!("{:<10} tty0         {}", users::name_of(
 fn tzsetup(a: &[String]) -> i32 {
     let set = |z: &str| -> i32 {
         match time::set_zone("", z) {
-            Ok(()) => { println!("Time zone set to {} ({})", z, time::format_date(time::now())); 0 }
+            Ok(()) => { if time::clock_is_local() { time::tell_clock(false); } println!("Time zone set to {} ({})", z, time::format_date(time::now())); 0 }
             Err(-2) => { eprintln!("tzsetup: {}: no such zone in {}", z, time::ZONEINFO); 1 }
             Err(e) => { eprintln!("tzsetup: {}", sys::strerror(e)); 1 }
         }
