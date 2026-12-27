@@ -1,4 +1,4 @@
-# CI smoke test: boot the ISO, log in, check the base system and the OTA setup.
+# CI smoke test: boot the ISO, log in, check the base system and the OTA setup, write to a FAT disk (/dev/vda).
 WAIT login:
 SEND root\n
 WAIT assword:
@@ -10,3 +10,6 @@ SEND tnu-update status\n
 WAIT Keys:
 SEND ls /usr/bin/wifi /usr/bin/mail /usr/sbin/tnu-update && echo SMOKE-""OK\n
 WAIT SMOKE-OK
+# (0.5.17 stood still at the fsync: every installer does one on the EFI partition)
+SEND mkdir -p /b && mount -t vfat /dev/vda /b && dd if=/dev/urandom of=/b/f bs=1M count=20 conv=fsync && echo x >> /b/f && md5sum /b/f > /tmp/a && umount /b && mount -t vfat /dev/vda /b && md5sum -c /tmp/a && umount /b && echo FAT-""OK\n
+WAIT FAT-OK
