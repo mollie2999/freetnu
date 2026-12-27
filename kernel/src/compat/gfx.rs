@@ -19,6 +19,7 @@
 //! list; the list is worked through at the end of close(2), before the next
 //! open, and by the kernel's work queue for everything else.
 use crate::drivers::gfxsysfs::{self, Parent};
+use super::payers::{charge, program};
 use crate::fs::devfile::{self, DevFile};
 use crate::fs::file::{FileKind, POLLIN, O_CLOEXEC, O_NONBLOCK, O_RDWR};
 use crate::fs::vfs::{self, Device, Kind, Node};
@@ -27,7 +28,6 @@ use crate::mm::devmap::{self, Cache, DevPager, Entered, Fault};
 use crate::mm::paging::{self, AddressSpace, Backing, Vma};
 use crate::mm::{contig, kva, pmm};
 use crate::syscall::{put_bytes, uslice};
-use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -202,56 +202,10 @@ extern "C" fn memory(total: *mut usize, free: *mut usize) {
 }
 extern "C" fn set_page_fill(f: extern "C" fn(u64)) { kva::set_page_fill(f); }
 
-// ------------------------------------------------------------ who asks, and who pays
+// ------------------------------------------------------------ who asks
 
-/// The pages of a buffer are in no program's tables as its own and may be
-/// mapped nowhere. They count for the program that made the buffer: when
-/// memory runs out, in its control group, and against a limit.
-struct Payer { pages: i64, /** the simple display driver's: ordinary shared memory */ dumb: i64, group: Option<Arc<crate::cgroup::Data>> }
-static PAYERS: Mutex<BTreeMap<u64, Payer>> = Mutex::new(BTreeMap::new());
-
-/// A number no other program gets (ids come back).
-fn number(tgid: u32, start_ms: u64) -> u64 { start_ms << 22 | tgid as u64 }
-
-/// The running program; 0 for a thread of the kernel.
-pub extern "C" fn program() -> u64 {
-    let procs = crate::proc::PROCS.lock();
-    procs.get(&crate::proc::current_pid()).filter(|p| p.space.is_some()).and_then(|p| procs.get(&p.tgid)).map_or(0, |p| number(p.tgid, p.start_ms))
-}
-
-/// `n` pages more (or less) for buffers of `program`. False: that is too much
-/// for one program, three quarters of all memory.
-pub fn charge(program: u64, n: i64) -> bool {
-    if program == 0 || n == 0 { return true; }
-    let most = pmm::stats().0 as i64 / 4 * 3;
-    let mut all = PAYERS.lock();
-    if n > 0 && all.get(&program).map_or(0, |p| p.pages) + n > most { return false; }
-    let p = all.entry(program).or_insert_with(|| Payer { pages: 0, dumb: 0, group: crate::cgroup::data() });
-    let n = n.max(-p.pages);
-    p.pages += n;
-    if let Some(g) = &p.group { g.add(false, n); }
-    if p.pages == 0 && p.dumb == 0 { all.remove(&program); }
-    true
-}
-/// The same for buffers of drivers/drm.rs, which are in the control group's
-/// account as shared memory and must stay below `most`.
-pub fn dumb(program: u64, n: i64, most: i64) -> bool {
-    if program == 0 || n == 0 { return true; }
-    let mut all = PAYERS.lock();
-    if n > 0 && all.get(&program).map_or(0, |p| p.dumb) + n > most { return false; }
-    let p = all.entry(program).or_insert_with(|| Payer { pages: 0, dumb: 0, group: crate::cgroup::data() });
-    p.dumb = (p.dumb + n).max(0);
-    if p.pages == 0 && p.dumb == 0 { all.remove(&program); }
-    true
-}
 extern "C" fn breathe_c() { crate::arch::smp::breathe(); }
 extern "C" fn charge_c(program: u64, n: i64) -> c_int { charge(program, n) as c_int }
-
-/// Pages of buffers this program made, besides the `mapped` pages it has in its
-/// address space (proc::kill_largest_of; PROCS is locked).
-pub fn held(tgid: u32, start_ms: u64, mapped: u64) -> u64 {
-    PAYERS.lock().get(&number(tgid, start_ms)).map_or(0, |p| p.pages as u64 + (p.dumb as u64).saturating_sub(mapped))
-}
 
 /// A driver asks whether the program that makes the request may do it. What
 /// the kernel does by itself (a card that starts, a thread of a driver) may.

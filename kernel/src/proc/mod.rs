@@ -1348,7 +1348,7 @@ pub fn kill_largest_of(groups: Option<&[bool]>) -> Option<bool> {
     let mut procs = PROCS.lock();
     let victim = procs.iter().filter(|(pid, p)| **pid == p.tgid && p.tgid > 1 && !matches!(p.state, State::Zombie(_)))
         .filter(|(_, p)| p.oom_adj != -1000 && p.kill.is_none() && groups.is_none_or(|g| g.get(p.cgroup as usize) == Some(&true)))
-        .filter_map(|(pid, p)| p.space.as_ref().map(|s| { let (r, away) = s.pages(); let r = r + away + crate::compat::gfx::held(*pid, p.start_ms, r); (r as i64 + p.oom_adj as i64 * total / 1000, r, *pid, s.clone(), p.name.clone()) })).max_by_key(|v| v.0);
+        .filter_map(|(pid, p)| p.space.as_ref().map(|s| { let (r, away) = s.pages(); let r = r + away + crate::compat::payers::held(*pid, p.start_ms, r); (r as i64 + p.oom_adj as i64 * total / 1000, r, *pid, s.clone(), p.name.clone()) })).max_by_key(|v| v.0);
     let (_, pages, pid, space, name) = victim?;
     crate::klog!("\x1b[31mOut of memory{}: killed {} (process {}, {} MiB)\x1b[0m", if groups.is_some() { " in a control group" } else { "" }, name, pid, pages / 256);
     *last = Some((Arc::downgrade(&space), now + 5000));

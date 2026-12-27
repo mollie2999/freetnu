@@ -18,7 +18,7 @@
 //! program's memory touched (that may sleep), and nothing copied to the screen.
 use crate::arch::pit::uptime_us;
 use crate::arch::smp;
-use crate::compat::gfx;
+use crate::compat::payers;
 use crate::fs::devfile::{self, DevFile};
 use crate::fs::file::{POLLIN, POLLOUT};
 use crate::fs::vfs::Node;
@@ -135,7 +135,7 @@ static MADE: Mutex<Vec<(Weak<ShmObj>, u64, u64)>> = Mutex::new(Vec::new());
 
 /// Buffers nobody has any more no longer count for the program that made them.
 fn settle() {
-    MADE.lock().retain(|(o, who, pages)| { let there = o.strong_count() != 0; if !there { gfx::dumb(*who, -(*pages as i64), 0); } there });
+    MADE.lock().retain(|(o, who, pages)| { let there = o.strong_count() != 0; if !there { payers::dumb(*who, -(*pages as i64), 0); } there });
 }
 /// The program has let go of `obj`. If nobody else has it, its pages are given
 /// back a few at a time, a screen has thousands: the others get their turn in
@@ -401,7 +401,7 @@ pub fn repaint() {
 
 /// open(2) of /dev/dri/card0. The first one is the master, as on Linux.
 pub fn open(node: &Arc<Node>, flags: u32) -> i64 {
-    let c = Arc::new(Card { node: node.clone(), opener: gfx::program(), my: Mutex::new(Mine::default()) });
+    let c = Arc::new(Card { node: node.clone(), opener: payers::program(), my: Mutex::new(Mine::default()) });
     let first = { let mut s = SCREEN.lock(); let first = s.master == 0; if first { s.master = c.key(); } first };
     c.my.lock().was_master = first;
     devfile::install(c, flags)
@@ -486,7 +486,7 @@ impl Card {
 
     /// SET_MASTER and DROP_MASTER are for the administrator, and for a program
     /// that opened the card itself and was its master before.
-    fn may_be_master(&self) -> bool { self.my.lock().was_master && self.opener != 0 && self.opener == gfx::program() || crate::proc::cred::capable(21) }
+    fn may_be_master(&self) -> bool { self.my.lock().was_master && self.opener != 0 && self.opener == payers::program() || crate::proc::cred::capable(21) }
 
     /// Framebuffer `id` for this file: its own, or the one on the screen.
     fn fb(&self, id: u32) -> Option<Arc<Fb>> {
@@ -576,8 +576,8 @@ impl Card {
         let pages = size.div_ceil(PAGE_SIZE);
         settle();
         // one program gets a quarter of the memory for pictures at most
-        let who = gfx::program();
-        if !gfx::dumb(who, pages as i64, pmm::stats().0 as i64 / 4) { return -12; }
+        let who = payers::program();
+        if !payers::dumb(who, pages as i64, pmm::stats().0 as i64 / 4) { return -12; }
         let obj = Arc::new(ShmObj::new(size));
         MADE.lock().push((Arc::downgrade(&obj), who, pages));
         let handle = match self.new_handle(obj) { Ok(h) => h, Err(e) => { settle(); return e } };
