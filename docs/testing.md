@@ -165,7 +165,8 @@ stderr (`ath: ERROR`); with `msi=0` no interrupt ever arrives, with `crash=4000`
 fails 4 s after each association. `dev-testiwl.c` is the same for Intel's BE200 and the
 driver `iwlwifi` (`tests/qemu/iwlwifi.txt`; start `tests/qemu/file_server.py 9590` first, from
 which it takes 60 MB and to which it sends them back). `swap=7` changes the order of
-frames, `amsdu=5` packs some together and sends them twice, `vectors=0` leaves it one
+frames, `amsdu=5` packs some together and sends them twice, `wide=1` makes the channel
+160 MHz wide (`wifi status` then says 1921 Mbit/s), `vectors=0` leaves it one
 interrupt, `irq=0` none. `tests/qemu/iwlfail.txt` checks that the connection comes back by
 itself: with `crash=4000,crashes=3` the firmware fails, with `mute=45` it falls silent, with
 `away=8000` the access point is gone for 12 s. The firmware itself does not run in it: the

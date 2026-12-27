@@ -14,6 +14,7 @@
  *   rfkill=1     the switch for the radio is off
  *   swap=N       every Nth frame of a block arrives after the one that follows it
  *   amsdu=N      every Nth frame of a block travels with the one that follows it, in one A-MSDU, sent twice
+ *   wide=1       the network on channel 36 is 160 MHz wide
  *   log=1        what the driver says, on stderr; what it does wrong is always told, as "iwl: ERROR"
  */
 #include "qemu/osdep.h"
@@ -48,7 +49,7 @@ enum { HW_ALIVE = 1 << 0, HW_IML = 1 << 1, HW_RESET_DONE = 1 << 2, HW_SW_ERR = 1
 #define NSTA 16
 #define NRX 16
 
-typedef struct { const char *what; int chan, freq; bool wpa; uint8_t bssid[6]; char ssid[33]; } Ap;
+typedef struct { const char *what; int chan, freq; bool wpa, wide; uint8_t bssid[6]; char ssid[33]; } Ap;
 typedef struct { uint8_t *b; int n; } Msg;
 typedef struct { bool on; uint64_t tfd, bc; int size; uint16_t rd, wr; uint32_t sta; int tid; unsigned sent; } Txq;
 typedef struct { bool on; uint64_t free, used, stts; int size; uint16_t rd, wr, at; GQueue q; } Rxq;
@@ -62,7 +63,7 @@ struct Iwl {
     NICState *nic;
     NICConf conf;
     char *ssid, *pass;
-    uint32_t irq, vectors, crash, crashes, away, mute, rfkill, swap, amsdu, log;
+    uint32_t irq, vectors, crash, crashes, away, mute, rfkill, swap, amsdu, wide, log;
     uint8_t reg[BAR];
     GHashTable *prph;
     QEMUBH *bh;
@@ -261,7 +262,9 @@ static int ies(Ap *a, uint8_t *p, bool ssid)
     if (a->freq > 5000) {
         static const uint8_t vht[] = { 191, 12, 0xb2, 0x01, 0x80, 0x33, 0xfa, 0xff, 0, 0, 0xfa, 0xff, 0, 0, 192, 5, 1, 42, 0, 0xfc, 0xff };
         static const uint8_t he[] = { 255, 22, 35, 0, 0, 0, 0, 0, 0, 0x04, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xfa, 0xff, 0xfa, 0xff, 255, 7, 36, 0, 0, 0, 5, 0xfc, 0xff };
-        memcpy(q, vht, sizeof(vht)); q += sizeof(vht); memcpy(q, he, sizeof(he)); q += sizeof(he);
+        memcpy(q, vht, sizeof(vht)); if (a->wide) { q[2] |= 4; q[18] = 50; } q += sizeof(vht);
+        if (a->wide) { memcpy(q, he, 24); q[1] = 26; q[9] |= 8; memcpy(q + 24, he + 20, 4); memcpy(q + 28, he + 24, 9); q += sizeof(he) + 4; }
+        else { memcpy(q, he, sizeof(he)); q += sizeof(he); }
     }
     memcpy(q, wmm, sizeof(wmm)); q += sizeof(wmm);
     return q - p;
@@ -358,7 +361,7 @@ static void rx_data(Iwl *s, const uint8_t *eth, int n, bool enc)
     if (pad) { p += 2; d[3] |= 0x20; }
     memcpy(p, "\xaa\xaa\x03\0\0\0", 6); memcpy(p + 6, eth + 12, n - 12);
     stl_le_p(d + 12, 3 | 4 | s->peer << 24 | (enc ? 1 << 3 | 1 << 5 | 1 << 6 | 2 << 8 | 1 << 11 : 0));
-    if (s->on->freq > 5000) { stl_le_p(d + 36, 3 << 14 | 4 << 8 | 2 << 11 | 1 << 5 | 9); }      /* HE 80 MHz, two streams, MCS 9 */
+    if (s->on->freq > 5000) { stl_le_p(d + 36, 3 << 14 | 4 << 8 | (s->on->wide ? 3 : 2) << 11 | 1 << 5 | 9); }      /* HE 80 MHz, two streams, MCS 9 */
     else { stl_le_p(d + 36, 3 << 14 | 2 << 8 | 1 << 5 | 7); }
     if (!mc && ++s->nrxd % 64 == 0) { SAY(s, "%u frames for the station, this one of %d bytes to queue %d", s->nrxd, n, q); }
     if (!ba) { held_out(s); put(s, q, m); return; }
@@ -733,7 +736,7 @@ static void command(Iwl *s, int grp, int cmd, uint16_t seq, const uint8_t *p, in
         uint8_t u[20] = { 0 }; int id = W(p, 0); NEED(40);
         if (id >= NSTA || !s->sta[id].on) { ERR(s, "rates for station %d, which does not exist", id); break; }
         s->sta[id].tlc = true; SAY(s, "station %d: width %d, mode %d, chains %x, flags %x, MPDU up to %d", id, p[4], p[5], p[6], lduw_le_p(p + 8), lduw_le_p(p + 36));
-        stl_le_p(u, id); stl_le_p(u + 4, 1); stl_le_p(u + 8, p[5] >= 3 ? 3 << 14 | 4 << 8 | 2 << 11 | 1 << 5 | 9 : 1 << 14 | 1 << 8 | 3); notif(s, 5, 0xf7, u, 20); break;
+        stl_le_p(u, id); stl_le_p(u + 4, 1); stl_le_p(u + 8, p[5] >= 3 ? 3 << 14 | 4 << 8 | MIN(p[4], 3) << 11 | 1 << 5 | 9 : 1 << 14 | 1 << 8 | 3); notif(s, 5, 0xf7, u, 20); break;
     }
     case 0x0516:
         if (W(p, 0) == 0) { NEED(16); s->baid = 5; stl_le_p(r, 5); s->ba_queue = 0; SAY(s, "block 5: stations %x, tid %d, from %d, %d frames", W(p, 1), W(p, 2), lduw_le_p(p + 12), lduw_le_p(p + 14)); if (lduw_le_p(p + 12) != s->ask_sn) { ERR(s, "the block begins at %d instead of %d", lduw_le_p(p + 12), s->ask_sn); } }
@@ -948,7 +951,7 @@ static void iwl_realize(PCIDevice *dev, Error **errp)
     for (int i = 0; i < NRX; i++) { g_queue_init(&s->rx[i].q); }
     if (!s->ssid) { s->ssid = g_strdup("FreeTNU-BE"); }
     if (!s->pass) { s->pass = g_strdup("freetnu-wifi"); }
-    s->ap[0] = (Ap){ .chan = 36, .freq = 5180, .wpa = true, .bssid = { 2, 0x51, 0xbe, 0, 0, 0x36 } };
+    s->ap[0] = (Ap){ .chan = 36, .freq = 5180, .wpa = true, .wide = s->wide, .bssid = { 2, 0x51, 0xbe, 0, 0, 0x36 } };
     s->ap[1] = (Ap){ .chan = 6, .freq = 2437, .bssid = { 2, 0x51, 0xbe, 0, 0, 0x06 } };
     snprintf(s->ap[0].ssid, 33, "%s", s->ssid); snprintf(s->ap[1].ssid, 33, "%.27s-Open", s->ssid);
     pbkdf2(s->pass, s->ap[0].ssid, s->pmk);
@@ -969,7 +972,7 @@ static const Property iwl_props[] = {
     DEFINE_PROP_STRING("ssid", Iwl, ssid), DEFINE_PROP_STRING("pass", Iwl, pass),
     DEFINE_PROP_UINT32("irq", Iwl, irq, 1), DEFINE_PROP_UINT32("vectors", Iwl, vectors, 16),
     DEFINE_PROP_UINT32("crash", Iwl, crash, 0), DEFINE_PROP_UINT32("crashes", Iwl, crashes, ~0u), DEFINE_PROP_UINT32("away", Iwl, away, 0), DEFINE_PROP_UINT32("mute", Iwl, mute, 0), DEFINE_PROP_UINT32("rfkill", Iwl, rfkill, 0),
-    DEFINE_PROP_UINT32("swap", Iwl, swap, 0), DEFINE_PROP_UINT32("amsdu", Iwl, amsdu, 0), DEFINE_PROP_UINT32("log", Iwl, log, 0),
+    DEFINE_PROP_UINT32("swap", Iwl, swap, 0), DEFINE_PROP_UINT32("amsdu", Iwl, amsdu, 0), DEFINE_PROP_UINT32("wide", Iwl, wide, 0), DEFINE_PROP_UINT32("log", Iwl, log, 0),
 };
 static void iwl_class(ObjectClass *c, const void *d)
 {
