@@ -180,7 +180,15 @@
 - [x] USB serial adapters and modems, `stty` for them
 - [x] 64-bit ARM: a kernel stack that runs out is told on a stack kept for that
 
-Next: Wi-Fi for recent Realtek, Qualcomm and MediaTek chips, PS/2 touchpads, drivers of virtual machines (Hyper-V).
+- [x] Wireless drivers written for Linux run unchanged, as images (`linuxwlan`):
+  rtw88, rtw89, ath9k, ath10k, mt76 (permissive licences only; `docs/wifi.md`)
+- [x] Interrupts that get lost are noticed, and the device is polled
+- [x] Phones that share their network: RNDIS, CDC, NCM, iPhone; adapters that
+  begin as a CD; mice that are keyboards too
+- [x] PS/2 touchpads with fingers: Synaptics, Elantech, ALPS (`ps2pad.rs`)
+
+Next: reports from real cards and pads for all of the above, then Broadcom's
+older Wi-Fi, AMD's microphones, SoundWire, drivers of Hyper-V.
 
 ## Done (0.5.23, a failing driver no longer stops the computer)
 
