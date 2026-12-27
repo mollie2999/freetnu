@@ -115,7 +115,7 @@ def fail_ok(w):
 ok = lambda *words: lambda log: [(w, bool(re.search(w, log, re.M))) for w in words]
 # name: (script, arguments, verdict)
 CASES = {
-    "devcheck": ("devcheck", lambda t: PROGS + "-audiodev none,id=a -device intel-hda -device hda-duplex,audiodev=a ", ok("DEVCHECK-OK sound", "DEVCHECK-OK hid")),
+    "devcheck": ("devcheck", lambda t: PROGS + "-audiodev none,id=a -device intel-hda -device hda-duplex,audiodev=a ", ok("DEVCHECK-OK sound", "DEVCHECK-OK hid", "\nanna hears", "\neva stays out", "\neva audio video", "\neva video")),
     "usbfs": ("usbfs", lambda t: PROGS + X + "-device usb-ccid,bus=x.0,port=1 -device usb-mouse,bus=x.0,port=2 ", usbfs_ok),
     **{f"fail-{w}": ("usbfs-fail", lambda t, w=w: PROGS + X + "-device usb-ccid,bus=x.0,port=1 -device usb-mouse,bus=x.0,port=2 -audiodev none,id=a -device intel-hda -device hda-duplex,audiodev=a "
         f"-fw_cfg name=opt/freetnu.cmdline,string=fail={w} ", fail_ok(w)) for w in ("usbfs", "snd")},

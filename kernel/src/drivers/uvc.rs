@@ -213,8 +213,8 @@ fn files(c: &Cam, index: usize) {
     let link = |p: &str, t: &str| { let _ = vfs::unlink(p, false); let _ = vfs::create(p, Kind::Symlink(String::from(t)), 0o777, 0, 0); };
     let n = c.n;
     let _ = vfs::unlink(&format!("/dev/video{}", n), false);
-    // group video; like the sound devices usable by the user at the desktop
-    let _ = vfs::create(&format!("/dev/video{}", n), Kind::Dev(Device::Video(n)), 0o666, 0, 27);
+    // group video and nobody else
+    let _ = vfs::create(&format!("/dev/video{}", n), Kind::Dev(Device::Video(n)), 0o660, 0, 27);
     let usb = format!("/sys/devices/virtual/usb/{}-{}:1.{}", c.bus, c.dev, c.vs);
     let d = format!("{}/video4linux/video{}", usb, n);
     for p in ["/sys/class/video4linux", "/sys/dev/char", d.as_str()] { let _ = vfs::mkdir_p(p, 0o755, 0, 0); }

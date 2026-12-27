@@ -492,7 +492,7 @@ fn files(n: u8, d: &mut Dev) {
         link(format!("/sys/dev/char/116:{}", minor), &at);
         let node = format!("/dev/snd/{}", name);
         let _ = vfs::unlink(&node, false);
-        let _ = vfs::create(&node, Kind::Dev(Device::Snd(dev)), 0o666, 0, 18);
+        let _ = vfs::create(&node, Kind::Dev(Device::Snd(dev)), 0o660, 0, 18);
         nodes.push(node);
         news.push((at, u));
     }

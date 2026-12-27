@@ -1793,13 +1793,13 @@ fn files() {
     let file = |p: &str, t: &str| { let _ = vfs::create(p, Kind::File(Vec::from(t.as_bytes())), 0o444, 0, 0); };
     let link = |p: &str, t: &str| { let _ = vfs::create(p, Kind::Symlink(String::from(t)), 0o777, 0, 0); };
     let _ = vfs::mkdir_p("/dev/snd", 0o755, 0, 0);
-    // group audio; usable by every user (as logind's seat ACLs give the desktop user)
-    let _ = vfs::create("/dev/snd/controlC0", Kind::Dev(Device::Snd(0)), 0o666, 0, 18);
-    let _ = vfs::create("/dev/snd/pcmC0D0p", Kind::Dev(Device::Snd(1)), 0o666, 0, 18);
-    let _ = vfs::create("/dev/snd/timer", Kind::Dev(Device::Snd(2)), 0o666, 0, 18);
+    // group audio and nobody else: there is a microphone behind it
+    let _ = vfs::create("/dev/snd/controlC0", Kind::Dev(Device::Snd(0)), 0o660, 0, 18);
+    let _ = vfs::create("/dev/snd/pcmC0D0p", Kind::Dev(Device::Snd(1)), 0o660, 0, 18);
+    let _ = vfs::create("/dev/snd/timer", Kind::Dev(Device::Snd(2)), 0o660, 0, 18);
     let h = HDA.lock();
     let Some(h) = h.as_ref() else { return };
-    if h.has_capture() { let _ = vfs::create("/dev/snd/pcmC0D0c", Kind::Dev(Device::Snd(3)), 0o666, 0, 18); }
+    if h.has_capture() { let _ = vfs::create("/dev/snd/pcmC0D0c", Kind::Dev(Device::Snd(3)), 0o660, 0, 18); }
     let card = format!("/sys/devices/pci0000:00/0000:{:02x}:{:02x}.{}/sound/card0", h.pci.bus, h.pci.dev, h.pci.func);
     let _ = vfs::mkdir_p("/sys/class/sound", 0o755, 0, 0);
     let _ = vfs::mkdir_p("/sys/dev/char", 0o755, 0, 0);
