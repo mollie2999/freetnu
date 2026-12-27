@@ -626,6 +626,8 @@ impl AddressSpace {
         for _ in 0..100 {
             if user_ok(self.pml4, v, write) { return true; }
             if !self.fault(v, write) { return false; }
+            // (a driver does not wait for a busy buffer while there is a signal)
+            if !user_ok(self.pml4, v, write) && crate::kthread::signal_pending() { crate::kthread::ksleep(v as usize, 1, false); }
         }
         user_ok(self.pml4, v, write)
     }

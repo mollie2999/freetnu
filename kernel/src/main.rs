@@ -348,7 +348,7 @@ extern "C" fn kmain() -> ! {
         // DRM: /dev/dri/card0 and the sysfs entries libudev(-zero) and
         // libdrm look up (drmGetDevice: /sys/dev/char/226:0/device/subsystem)
         let _ = vfs::mkdir_p("/dev/dri", 0o755, 0, 0);
-        let _ = vfs::create("/dev/dri/card0", Kind::Dev(Device::Dri), 0o666, 0, 27);
+        let _ = vfs::create("/dev/dri/card0", Kind::Dev(Device::Dri), 0o660, 0, 27);
         drivers::drm::register_sysfs();
         let _ = vfs::create("/sys/dev/char/29:0", Kind::Symlink(String::from("../../devices/platform/simple-framebuffer.0/graphics/fb0")), 0o777, 0, 0);
     }

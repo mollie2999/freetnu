@@ -23,7 +23,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ffi::{c_char, c_int, c_void};
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 use spin::Mutex;
 
 /// `struct nv_file_ops` (compat/nvidia/freetnu/kern.h). Results: 0 or a
@@ -48,7 +48,6 @@ fn ops(minor: u8) -> Option<&'static Ops> { unsafe { OPS[(minor == MODESET) as u
 
 struct Gpu { minor: u8, addr: String, name: String, failed: Option<String> }
 static GPUS: Mutex<Vec<Gpu>> = Mutex::new(Vec::new());
-static EVENTS: AtomicU64 = AtomicU64::new(1);
 
 // ------------------------------------------------------------ releasing
 
@@ -125,8 +124,8 @@ impl DevFile for NvFile {
     fn node(&self) -> Option<Arc<Node>> { Some(self.node.clone()) }
     fn nv_file(&self) -> Option<(u8, usize)> { Some((self.minor, self.file)) }
     fn poll(&self) -> u16 { ops(self.minor).map_or(8, |o| (o.poll)(self.file as *mut c_void) as u16) }
-    fn edge(&self) -> u64 { EVENTS.load(Ordering::Relaxed) }
-    fn stamp(&self) -> Option<u64> { Some(crate::proc::thing::ALL) }
+    fn edge(&self) -> u64 { crate::proc::told(self.file as u64) }
+    fn stamp(&self) -> Option<u64> { Some(self.file as u64) }
     fn ioctl(&self, req: u64, arg: u64) -> i64 {
         let Some(o) = ops(self.minor) else { return -19 };
         (o.ioctl)(self.file as *mut c_void, req as u32, arg) as i64
@@ -233,7 +232,7 @@ pub fn power(on: bool) {
     if f(on as c_int) != 0 { crate::klog!("PM: a GPU of NVIDIA's driver {}", if on { "does not come back" } else { "stays awake" }); }
 }
 
-extern "C" fn event() { EVENTS.fetch_add(1, Ordering::Relaxed); crate::proc::event(); }
+extern "C" fn tell(file: usize) { crate::proc::tell(file as u64); }
 
 /// A page of the calling program, which stays in memory until it is unpinned
 /// whatever the program does with the address.
@@ -272,7 +271,7 @@ extern "C" fn flush_caches() { crate::arch::smp::flush_caches(); }
 pub fn export_symbols() {
     for (n, a) in [
         ("freetnu_nv_register", register as *const () as usize), ("freetnu_nv_device", device as *const () as usize), ("freetnu_nv_failed", failed as *const () as usize), ("freetnu_nv_range", range as *const () as usize),
-        ("freetnu_nv_file_get", file_get as *const () as usize), ("freetnu_nv_file_put", file_put as *const () as usize), ("freetnu_nv_event", event as *const () as usize),
+        ("freetnu_nv_file_get", file_get as *const () as usize), ("freetnu_nv_file_put", file_put as *const () as usize), ("freetnu_nv_tell", tell as *const () as usize),
         ("freetnu_nv_user_page", user_page as *const () as usize), ("freetnu_nv_user_unpin", user_unpin as *const () as usize), ("freetnu_nv_user_device_page", user_device_page as *const () as usize),
         ("freetnu_nv_console", console as *const () as usize), ("freetnu_nv_euid", euid as *const () as usize), ("freetnu_nv_capable", capable as *const () as usize),
         ("freetnu_nv_exiting", exiting as *const () as usize), ("freetnu_nv_ncpu", ncpu as *const () as usize), ("freetnu_nv_memory", memory as *const () as usize),
