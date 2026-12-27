@@ -352,6 +352,7 @@ fn install_archive(path: &str, origin: &str) -> Result<Pkg, String> {
         files.push(app_dir.clone());
     }
     for f in &files { mark_triggers(f); }
+    bus_rules(&files);
     owned(|m| for f in &files { *m.entry(f.clone()).or_insert(0) += 1; });
     let db = format!("{}/installed/{}", STATE, p.name);
     let _ = fs::mkdir_p(&db, 0o755);
@@ -458,6 +459,14 @@ fn mark_triggers(path: &str) {
     for (i, (prefix, _)) in TRIGGERS.iter().enumerate() {
         if path.starts_with(prefix) { TRIGGERED.fetch_or(1 << i, core::sync::atomic::Ordering::Relaxed); }
     }
+}
+/// Who may take which name on the system's bus is written in files of packages.
+/// The bus has read them when it started: it is told at once, since the setup
+/// script of this package or of the next one may start such a service (avahi).
+fn bus_rules(files: &[String]) {
+    if !files.iter().any(|f| f.contains("/dbus-1/system.d/")) || !fs::exists("/run/dbus/system_bus_socket") { return; }
+    let Some(bin) = tnu::process::find_in_path("dbus-send") else { return };
+    if let Ok(pid) = tnu::process::spawn(&bin, &["dbus-send", "--system", "--type=method_call", "--dest=org.freedesktop.DBus", "/", "org.freedesktop.DBus.ReloadConfig"], &env::vars()) { tnu::process::wait(pid); }
 }
 fn run_triggers() {
     let set = TRIGGERED.swap(0, core::sync::atomic::Ordering::Relaxed);
