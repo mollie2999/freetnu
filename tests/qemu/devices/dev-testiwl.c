@@ -9,6 +9,7 @@
  *   irq=0        no interrupt ever arrives
  *   vectors=N    so many MSI-X vectors (0: MSI only)
  *   crash=MS     the firmware fails so long after each association; crashes=N: so many times at most
+ *   away=MS      the access point is silent for 12 s, so long after the first association; then it has forgotten the card
  *   mute=N       the firmware never answers its Nth command, once
  *   rfkill=1     the switch for the radio is off
  *   swap=N       every Nth frame of a block arrives after the one that follows it
@@ -60,11 +61,12 @@ struct Iwl {
     NICState *nic;
     NICConf conf;
     char *ssid, *pass;
-    uint32_t irq, vectors, crash, crashes, mute, rfkill, swap, log;
+    uint32_t irq, vectors, crash, crashes, away, mute, rfkill, swap, log;
     uint8_t reg[BAR];
     GHashTable *prph;
     QEMUBH *bh;
-    QEMUTimer *boot, *scan, *eapol, *fail, *beacon, *prot, *ini;
+    QEMUTimer *boot, *scan, *eapol, *fail, *beacon, *prot, *ini, *leave;
+    bool gone, filter; int missed;
     int ict;
     bool level;
     /* the firmware */
@@ -311,9 +313,20 @@ static void beacon(Iwl *s, Ap *a, uint8_t fc)
 static void beacon_step(void *o)
 {
     Iwl *s = o;
-    if (!s->assoc || s->st != S_RUNS) { return; }
-    if (hears(s, s->on)) { beacon(s, s->on, 0x80); }
+    if ((!s->assoc && !s->gone) || s->st != S_RUNS) { return; }
+    if (s->gone) {                              /* (ten beacons in a second) */
+        uint8_t r[20] = { 0 }; int l = s->peer >= 0 ? s->sta[s->peer].link : -1;
+        if (l < 0 || !s->link[l].active) { return; }
+        s->missed += 10; stl_le_p(r, l); stl_le_p(r + 4, s->missed); stl_le_p(r + 8, s->missed); stl_le_p(r + 12, 0xff); notif(s, 3, 0xf6, r, 20);
+    } else if (hears(s, s->on) && !s->filter) { beacon(s, s->on, 0x80); }   /* (if asked, only those are passed on that say something new) */
     timer_mod(s->beacon, NOW() + 1000);
+}
+
+static void leave_step(void *o)
+{
+    Iwl *s = o;
+    s->gone = !s->gone; s->missed = 0; SAY(s, "the access point %s", s->gone ? "is gone" : "is there again");
+    if (s->gone) { s->authed = s->assoc = s->keyed = s->ba = false; s->step = 0; timer_del(s->eapol); timer_mod(s->leave, NOW() + 12000); }
 }
 
 /* An Ethernet frame for the station: to the queue that the hash of its addresses chooses, or to queue 0 (which does what
@@ -437,6 +450,7 @@ static void sent_mgmt(Iwl *s, const uint8_t *f, int n)
         s->assoc = true; s->dseq = 100; s->nrxd = 0; mgmt(s, a, f[0] + 0x10, b, 6 + ies(a, b + 6, false));
         timer_mod(s->beacon, NOW() + 300); s->asked = false;
         if (a->wpa) { s->step = 1; timer_mod(s->eapol, NOW() + 5); }
+        if (s->away) { timer_mod(s->leave, NOW() + s->away); s->away = 0; }
         if (s->crash && s->crashes) { s->crashes--; timer_mod(s->fail, NOW() + s->crash); }
         break;
     case 0xc0: case 0xa0: s->authed = s->assoc = s->keyed = s->ba = false; s->step = 0; timer_del(s->eapol); timer_del(s->fail); break;
@@ -451,6 +465,7 @@ static void sent_mgmt(Iwl *s, const uint8_t *f, int n)
 static void sent_data(Iwl *s, const uint8_t *f, int n, bool noenc, bool sum)
 {
     uint8_t b[2400]; int h = f[0] & 0x80 ? 26 : 24;
+    if (s->gone) { return; }
     if ((f[0] & 0x0c) != 0x08) { sent_mgmt(s, f, n); return; }
     if (f[0] & 0x40) { return; }                /* (null data: are you there?) */
     if (!s->assoc || memcmp(f + 4, s->on->bssid, 6)) { SAY(s, "data without a network"); return; }
@@ -519,10 +534,10 @@ static void tx_kick(Iwl *s, int q)
         frames++; bytes += n - 32; t->sent++;
         sent_data(s, f, n - 32, flags & 2, off & 0x40);
         if (s->st != S_RUNS) { return; }
-        if (t->tid > 7 || t->sent < 16) {       /* alone: an answer for each */
+        if (t->tid > 7 || t->sent < 16 || s->gone) {       /* alone: an answer for each */
             uint8_t r[48] = { 1 };
             stl_le_p(r + 4, 1 << 14 | 1 << 8); stw_le_p(r + 28, lduw_le_p(f + 22)); stw_le_p(r + 30, n - 32);
-            r[33] = __builtin_ctz(t->sta) << 4 | (t->tid & 15); stw_le_p(r + 34, lduw_le_p(f)); stw_le_p(r + 36, q); stw_le_p(r + 40, 1); stw_le_p(r + 42, 1); stl_le_p(r + 44, t->rd);
+            r[33] = __builtin_ctz(t->sta) << 4 | (t->tid & 15); stw_le_p(r + 34, lduw_le_p(f)); stw_le_p(r + 36, q); stw_le_p(r + 40, s->gone ? 0x83 : 1); stw_le_p(r + 42, 1); stl_le_p(r + 44, t->rd);
             put(s, 0, packet(0, 0, 0, 0x1c, q << 8 | (idx & 0xff), r, 48)); first = t->rd; frames = 0;
         }
     }
@@ -542,7 +557,7 @@ static void scan_step(void *o)
     Iwl *s = o;
     if (!s->scans || s->st != S_RUNS) { return; }
     if (s->at >= 0) {
-        for (int i = 0; i < 2; i++) { if (s->ap[i].chan == s->chans[s->at]) { beacon(s, &s->ap[i], 0x80); if (s->nssid) { beacon(s, &s->ap[i], 0x50); } } }
+        for (int i = 0; i < 2; i++) { if (s->ap[i].chan == s->chans[s->at] && !s->gone) { beacon(s, &s->ap[i], 0x80); if (s->nssid) { beacon(s, &s->ap[i], 0x50); } } }
     }
     if (s->at + 1 >= s->nchans) {
         uint8_t r[16] = { 0 };
@@ -642,6 +657,7 @@ static void command(Iwl *s, int grp, int cmd, uint16_t seq, const uint8_t *p, in
     }
     case 0x00b3: NEED(176); memcpy(s->rss, p + 48, 128); s->has_rss = W(p, 0) & 1; break;
     case 0x00c8: NEED(28); rn = 24 + 440; stw_le_p(r + 4, lduw_le_p(p) == 0x5a5a ? 0x4954 : lduw_le_p(p)); stl_le_p(r + 8, 0x18); r[16] = p[2]; stl_le_p(r + 20, 110); { uint8_t v[468] = { 0 }; nvm(v); memcpy(r + 24, v + 28, 440); } break;
+    case 0x00d2: NEED(60); s->filter = W(p, 6); SAY(s, "beacons: %s", s->filter ? "only new ones" : "all"); break;
     case 0x0200: rn = 260; stl_le_p(r + 32, 1); break;
     case 0x020f: { uint8_t v[444] = { 0 }; stl_le_p(v, qemu_clock_get_us(QEMU_CLOCK_VIRTUAL)); if (W(p, 0) & 1) { notif(s, 0x10, 0, v, 444); } notif(s, 2, 0xfd, NULL, 0); break; }
     case 0x0308: {
@@ -736,7 +752,7 @@ static void cmd_kick(Iwl *s)
         static uint8_t b[25 * 65536]; int tbs, n = gather(s, t->tfd + 256ull * (t->rd & (t->size - 1)), b, sizeof(b), &tbs), idx = t->rd;
         t->rd++;
         if (n < 0) { continue; }
-        if (n < 8 || lduw_le_p(b + 2) != idx) { ERR(s, "command %d has number %04x, %d bytes", idx, lduw_le_p(b + 2), n); continue; }
+        if (n < 8 || lduw_le_p(b + 2) != (idx & 0xff)) { ERR(s, "command %d has number %04x, %d bytes", idx, lduw_le_p(b + 2), n); continue; }
         if (b[1] == 0) { command(s, 0, b[0], lduw_le_p(b + 2), b + 4, n - 4); continue; }
         if (lduw_le_p(b + 4) != n - 8) { ERR(s, "command %02x.%02x says %d bytes, there are %d", b[1], b[0], lduw_le_p(b + 4), n - 8); }
         command(s, b[1], b[0], lduw_le_p(b + 2), b + 8, n - 8);
@@ -757,7 +773,7 @@ static void forget(Iwl *s)
     for (int q = 0; q < NRX; q++) { while (!g_queue_is_empty(&s->rx[q].q)) { msg_free(g_queue_pop_head(&s->rx[q].q)); } s->rx[q].on = false; }
     if (s->held) { msg_free(s->held); s->held = NULL; }
     memset(s->tx, 0, sizeof(s->tx)); memset(s->mac, 0, sizeof(s->mac)); memset(s->phy, 0, sizeof(s->phy)); memset(s->link, 0, sizeof(s->link)); memset(s->sta, 0, sizeof(s->sta));
-    s->nrx = 1; s->has_rss = s->scans = s->prot_on = s->prot_asked = s->authed = s->assoc = s->keyed = s->has_gtk = s->ba = false; s->peer = s->baid = -1; s->step = 0;
+    s->nrx = 1; s->filter = s->has_rss = s->scans = s->prot_on = s->prot_asked = s->authed = s->assoc = s->keyed = s->has_gtk = s->ba = false; s->peer = s->baid = -1; s->step = 0;
     timer_del(s->scan); timer_del(s->prot); timer_del(s->ini); timer_del(s->eapol); timer_del(s->fail); timer_del(s->beacon);
 }
 static void firmware_dies(Iwl *s, uint32_t why)
@@ -915,7 +931,7 @@ static void iwl_realize(PCIDevice *dev, Error **errp)
     s->bh = qemu_bh_new(kick, s); s->prph = g_hash_table_new_full(NULL, NULL, NULL, g_free);
     s->boot = timer_new_ms(QEMU_CLOCK_VIRTUAL, boot_step, s); s->scan = timer_new_ms(QEMU_CLOCK_VIRTUAL, scan_step, s);
     s->eapol = timer_new_ms(QEMU_CLOCK_VIRTUAL, eapol_step, s); s->fail = timer_new_ms(QEMU_CLOCK_VIRTUAL, fail_step, s);
-    s->beacon = timer_new_ms(QEMU_CLOCK_VIRTUAL, beacon_step, s); s->prot = timer_new_ms(QEMU_CLOCK_VIRTUAL, prot_step, s);
+    s->beacon = timer_new_ms(QEMU_CLOCK_VIRTUAL, beacon_step, s); s->leave = timer_new_ms(QEMU_CLOCK_VIRTUAL, leave_step, s); s->prot = timer_new_ms(QEMU_CLOCK_VIRTUAL, prot_step, s);
     s->ini = timer_new_ms(QEMU_CLOCK_VIRTUAL, ini_step, s);
     for (int i = 0; i < NRX; i++) { g_queue_init(&s->rx[i].q); }
     if (!s->ssid) { s->ssid = g_strdup("FreeTNU-BE"); }
@@ -940,7 +956,7 @@ static const Property iwl_props[] = {
     DEFINE_NIC_PROPERTIES(Iwl, conf),
     DEFINE_PROP_STRING("ssid", Iwl, ssid), DEFINE_PROP_STRING("pass", Iwl, pass),
     DEFINE_PROP_UINT32("irq", Iwl, irq, 1), DEFINE_PROP_UINT32("vectors", Iwl, vectors, 16),
-    DEFINE_PROP_UINT32("crash", Iwl, crash, 0), DEFINE_PROP_UINT32("crashes", Iwl, crashes, ~0u), DEFINE_PROP_UINT32("mute", Iwl, mute, 0), DEFINE_PROP_UINT32("rfkill", Iwl, rfkill, 0),
+    DEFINE_PROP_UINT32("crash", Iwl, crash, 0), DEFINE_PROP_UINT32("crashes", Iwl, crashes, ~0u), DEFINE_PROP_UINT32("away", Iwl, away, 0), DEFINE_PROP_UINT32("mute", Iwl, mute, 0), DEFINE_PROP_UINT32("rfkill", Iwl, rfkill, 0),
     DEFINE_PROP_UINT32("swap", Iwl, swap, 0), DEFINE_PROP_UINT32("log", Iwl, log, 0),
 };
 static void iwl_class(ObjectClass *c, const void *d)
