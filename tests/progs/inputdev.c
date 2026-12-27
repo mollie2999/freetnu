@@ -2,7 +2,8 @@
  * evdev.rs, hiddev.rs): a game controller, a pen and a touch screen made with
  * /dev/uhid, whose reports have to arrive as events, and devices made with
  * /dev/uinput. Run it as root. The uinput part passes on Linux too.
- *   usage: inputdev [watch NAME SECONDS]    (watch: what a device says, as text) */
+ *   usage: inputdev [watch NAME SECONDS]    (what a device says, as text)
+ *          inputdev shake NAME              (both motors for half a second, the weak one, then the program ends) */
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <errno.h>
@@ -17,6 +18,8 @@
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
+#include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 static int bad;
@@ -67,17 +70,18 @@ static void want(int line, int fd, const char *w)
 }
 #define WANT(fd, w) want(__LINE__, fd, w)
 
-static int hid(const char *name, const unsigned char *rd, size_t n, int product)
+static int hid_(const char *name, const unsigned char *rd, size_t n, int bus, int vendor, int product)
 {
 	struct uhid_event e = { .type = UHID_CREATE2 };
 	int fd = open("/dev/uhid", O_RDWR);
 	ok(fd >= 0, "/dev/uhid");
 	strcpy((char *)e.u.create2.name, name);
 	memcpy(e.u.create2.rd_data, rd, n);
-	e.u.create2.rd_size = n; e.u.create2.bus = BUS_BLUETOOTH; e.u.create2.vendor = 0x1209; e.u.create2.product = product; e.u.create2.version = 0x111;
+	e.u.create2.rd_size = n; e.u.create2.bus = bus; e.u.create2.vendor = vendor; e.u.create2.product = product; e.u.create2.version = 0x111;
 	ok(write(fd, &e, sizeof e) > 0, "create");
 	return fd;
 }
+static int hid(const char *name, const unsigned char *rd, size_t n, int product) { return hid_(name, rd, n, BUS_BLUETOOTH, 0x1209, product); }
 static void send_(int fd, const unsigned char *r, size_t n)
 {
 	struct uhid_event e = { .type = UHID_INPUT2 };
@@ -222,6 +226,155 @@ static void made(void)
 	close(u); close(f);
 }
 
+/* ---- force feedback */
+static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1e3 + t.tv_nsec / 1e6; }
+static struct ff_effect rumble(int strong, int weak, int ms)
+{
+	struct ff_effect e = { .type = FF_RUMBLE, .id = -1, .replay.length = ms, .u.rumble = { strong, weak } };
+	return e;
+}
+static int play(int f, int code, int value) { struct input_event e = { .type = EV_FF, .code = code, .value = value }; return write(f, &e, sizeof e); }
+
+/* the next report for the motors: strong * 256 + weak, or -1 when none comes */
+static int motors(int u, int ms)
+{
+	static struct uhid_event e;
+	for (double end = now() + ms; now() < end;) {
+		struct pollfd p = { u, POLLIN, 0 };
+		poll(&p, 1, end - now() + 1);
+		if (read(u, &e, sizeof e) <= 0 || e.type != UHID_OUTPUT) continue;
+		ok(e.u.output.size == 32 && e.u.output.rtype == UHID_OUTPUT_REPORT && e.u.output.data[0] == 5 && e.u.output.data[1] == 1, "report %d of %d bytes", e.u.output.data[0], e.u.output.size);
+		return e.u.output.data[5] << 8 | e.u.output.data[4];
+	}
+	return -1;
+}
+#define MOTORS(u, w) do { int g_ = motors(u, 1000); ok(g_ == (w), "motors %x, not %x", g_, w); } while (0)
+static void shaking(void)
+{
+	char p[300]; unsigned char b[16] = { 0 }; int n = 0;
+	int u = hid_("Sony Pad", pad_rd, sizeof pad_rd, BUS_USB, 0x54C, 0x5C4), f = find("Sony Pad", p);
+	ok(f >= 0, "no event file"); if (f < 0) return;
+	fcntl(u, F_SETFL, O_NONBLOCK);
+	ok(ioctl(f, EVIOCGBIT(EV_FF, sizeof b), b) > 0 && BIT(b, FF_RUMBLE) && BIT(b, FF_PERIODIC) && BIT(b, FF_SINE) && BIT(b, FF_GAIN) && !BIT(b, FF_CONSTANT), "what it can do");
+	ok(ioctl(f, EVIOCGBIT(0, sizeof b), b) > 0 && BIT(b, EV_FF), "that it can");
+	ok(!ioctl(f, EVIOCGEFFECTS, &n) && n == 16, "%d effects", n);
+	/* played, and over by itself */
+	struct ff_effect e = rumble(0xC000, 0x4000, 300);
+	ok(!ioctl(f, EVIOCSFF, &e) && e.id == 0, "effect %d", e.id);
+	ok(motors(u, 100) == -1, "it is not played yet");
+	double t = now();
+	ok(play(f, e.id, 1) == sizeof(struct input_event), "play");
+	MOTORS(u, 0xC040); MOTORS(u, 0);
+	ok(now() - t > 250 && now() - t < 450, "for %.0f ms", now() - t);
+	/* two at a time, one changed while it is played, half as strong, stopped */
+	struct ff_effect g = rumble(0x3000, 0x1000, 0);
+	ok(!ioctl(f, EVIOCSFF, &g) && g.id == 1, "effect %d", g.id);
+	play(f, 1, 1); MOTORS(u, 0x3010);
+	play(f, 0, 1); MOTORS(u, 0xF050); MOTORS(u, 0x3010);
+	g.u.rumble.strong_magnitude = 0x8000; ok(!ioctl(f, EVIOCSFF, &g) && g.id == 1, "changed");
+	MOTORS(u, 0x8010);
+	play(f, FF_GAIN, 0x8000); MOTORS(u, 0x4008);
+	play(f, FF_GAIN, 0xFFFF); MOTORS(u, 0x8010);
+	play(f, 1, 0); MOTORS(u, 0);
+	/* twice, with a pause before each */
+	e.replay.delay = 100; e.replay.length = 100; ioctl(f, EVIOCSFF, &e);
+	t = now(); play(f, 0, 2); MOTORS(u, 0xC040); MOTORS(u, 0); MOTORS(u, 0xC040); MOTORS(u, 0);
+	ok(now() - t > 350 && now() - t < 600, "twice in %.0f ms", now() - t);
+	/* a wave that swells */
+	struct ff_effect s = { .type = FF_PERIODIC, .id = -1, .replay.length = 400, .u.periodic = { .waveform = FF_SINE, .period = 50, .magnitude = -0x7FFF, .envelope = { .attack_length = 200, .attack_level = 0 } } };
+	ok(!ioctl(f, EVIOCSFF, &s) && s.id == 2, "wave %d", s.id);
+	play(f, 2, 1);
+	int last = -1, steps = 0; for (int v; (v = motors(u, 1000)) > 0; last = v, steps++) ok(v > last, "%x after %x", v, last);
+	ok(steps > 2 && steps < 12 && last >= 0xFEFE, "%d steps to %x", steps, last);
+	/* what is refused */
+	struct ff_effect x = s; x.u.periodic.waveform = FF_SAW_UP; ok(ioctl(f, EVIOCSFF, &x) < 0 && errno == EINVAL, "a wave it does not have");
+	x = s; x.id = 0; ok(ioctl(f, EVIOCSFF, &x) < 0 && errno == EINVAL, "another kind in its place");
+	x = e; x.id = 9; ok(ioctl(f, EVIOCSFF, &x) < 0 && errno == EINVAL, "a number that is not there");
+	x = e; x.id = -7; ok(ioctl(f, EVIOCSFF, &x) < 0 && errno == EINVAL, "a number below 0");
+	x = e; x.type = 0xFFFF; ok(ioctl(f, EVIOCSFF, &x) < 0 && errno == EINVAL, "a kind that is none");
+	ok(ioctl(f, EVIOCSFF, 0) < 0 && errno == EFAULT, "no address");
+	play(f, 15, 1); play(f, 0x5F, 1); play(f, 0xFFFF, 1); play(f, FF_GAIN, -1); play(f, FF_AUTOCENTER, 5);
+	ok(motors(u, 100) == -1, "events about nothing");
+	/* another program: its own effects, and no others; they go with it */
+	int o = open(p, O_RDWR);
+	x = e; ok(ioctl(o, EVIOCSFF, &x) < 0 && errno == EACCES, "an effect of somebody else is changed");
+	ok(ioctl(o, EVIOCRMFF, 0) < 0 && errno == EACCES, "or removed");
+	x = rumble(0x2000, 0x2000, 0); ok(!ioctl(o, EVIOCSFF, &x) && x.id == 3, "effect %d", x.id);
+	play(o, 3, 1); MOTORS(u, 0x2020);
+	close(o); MOTORS(u, 0);
+	ok(!ioctl(f, EVIOCRMFF, 1) && ioctl(f, EVIOCRMFF, 1) < 0 && errno == EINVAL && ioctl(f, EVIOCRMFF, -1) < 0 && ioctl(f, EVIOCRMFF, 1000) < 0, "removed once");
+	for (n = 0; n < 20; n++) { x = rumble(1, 1, 1); if (ioctl(f, EVIOCSFF, &x)) break; }
+	ok(n == 14 && errno == ENOSPC, "%d more", n);
+	/* the controller goes while it shakes */
+	play(f, 0, 100); close(u); usleep(300000);
+	ok(play(f, 0, 1) < 0 && errno == ENODEV && ioctl(f, EVIOCSFF, &e) < 0 && errno == ENODEV, "after it");
+	close(f);
+	/* one of which nothing is known has no motors */
+	u = hid("Plain Pad", pad_rd, sizeof pad_rd, 1); f = find("Plain Pad", p);
+	ok(ioctl(f, EVIOCSFF, &e) < 0 && errno == ENOSYS && play(f, 0, 1) > 0, "motors of a pad without");
+	close(u); close(f);
+}
+/* a device whose effects a program plays (Steam) */
+static void played(void)
+{
+	struct uinput_setup s = { .id = { BUS_USB, 0x28DE, 0x11FF, 1 }, .name = "Made Shaker" };
+	char p[300]; int st, u = open("/dev/uinput", O_RDWR);
+	ok(!ioctl(u, UI_SET_EVBIT, EV_KEY) && !ioctl(u, UI_SET_KEYBIT, BTN_SOUTH) && !ioctl(u, UI_SET_EVBIT, EV_FF) && !ioctl(u, UI_SET_FFBIT, FF_RUMBLE) && !ioctl(u, UI_SET_FFBIT, FF_GAIN), "bits");
+	ok(ioctl(u, UI_SET_FFBIT, 0x80) < 0 && errno == EINVAL, "a kind that is none");
+	ok(!ioctl(u, UI_DEV_SETUP, &s) && ioctl(u, UI_DEV_CREATE) < 0 && errno == EINVAL, "effects, but none at a time");
+	s.ff_effects_max = 4;
+	ok(!ioctl(u, UI_DEV_SETUP, &s) && !ioctl(u, UI_DEV_CREATE), "create");
+	int f = find("Made Shaker", p);
+	ok(f >= 0, "no event file"); if (f < 0) return;
+	pid_t c = fork();
+	if (!c) { /* it takes the first and its change, refuses the second, hears of all else, and goes with a question open */
+		static const char *said[] = { "upload 0 1000 old 0", "play 0 3", "upload 0 2000 old 1000", "upload 1 3000 old 0", "play 96 100", "erase 0", "upload 0 4000 old 0" };
+		close(f); alarm(10); bad = 0;
+		for (unsigned i = 0; i < sizeof said / sizeof *said; i++) {
+			struct input_event e; char t[64] = "?";
+			if (read(u, &e, sizeof e) != sizeof e) _exit(1);
+			if (e.type == EV_UINPUT && e.code == UI_FF_UPLOAD) {
+				struct uinput_ff_upload q = { .request_id = e.value };
+				ok(!ioctl(u, UI_BEGIN_FF_UPLOAD, &q), "begin");
+				sprintf(t, "upload %d %x old %x", q.effect.id, q.effect.u.rumble.strong_magnitude, q.old.u.rumble.strong_magnitude);
+				if (i == 6) { ok(!strcmp(t, said[i]), "%s, not %s", t, said[i]); ioctl(u, UI_DEV_DESTROY); break; }
+				q.retval = q.effect.id == 1 ? -ENOSPC : 0;
+				ok(!ioctl(u, UI_END_FF_UPLOAD, &q) && ioctl(u, UI_END_FF_UPLOAD, &q) < 0 && errno == EINVAL, "end, once");
+			} else if (e.type == EV_UINPUT && e.code == UI_FF_ERASE) {
+				struct uinput_ff_erase q = { .request_id = e.value };
+				ok(ioctl(u, UI_BEGIN_FF_UPLOAD, &(struct uinput_ff_upload) { .request_id = e.value }) < 0, "another kind of question");
+				ok(!ioctl(u, UI_BEGIN_FF_ERASE, &q) && !ioctl(u, UI_END_FF_ERASE, &q) && ioctl(u, UI_BEGIN_FF_ERASE, &q) < 0, "erase");
+				sprintf(t, "erase %d", q.effect_id);
+			} else if (e.type == EV_FF) sprintf(t, "play %d %d", e.code, e.value);
+			ok(!strcmp(t, said[i]), "%s, not %s", t, said[i]);
+		}
+		_exit(bad);
+	}
+	close(u);
+	struct ff_effect e = rumble(0x1000, 0, 100), g = rumble(0x3000, 0, 100);
+	ok(!ioctl(f, EVIOCSFF, &e) && e.id == 0, "first");
+	play(f, 0, 3); play(f, 3, 1);
+	e.u.rumble.strong_magnitude = 0x2000; ok(!ioctl(f, EVIOCSFF, &e), "changed");
+	ok(ioctl(f, EVIOCSFF, &g) < 0 && errno == ENOSPC, "refused by the program");
+	play(f, FF_GAIN, 100);
+	ok(!ioctl(f, EVIOCRMFF, 0), "remove");
+	g.u.rumble.strong_magnitude = 0x4000; g.id = -1;
+	double t = now(); ok(ioctl(f, EVIOCSFF, &g) < 0 && errno == ENODEV && now() - t < 1500, "the program ends instead of an answer (%.0f ms)", now() - t);
+	ok(waitpid(c, &st, 0) == c && !st, "the program behind it: %x", st);
+	close(f);
+}
+static int shake(const char *name)
+{
+	char p[300]; int f = -1;
+	for (int i = 0; i < 10 && f < 0; i++) f = find(name, p);
+	struct ff_effect e = rumble(0xFFFF, 0x8000, 500), g = rumble(0, 0x4000, 0);
+	if (f < 0 || ioctl(f, EVIOCSFF, &e) || play(f, e.id, 1) < 0) { printf("shake: %s: %s\n", name, strerror(errno)); return 1; }
+	usleep(800000);
+	ioctl(f, EVIOCSFF, &g); play(f, g.id, 1); usleep(300000);
+	printf("shake: %s has shaken\n", name);
+	return 0;
+}
+
 static int watch(const char *name, int seconds)
 {
 	char p[300]; int f = -1;
@@ -239,7 +392,8 @@ static int watch(const char *name, int seconds)
 int main(int argc, char **argv)
 {
 	if (argc == 4 && !strcmp(argv[1], "watch")) return watch(argv[2], atoi(argv[3]));
-	controllers(); pens(); screens(); made();
+	if (argc == 3 && !strcmp(argv[1], "shake")) return shake(argv[2]);
+	controllers(); pens(); screens(); made(); shaking(); played();
 	printf("inputdev: %s\n", bad ? "FAILED" : "all ok");
 	return !!bad;
 }

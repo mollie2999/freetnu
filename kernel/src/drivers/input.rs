@@ -361,7 +361,7 @@ fn bitmap(bits: &[usize]) -> String {
 /// What the files in /sys say of a device; `parent` is below /sys/devices.
 pub struct Sys {
     pub d: usize, pub name: String, pub phys: String, pub id: [u16; 4], pub ev: Vec<usize>, pub tag_ev: Vec<usize>, pub keys: Vec<usize>, pub rel: Vec<usize>, pub msc: Vec<usize>, pub sw: Vec<usize>,
-    pub led: Vec<usize>, pub abs: Vec<usize>, pub props: Vec<usize>, pub parent: String, pub uevent: &'static str, pub tag: String, pub gid: u32,
+    pub led: Vec<usize>, pub ff: Vec<usize>, pub abs: Vec<usize>, pub props: Vec<usize>, pub parent: String, pub uevent: &'static str, pub tag: String, pub gid: u32,
 }
 fn sys(d: usize) -> Sys {
     let x = desc(d);
@@ -371,7 +371,7 @@ fn sys(d: usize) -> Sys {
     let tag_ev = if d == TABLET { alloc::vec![0, 1, 3] } else { x.ev.to_vec() };
     let tag = match d { KBD => "KEYBOARD=1\nID_INPUT_KEY", MOUSE | TABLET => "MOUSE", TOUCHPAD => "TOUCHPAD", _ => "KEY" };
     Sys { d, name: dev_name(d), phys: String::from(x.phys), id: ids(d), ev: x.ev.to_vec(), tag_ev, keys: (x.keys)(), rel: x.rel.to_vec(), msc: x.msc.to_vec(), sw: x.sw.to_vec(),
-        led: if d == KBD { LAMPS.to_vec() } else { Vec::new() }, abs: x.abs.to_vec(), props: (x.props)(), parent: String::from(x.parent), uevent: x.uevent, tag: format!("ID_INPUT=1\nID_INPUT_{}=1", tag), gid: 13 }
+        led: if d == KBD { LAMPS.to_vec() } else { Vec::new() }, ff: Vec::new(), abs: x.abs.to_vec(), props: (x.props)(), parent: String::from(x.parent), uevent: x.uevent, tag: format!("ID_INPUT=1\nID_INPUT_{}=1", tag), gid: 13 }
 }
 /// One of the fixed devices is there.
 pub fn register(d: usize) { describe(&sys(d)); }
@@ -398,20 +398,20 @@ pub fn describe(x: &Sys) {
         link(&format!("{}/subsystem", pdir), &format!("{}bus/serio", up(&pdir)));
         link(&format!("/sys/bus/serio/devices/{}", serio), &format!("../../../devices/{}", x.parent));
     }
-    let (ev, key, rel, msc, sw, abs, led, props) = (bitmap(&x.ev), bitmap(&x.keys), bitmap(&x.rel), bitmap(&x.msc), bitmap(&x.sw), bitmap(&x.abs), bitmap(&x.led), bitmap(&x.props));
+    let (ev, ff, key, rel, msc, sw, abs, led, props) = (bitmap(&x.ev), bitmap(&x.ff), bitmap(&x.keys), bitmap(&x.rel), bitmap(&x.msc), bitmap(&x.sw), bitmap(&x.abs), bitmap(&x.led), bitmap(&x.props));
     let id = x.id;
     let product = format!("{:x}/{:x}/{:x}/{:x}", id[0], id[1], id[2], id[3]);
     file(&format!("{}/name", idir), &format!("{}\n", x.name));
     file(&format!("{}/phys", idir), &format!("{}\n", x.phys));
     file(&format!("{}/properties", idir), &format!("{}\n", props));
-    file(&format!("{}/uevent", idir), &format!("PRODUCT={}\nNAME=\"{}\"\nPHYS=\"{}\"\nPROP={}\nEV={}\nKEY={}\nREL={}\nABS={}\nMSC={}\nLED={}\nSW={}\n",
-        product, x.name, x.phys, props, bitmap(&x.tag_ev), key, rel, abs, msc, led, sw));
+    file(&format!("{}/uevent", idir), &format!("PRODUCT={}\nNAME=\"{}\"\nPHYS=\"{}\"\nPROP={}\nEV={}\nKEY={}\nREL={}\nABS={}\nMSC={}\nLED={}\nFF={}\nSW={}\n",
+        product, x.name, x.phys, props, bitmap(&x.tag_ev), key, rel, abs, msc, led, ff, sw));
     link(&format!("{}/subsystem", idir), &format!("{}class/input", up(&idir)));
     for (f, v) in [("bustype", id[0]), ("vendor", id[1]), ("product", id[2]), ("version", id[3])] {
         file(&format!("{}/id/{}", idir, f), &format!("{:04x}\n", v));
     }
     for (f, v) in [("ev", &ev), ("key", &key), ("rel", &rel), ("abs", &abs), ("msc", &msc), ("led", &led),
-        ("snd", &String::from("0")), ("sw", &sw), ("ff", &String::from("0"))] {
+        ("snd", &String::from("0")), ("sw", &sw), ("ff", &ff)] {
         file(&format!("{}/capabilities/{}", idir, f), &format!("{}\n", v));
     }
     file(&format!("{}/dev", edir), &format!("13:{}\n", 64 + d));
@@ -533,7 +533,7 @@ pub fn devices() -> String {
     for x in fixed.chain(super::evdev::list()) {
         s.push_str(&format!("I: Bus={:04x} Vendor={:04x} Product={:04x} Version={:04x}\nN: Name=\"{}\"\nP: Phys={}\nS: Sysfs=/devices/{}/input/input{}\nU: Uniq=\nH: Handlers=event{} \nB: PROP={}\nB: EV={}\n",
             x.id[0], x.id[1], x.id[2], x.id[3], x.name, x.phys, x.parent, x.d, x.d, bitmap(&x.props), bitmap(&x.ev)));
-        for (n, l) in [("KEY", &x.keys), ("REL", &x.rel), ("ABS", &x.abs), ("MSC", &x.msc), ("LED", &x.led), ("SW", &x.sw)] {
+        for (n, l) in [("KEY", &x.keys), ("REL", &x.rel), ("ABS", &x.abs), ("MSC", &x.msc), ("LED", &x.led), ("FF", &x.ff), ("SW", &x.sw)] {
             if !l.is_empty() { s.push_str(&format!("B: {}={}\n", n, bitmap(l))); }
         }
         s.push('\n');

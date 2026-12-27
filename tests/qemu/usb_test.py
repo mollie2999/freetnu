@@ -114,6 +114,10 @@ def fail_ok(w):
 
 ok = lambda *words: lambda log: [(w, bool(re.search(w, log, re.M))) for w in words]
 # name: (script, arguments, verdict)
+# what the three kinds of Microsoft's controllers have to hear: both motors, none, the weak one
+SHAKEN = [["00 08 00 ff 80 00 00 00", "00 08 00 00 00 00 00 00", "00 08 00 00 40 00 00 00"],
+          ["00 01 0f c0 00 ff 80 00 00 00 00 00", "00 01 0f c0 00 00 00 00 00 00 00 00", "00 01 0f c0 00 00 40 00 00 00 00 00"],
+          ["09 00 .. 09 00 0f 00 00 64 33 ff 00 ff", "09 00 .. 09 00 0f 00 00 00 00 ff 00 ff", "09 00 .. 09 00 0f 00 00 00 1a ff 00 ff"]]
 CASES = {
     "devcheck": ("devcheck", lambda t: PROGS + "-audiodev none,id=a -device intel-hda -device hda-duplex,audiodev=a ", ok("DEVCHECK-OK sound", "DEVCHECK-OK hid", "\nanna hears", "\neva stays out", "\neva audio video", "\neva video")),
     "usbfs": ("usbfs", lambda t: PROGS + X + "-device usb-ccid,bus=x.0,port=1 -device usb-mouse,bus=x.0,port=2 ", usbfs_ok),
@@ -129,8 +133,8 @@ CASES = {
     "iphone": ("iphone", iphone, iphone_ok),
     "stick": ("stick", lambda t: X, ok(r"(?i)rtw")),
     "camera": ("camera", camera, ok("CAMERA-OK")),
-    "inputdev": ("inputdev", lambda t: PROGS, ok("inputdev: all ok")),
-    **{f"xpad{k}": ("xpad", lambda t, k=k: PROGS + X + f"-device usb-testxpad,kind={k} ", ok(r"FreeTNU Test Controller")) for k in range(3)},
+    "inputdev": ("inputdev", lambda t: PROGS, ok("inputdev: all ok", "all ok\n[^F]*inputdev: all ok")),
+    **{f"xpad{k}": ("xpad", lambda t, k=k: PROGS + X + f"-device usb-testxpad,kind={k} ", ok(r"FreeTNU Test Controller", "has shaken", *[f"xpad: told {m}" for m in SHAKEN[k]])) for k in range(3)},
     "touchpad": ("touchpad", pad(), pad_ok),
     "touchpad-irq": ("touchpad", pad("22", dev=",gsi=22"), pad_ok),
     "touchscreen": ("touchscreen", pad("40", "screen", dev=",screen=1"), screen_ok),
@@ -148,7 +152,7 @@ def run(iso, name, port, keep):
         if keep: open(f"{keep}/{name}.out", "w").write(r.stdout + r.stderr)
         text = open(log, "rb").read().decode(errors="replace").replace("\r", "") if os.path.exists(log) else ""
         text = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", text)
-        bad = [w for w, good in verdict(text) if not good]
+        bad = [w for w, good in verdict(text + "\n" + r.stderr) if not good]
         bad += re.findall(r"KERNEL PANIC.*|SELF-TEST FAILED.*|lockup:.*" + ("" if name.startswith("fail-") else r"|guard: .*"), text)[:3]
         if "TIMEOUT" in r.stdout: bad.append(re.search(".*TIMEOUT.*", r.stdout)[0])
         # what a simulated device says that a real one would not accept

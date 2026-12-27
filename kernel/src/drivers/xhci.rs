@@ -113,7 +113,9 @@ static ASK: AtomicU64 = AtomicU64::new(1);
 /// What `Hc::nap` sleeps on, by a number of what it waits for (two that share one are woken for nothing).
 fn chan(n: u64) -> usize { static AT: [u8; 1024] = [0; 1024]; &AT as *const u8 as usize + (n % 1024) as usize }
 
-struct Out { dci: u8, ring: Ring, buf: u64, n: u8 }
+struct Out { dci: u8, ring: Ring, buf: u64, n: u8,
+    /// messages that the device has not taken yet, and the last one about its motors, if that has to wait
+    busy: u8, next: Option<Vec<u8>> }
 #[allow(dead_code)]
 struct Keyboard { slot: u8, dci: u8, ring: Ring, buf_phys: u64, port: u8, mouse: bool, iface: u8,
     /// its reports as they are; they are nothing else (no input device)
@@ -679,6 +681,12 @@ impl Hc {
                 }
                 if ep == 1 { if !self.bsd_event(slot, 1, t) { self.ask_event(slot, t); } return; }
                 if self.stream_event(slot, ep, t) || self.bsd_event(slot, ep, t) || self.urb_event(slot, ep, t) || self.job_event(slot, ep, t) { return; }
+                if let Some(i) = self.kbds.iter().position(|k| k.slot == slot && k.out.as_ref().is_some_and(|o| o.dci == ep)) {
+                    let Some(o) = &mut self.kbds[i].out else { return };
+                    o.busy = o.busy.saturating_sub(1);
+                    if t[2] >> 24 == 1 { if let Some(m) = o.next.take() { self.say(i, &m); } }
+                    return;
+                }
                 if let Some(i) = self.kbds.iter().position(|k| k.slot == slot && k.dci == ep) {
                     let code = t[2] >> 24;
                     if matches!(code, 26 | 27) { return; } // stopped by us
@@ -1275,11 +1283,14 @@ impl Hc {
                     let ring = self.ring()?;
                     conf.push((dci, 7, mps, int, 0, ring.phys));
                     let out = match eps[1] {
-                        Some((a, mps, int)) => { let (d, r) = (((a & 0xF) * 2) as u32, self.ring()?); conf.push((d, 3, mps, int, 0, r.phys)); Some(Out { dci: d as u8, ring: r, buf: self.page()?, n: 0 }) }
+                        Some((a, mps, int)) => { let (d, r) = (((a & 0xF) * 2) as u32, self.ring()?); conf.push((d, 3, mps, int, 0, r.phys)); Some(Out { dci: d as u8, ring: r, buf: self.page()?, n: 0, busy: 0, next: None }) }
                         None => None,
                     };
                     dev.claims.push((iface, 0));
-                    let (h, first) = Hid::xbox(way, self.who(&dev, iface));
+                    let mut who = self.who(&dev, iface);
+                    let uid = dev.uid;
+                    if out.is_some() { who.tell = Some(alloc::sync::Arc::new(move |m: &[u8]| shake(uid, iface, m))); }
+                    let (h, first) = Hid::xbox(way, who);
                     new.push((Keyboard { slot, dci: dci as u8, ring, buf_phys: self.page()?, port: root, mouse: true, iface, raw: None, only: false, len: mps.clamp(1, 1024) as usize, h, out, addr, again: None, errs: 0, leds: None, lamps: None, idle: None }, first));
                 }
                 self.configure(&dev, &conf, None)?;
@@ -1362,7 +1373,7 @@ impl Hc {
         let mut place = alloc::format!("{}", d.root);
         for k in 0..d.depth { let p = (d.route >> (4 * k)) & 0xF; if p != 0 { let _ = write!(place, ".{}", p); } }
         let pci = alloc::format!("{:04x}:{:02x}:{:02x}.{}", 0, self.pci.bus, self.pci.dev, self.pci.func);
-        Who { name: if name.trim().is_empty() { alloc::format!("USB device {:04x}:{:04x}", w(8), w(10)) } else { String::from(name.trim()) }, phys: alloc::format!("usb-{}-{}/input{}", pci, place, iface), id: [3, w(8), w(10), w(12)], uniq: d.names[2].clone() }
+        Who { name: if name.trim().is_empty() { alloc::format!("USB device {:04x}:{:04x}", w(8), w(10)) } else { String::from(name.trim()) }, phys: alloc::format!("usb-{}-{}/input{}", pci, place, iface), id: [3, w(8), w(10), w(12)], uniq: d.names[2].clone(), tell: None }
     }
 
     /// Read what the reports of a HID interface hold (`buf`: a page for it).
@@ -1401,7 +1412,9 @@ impl Hc {
     /// `only`: it is no input device.
     fn hid_new(&self, dev: &Dev, h: HidIf, idle: Option<u64>, only: bool, ring: Ring, page: u64) -> Option<Keyboard> {
         let (addr, mps, _) = h.ep?;
-        let who = self.who(dev, h.iface);
+        let mut who = self.who(dev, h.iface);
+        let (uid, n, ep) = (dev.uid, h.iface, h.out);
+        who.tell = Some(alloc::sync::Arc::new(move |m: &[u8]| { let _ = match ep { Some(ep) => hid_send(uid, n, ep, m), None => hid_request(uid, n, true, hidraw::OUTPUT, m[0], &mut m.to_vec()).map(|_| ()) }; }));
         let (is_kbd, iface) = (h.is_kbd(), h.iface);
         // A report can take several packets, and one that fills its packet does not end the
         // transfer: with more room than whole packets the next report goes into the same one.
@@ -1504,6 +1517,9 @@ impl Hc {
     fn say(&mut self, i: usize, m: &[u8]) {
         let k = &mut self.kbds[i];
         let Some(o) = &mut k.out else { return };
+        // (one that takes nothing any more is told nothing more)
+        if o.busy >= 32 { return; }
+        o.busy += 1;
         let (slot, dci, n) = (k.slot, o.dci, m.len().min(64));
         let at = o.buf + (o.n % 64) as u64 * 64;
         o.n = o.n.wrapping_add(1);
@@ -3317,6 +3333,16 @@ pub fn hid_request(uid: u32, iface: u8, set: bool, kind: u8, id: u8, data: &mut 
         hc.let_go(page);
         r.map(|_| n)
     })
+}
+/// A message for the motors of one of Microsoft's controllers. Only the last one counts, if it does not take
+/// them as fast as they come.
+fn shake(uid: u32, iface: u8, m: &[u8]) {
+    let _ = with_uid(uid, |hc, di| {
+        let slot = hc.devs[di].slot;
+        let Some(i) = hc.kbds.iter().position(|k| k.slot == slot && k.iface == iface) else { return Err(-19) };
+        match &mut hc.kbds[i].out { Some(o) if o.busy >= 2 => o.next = Some(m.to_vec()), _ => hc.say(i, m) }
+        Ok(())
+    });
 }
 /// A report for a HID interface that has the endpoint `ep` for them; until it has arrived, or 5 seconds.
 pub fn hid_send(uid: u32, iface: u8, ep: u8, data: &[u8]) -> Result<(), i64> {

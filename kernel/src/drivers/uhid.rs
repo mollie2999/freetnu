@@ -114,7 +114,7 @@ impl crate::fs::devfile::DevFile for File {
                 let Some(rd) = d.get(280..280 + size).filter(|r| !r.is_empty() && size <= 4096) else { return -22 };
                 if self.0.h.lock().is_some() { return -114; }
                 let text = |b: &[u8]| String::from_utf8_lossy(&b[..b.iter().position(|c| *c == 0).unwrap_or(b.len())]).into_owned();
-                let who = Who { name: text(&d[4..132]), phys: text(&d[132..196]), id: [r16(262) as u16, r16(264) as u16, r16(268) as u16, r16(272) as u16], uniq: text(&d[196..260]) };
+                let who = Who { name: text(&d[4..132]), phys: text(&d[132..196]), id: [r16(262) as u16, r16(264) as u16, r16(268) as u16, r16(272) as u16], uniq: text(&d[196..260]), tell: Some({ let u = Arc::downgrade(&self.0); Arc::new(move |m: &[u8]| if let Some(u) = u.upgrade() { let _ = u.send(hidraw::OUTPUT, m, false); }) }) };
                 let h = Hid::of(touchpad::parse_descriptor(rd), &who);
                 if h.absolute() && crate::fs::vfs::lookup("/dev/input/event4", true).is_err() { super::input::register(super::input::TABLET); }
                 crate::klog!("uhid: {}", who.name);

@@ -820,7 +820,7 @@ fn setup(path: &str, hid: &str, slow: bool, second: bool) -> Result<Pad, String>
     let own = super::hiddev::wanted(&pad.fields) && !pad.fields.iter().any(|f| f.top == (0x0D, 0x05));
     if own || second && pointer || pad.fields.iter().any(|f| f.kind == Kind::Input && f.top == (1, 6)) && !pointer {
         if let Some((rid, set)) = super::hiddev::touch_mode(&pad.fields) { if let Err(e) = pad.set_feature(rid, &set) { note(&format!("touch screen mode: {}", e)); } }
-        let who = super::hiddev::Who { name: format!("{}:00 {:04X}:{:04X}", hid, pad.vid, pad.pid), phys: format!("i2c-{}:00", hid), id: [0x18, pad.vid, pad.pid, 0x100], uniq: String::new() };
+        let who = super::hiddev::Who { name: format!("{}:00 {:04X}:{:04X}", hid, pad.vid, pad.pid), phys: format!("i2c-{}:00", hid), id: [0x18, pad.vid, pad.pid, 0x100], uniq: String::new(), tell: None };
         // (after a sleep it keeps the device files it has)
         if second && known(path) { return Ok(pad); }
         let input: Vec<Field> = pad.fields.iter().filter(|f| f.kind == Kind::Input).cloned().collect();

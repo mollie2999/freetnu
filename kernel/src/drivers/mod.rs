@@ -22,6 +22,7 @@ pub mod hid;
 pub mod hiddev;
 pub mod hidraw;
 pub mod evdev;
+pub mod ff;
 pub mod rfkill;
 pub mod ttyusb;
 pub mod uhid;
