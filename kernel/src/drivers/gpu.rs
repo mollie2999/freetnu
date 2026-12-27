@@ -629,9 +629,12 @@ pub fn report() -> String {
     let gpus = GPUS.lock();
     for g in gpus.iter() {
         let st = match power_state(&g.pci) { Some(0) => "D0", Some(1) => "D1", Some(2) => "D2", Some(3) => "D3hot", Some(4) => "D3cold", _ => "?" };
-        let _ = writeln!(s, "gpu: {:02x}:{:02x}.{} vendor={} id={:04x}:{:04x} family=\"{}\" gen={} boot_display={} power={} driver={}",
-            g.pci.bus, g.pci.dev, g.pci.func, g.vendor, g.pci.vendor, g.pci.device, g.family, g.gen, g.boot as u8, st,
-            bound_driver(&g.pci).unwrap_or(if g.boot && fb { "simpledrm" } else { "none" }));
+        let driver = bound_driver(&g.pci).unwrap_or(if g.boot && fb { "simpledrm" } else { "none" });
+        let _ = write!(s, "gpu: {:02x}:{:02x}.{} vendor={} id={:04x}:{:04x} family=\"{}\" gen={} boot_display={} power={} driver={}",
+            g.pci.bus, g.pci.dev, g.pci.func, g.vendor, g.pci.vendor, g.pci.device, g.family, g.gen, g.boot as u8, st, driver);
+        // (only a virtual machine's display may have a driver and yet no 3D)
+        if driver == "virtio_gpu" { s.push_str(if crate::compat::gfx::renders() { " render=host" } else { " render=none" }); }
+        s.push('\n');
     }
     for g in gpus.iter().filter(|g| !g.boot && g.pci.bus != 0) { s.push_str(&pcipower::report(at(&g.pci))); }
     s.push_str(&crate::compat::nvidia::report());
