@@ -9,9 +9,8 @@
 //! 8 kHz samples, or mSBC at 16 kHz.
 use crate::dev::Addr;
 use crate::hci::now;
-use crate::l2cap::RFCOMM;
+use crate::rfcomm::What;
 use crate::Bt;
-use alloc::collections::VecDeque;
 use tnu::dbus::{as_, asv, o, s, Msg, Val};
 use tnu::prelude::*;
 use tnu::sys;
@@ -20,10 +19,6 @@ use tnu::sys;
 pub const CHANNEL: u8 = 13;
 pub const MANAGER: &str = "org.hsphfpd.ApplicationManager"; pub const ENDPOINT: &str = "org.hsphfpd.Endpoint"; const AGENT: &str = "org.hsphfpd.AudioAgent";
 const CVSD: u8 = 1; const MSBC: u8 = 2;
-/// Bytes a frame of RFCOMM may have here
-const FRAME: usize = 667;
-// frame types (with the poll bit where it belongs)
-const SABM: u8 = 0x3F; const UA: u8 = 0x73; const DM: u8 = 0x1F; const DISC: u8 = 0x53; const UIH: u8 = 0xEF; const UIH_PF: u8 = 0xFF;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Voice { Off, Codec, Linking, Handing, On, Ending }
@@ -31,13 +26,9 @@ pub enum Voice { Off, Codec, Linking, Handing, On, Ending }
 /// The sound server: its name, its object, and an agent for each codec it knows
 pub struct Agent { pub who: String, path: String, codecs: Vec<(String, String)>, asked: u32 }
 
-/// One headset: its multiplexer, the channel of the commands, the voice
+/// One headset: the line of the commands, the voice
 pub struct Hf {
-    pub h: u16, pub dev: Addr, cid: u16,
-    /// who opened the multiplexer: this side
-    ours: bool, dlci: u8, open: bool,
-    /// the largest frame it takes; frames we may send, frames it may
-    size: usize, credits: usize, given: usize, flow: bool, out: VecDeque<Vec<u8>>,
+    pub h: u16, pub dev: Addr, dlci: u8,
     line: Vec<u8>,
     features: u32, codecs: Vec<u8>, pub ready: bool, codec: u8,
     /// mSBC did not work with it; it is hidden for a moment, so that the sound
@@ -46,17 +37,6 @@ pub struct Hf {
     pub voice: Voice, pub sco: Option<u16>, try_: usize, pub sock: Option<i32>, acquire: Option<Msg>, handed: u32, until: u64,
 }
 
-/// CRC of GSM 07.10 (reversed 0x07) over the head of a frame
-fn fcs(d: &[u8]) -> u8 { let mut c = 0xFFu8; for b in d { c ^= b; for _ in 0..8 { c = if c & 1 != 0 { c >> 1 ^ 0xE0 } else { c >> 1 }; } } 0xFF - c }
-fn frame(addr: u8, kind: u8, credits: Option<u8>, d: &[u8]) -> Vec<u8> {
-    let mut f = vec![addr, kind];
-    if d.len() < 128 { f.push((d.len() as u8) << 1 | 1); } else { f.push((d.len() as u8) << 1); f.push((d.len() >> 7) as u8); }
-    let c = if kind & 0xEF == UIH { fcs(&f[..2]) } else { fcs(&f) };
-    f.extend(credits);
-    f.extend_from_slice(d);
-    f.push(c);
-    f
-}
 fn path(a: &Addr) -> String { format!("/hfp{}", crate::bluez::path(a)) }
 
 /// Ways to ask for the voice link, the best first: (latency, voice setting,
@@ -82,138 +62,40 @@ impl Bt {
         for h in late { self.hf_failed(h, "the headset does not answer"); }
     }
     pub fn hf_connect(&mut self, h: u16) {
-        let Some(c) = self.conn(h) else { return };
-        c.hf_tried = true;
-        if !c.chans.iter().any(|x| x.psm == RFCOMM) { self.l2_open(h, RFCOMM); }
-    }
-    /// The channel for RFCOMM is open: `out` if we asked for it.
-    pub fn hf_opened(&mut self, h: u16, cid: u16, out: bool) {
-        let Some(d) = self.dev_of(h) else { return };
-        let (dev, ch) = (d.addr, d.hfp);
-        if self.hfs.iter().any(|x| x.h == h) { return self.l2_close(h, cid); }
         if let Some(c) = self.conn(h) { c.hf_tried = true; }
-        self.hfs.push(Hf { h, dev, cid, ours: out, dlci: if out { ch << 1 } else { 0 }, open: false, size: 127, credits: 0, given: 0, flow: false, out: VecDeque::new(), line: Vec::new(),
-            features: 0, codecs: vec![CVSD], ready: false, codec: CVSD, narrow: false, hidden: false, voice: Voice::Off, sco: None, try_: 0, sock: None, acquire: None, handed: 0, until: 0 });
-        if out { self.hf_raw(h, frame(3, SABM, None, &[])); }
+        let ch = self.dev_of(h).map_or(0, |d| d.hfp);
+        if ch != 0 && !self.rf_has(h, What::Hands) { self.rf_open(h, ch, What::Hands); }
     }
+    /// The line of the commands is there.
+    pub fn hf_opened(&mut self, h: u16, dlci: u8) {
+        let Some(dev) = self.dev_of(h).map(|d| d.addr) else { return };
+        if let Some(c) = self.conn(h) { c.hf_tried = true; }
+        self.hfs.push(Hf { h, dev, dlci, line: Vec::new(), features: 0, codecs: vec![CVSD], ready: false, codec: CVSD, narrow: false, hidden: false, voice: Voice::Off, sco: None, try_: 0, sock: None, acquire: None, handed: 0, until: 0 });
+    }
+    /// It is gone, or did not come about.
     pub fn hf_closed(&mut self, h: u16) {
+        if self.dev_of(h).is_some_and(|d| !d.has(0x110B)) { self.connect_failed(h, "the device refused the connection"); }
         let Some(i) = self.hfs.iter().position(|x| x.h == h) else { return };
         self.hf_quiet(h, "the headset is gone");
         let x = self.hfs.remove(i);
         if let Some(sco) = x.sco { self.hci.cmd(0x0406, &[sco as u8, (sco >> 8) as u8, 0x13]); self.hci.usb.voice_off(); }
-        self.l2_close(h, x.cid);
         self.dirty = true;
-    }
-
-    // -------------------------------------------------------------- RFCOMM
-
-    fn hf_raw(&mut self, h: u16, f: Vec<u8>) {
-        let Some(cid) = self.hf(h).map(|x| x.cid) else { return };
-        if let Some(d) = self.conns.iter().find(|c| c.h == h).and_then(|c| c.chans.iter().find(|x| x.cid == cid)).map(|x| x.dcid) { self.l2_send(h, d, &f); }
-    }
-    /// A message on the multiplexer's own channel
-    fn hf_mux(&mut self, h: u16, kind: u8, cmd: bool, d: &[u8]) {
-        let Some(x) = self.hf(h) else { return };
-        let mut m = vec![kind | (cmd as u8) << 1 | 1, (d.len() as u8) << 1 | 1];
-        m.extend_from_slice(d);
-        let a = 1 | (x.ours as u8) << 1;
-        self.hf_raw(h, frame(a, UIH, None, &m));
-    }
-    /// The parameters of the channel, and the first credits
-    fn hf_params(&mut self, h: u16, cmd: bool, dlci: u8) {
-        let Some(x) = self.hf(h) else { return };
-        x.given = 7;
-        let cid = x.cid;
-        let n = if cmd { FRAME } else { x.size };
-        let n = self.conns.iter().find(|c| c.h == h).and_then(|c| c.chans.iter().find(|x| x.cid == cid)).map_or(n, |c| n.min(c.mtu - 5)) as u16;
-        self.hf_mux(h, 0x80, cmd, &[dlci, if cmd { 0xF0 } else { 0xE0 }, 7, 0, n as u8, (n >> 8) as u8, 0, 7]);
-    }
-    fn hf_write(&mut self, h: u16) {
-        loop {
-            let Some(x) = self.hf(h) else { return };
-            if !x.open || (x.flow && x.credits == 0) { return; }
-            let Some(d) = x.out.pop_front() else { return };
-            if x.flow { x.credits -= 1; }
-            let a = 1 | (x.ours as u8) << 1 | x.dlci << 2;
-            self.hf_raw(h, frame(a, UIH, None, &d));
-        }
-    }
-    pub fn hf_frame(&mut self, h: u16, d: &[u8]) {
-        if d.len() < 4 { return; }
-        let (a, kind) = (d[0], d[1]);
-        let (n, at) = if d[2] & 1 != 0 { ((d[2] >> 1) as usize, 3) } else { ((d[2] >> 1) as usize | (d[3] as usize) << 7, 4) };
-        let head = if kind & 0xEF == UIH { &d[..2] } else { &d[..at] };
-        if d[d.len() - 1] != fcs(head) { return; }
-        let dlci = a >> 2;
-        let Some(x) = self.hf(h) else { return };
-        // (a frame that gives credits has them before its data)
-        let at = if kind == UIH_PF && dlci != 0 && x.flow { x.credits += d.get(at).copied().unwrap_or(0) as usize; at + 1 } else { at };
-        let Some(b) = d.get(at..at + n).filter(|_| at + n < d.len()) else { return };
-        match kind {
-            SABM => {
-                let known = dlci == 0 || (dlci >> 1 == CHANNEL && (dlci & 1 == 1) == x.ours);
-                self.hf_raw(h, frame(a, if known { UA } else { DM }, None, &[]));
-                if known && dlci != 0 { self.hf_begun(h, dlci); }
-            }
-            UA if dlci == 0 && x.ours && !x.open => { let n = x.dlci; self.hf_params(h, true, n) }
-            UA if dlci == x.dlci && !x.open => self.hf_begun(h, dlci),
-            UA => {}
-            DM | 0x0F => self.hf_closed(h),
-            DISC => { let all = dlci == 0 || dlci == x.dlci; self.hf_raw(h, frame(a, UA, None, &[])); if all { self.hf_closed(h); } }
-            UIH | UIH_PF if dlci == 0 => { let b = b.to_vec(); self.hf_control(h, &b) }
-            UIH | UIH_PF if dlci == x.dlci && x.open => {
-                if !b.is_empty() {
-                    x.given = x.given.saturating_sub(1);
-                    x.line.extend_from_slice(b);
-                    if x.line.len() > 1024 { x.line.clear(); }
-                }
-                if x.flow && x.given < 4 { x.given += 7; let a = 1 | (x.ours as u8) << 1 | dlci << 2; self.hf_raw(h, frame(a, UIH_PF, Some(7), &[])); }
-                self.hf_write(h);
-                while let Some(l) = self.hf(h).and_then(|x| { let i = x.line.iter().position(|c| *c == b'\r')?; Some(x.line.drain(..=i).collect::<Vec<u8>>()) }) {
-                    let l = String::from_utf8_lossy(&l).trim().to_string();
-                    if !l.is_empty() { self.hf_at(h, &l); }
-                }
-            }
-            _ => {}
-        }
-    }
-    /// The channel of the commands is there.
-    fn hf_begun(&mut self, h: u16, dlci: u8) {
-        let Some(x) = self.hf(h) else { return };
-        if x.open { return; }
-        (x.dlci, x.open) = (dlci, true);
-        self.hf_mux(h, 0xE0, true, &[dlci << 2 | 3, 0x8D]); // ready to send and to receive
-        self.hf_write(h);
-    }
-    fn hf_control(&mut self, h: u16, b: &[u8]) {
-        if b.len() < 2 { return; }
-        let (kind, cmd, d) = (b[0] & 0xFC, b[0] & 2 != 0, &b[2..]);
-        let Some(x) = self.hf(h) else { return };
-        match kind {
-            0x80 if d.len() >= 8 => {
-                x.size = (u16::from_le_bytes([d[4], d[5]]) as usize).clamp(23, FRAME);
-                x.flow = d[1] >> 4 == if cmd { 0xF } else { 0xE };
-                if x.flow { x.credits = d[7] as usize & 7; }
-                if cmd { return self.hf_params(h, false, d[0]); }
-                let a = 3 | x.dlci << 2;
-                self.hf_raw(h, frame(a, SABM, None, &[]));
-            }
-            0xE0 if cmd => self.hf_mux(h, 0xE0, false, d),
-            0x90 if cmd => { let d = if d.len() == 1 { vec![d[0], 3, 3, 0, 0x11, 0x13, 0, 0] } else { d.to_vec() }; self.hf_mux(h, 0x90, false, &d) } // the speed of a line there is not
-            0x50 | 0x20 | 0xA0 | 0x60 if cmd => self.hf_mux(h, kind, false, d),
-            0xC0 => {}
-            _ if cmd => self.hf_mux(h, 0x10, false, &[b[0]]),
-            _ => {}
-        }
     }
 
     // -------------------------------------------------------------- the commands
 
-    fn hf_say(&mut self, h: u16, t: &str) {
+    pub fn hf_data(&mut self, h: u16, b: &[u8]) {
         let Some(x) = self.hf(h) else { return };
-        let t = format!("\r\n{}\r\n", t);
-        for p in t.as_bytes().chunks(x.size) { x.out.push_back(p.to_vec()); }
-        self.hf_write(h);
+        x.line.extend_from_slice(b);
+        if x.line.len() > 1024 { x.line.clear(); }
+        while let Some(l) = self.hf(h).and_then(|x| { let i = x.line.iter().position(|c| *c == b'\r')?; Some(x.line.drain(..=i).collect::<Vec<u8>>()) }) {
+            let l = String::from_utf8_lossy(&l).trim().to_string();
+            if !l.is_empty() { self.hf_at(h, &l); }
+        }
+    }
+    fn hf_say(&mut self, h: u16, t: &str) {
+        let Some(n) = self.hf(h).map(|x| x.dlci) else { return };
+        self.rf_send(h, n, format!("\r\n{}\r\n", t).as_bytes());
     }
     fn hf_at(&mut self, h: u16, l: &str) {
         let up = l.to_ascii_uppercase();

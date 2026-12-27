@@ -37,6 +37,8 @@ pub struct Dev {
     pub desc: Vec<u8>, pub ids: (u16, u16, u16), pub hog: Option<Hog>, pub battery: Option<u8>,
     /// where a headset takes the commands of the Hands-Free Profile (RFCOMM channel)
     pub hfp: u8,
+    /// its services on RFCOMM, as it told them last
+    pub chans: Vec<(String, u8)>,
     pub conn: Option<u16>, pub uhid: Option<i32>, pub resolved: bool,
     /// who waits for a pairing, a connection
     pub pairing: Option<Reply>, pub connecting: Option<Reply>, pub deadline: u64,

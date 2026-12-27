@@ -20,6 +20,8 @@ pub struct Stream {
     acp: u8, pub conf: Vec<u8>, pub ep: Option<(String, String)>, pub codec: u8,
     pub path: String, pub sock: Option<i32>, acquire: Option<Msg>, mtu: usize,
     since: u64, choosing: u32, theirs: bool,
+    /// when it could play first
+    pub ready: u64,
 }
 
 impl Bt {
@@ -31,7 +33,7 @@ impl Bt {
             if self.streams[i].media == 0 || self.streams[i].media == cid {
                 let mtu = self.conns.iter().find(|c| c.h == h).and_then(|c| c.chans.iter().find(|x| x.cid == cid)).map_or(672, |x| x.mtu);
                 let x = &mut self.streams[i];
-                (x.media, x.mtu, x.now) = (cid, mtu, Now::Ready);
+                (x.media, x.mtu, x.now, x.ready) = (cid, mtu, Now::Ready, crate::hci::now());
                 self.dirty = true;
                 self.connected_ok(h);
             }
@@ -40,7 +42,7 @@ impl Bt {
         if self.endpoints.is_empty() { self.l2_close(h, cid); return self.connect_failed(h, "no sound server is running"); }
         self.serial += 1;
         self.streams.push(Stream { dev: addr, h, now: Now::Asking, sig: cid, media: 0, tid: 0, seps: Vec::new(), todo: Vec::new(), asked: 0, acp: 0, conf: Vec::new(), ep: None, codec: 0,
-            path: format!("{}/fd{}", crate::bluez::path(&addr), self.serial), sock: None, acquire: None, mtu: 672, since: crate::hci::now(), choosing: 0, theirs: !out });
+            path: format!("{}/fd{}", crate::bluez::path(&addr), self.serial), sock: None, acquire: None, mtu: 672, since: crate::hci::now(), choosing: 0, theirs: !out, ready: 0 });
         // a device that connects by itself may want to begin: it has a second
         if out { self.av(h, 1, &[]); }
     }

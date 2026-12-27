@@ -28,6 +28,14 @@ impl Ctl {
         Ctl { fd, last: 0, v: Vec::new() }
     }
     pub fn fds(&self) -> Vec<i32> { let mut f = vec![self.fd]; f.extend(self.v.iter().map(|c| c.fd)); f }
+    pub fn has(&self, id: u32) -> bool { self.v.iter().any(|c| c.id == id && !c.dead) }
+    /// This client gets a line to a device: its connection is that from now on.
+    pub fn line(&mut self, id: u32, who: &str) -> Option<i32> {
+        self.say(id, who);
+        self.say(id, "OK");
+        let i = self.v.iter().position(|c| c.id == id && !c.dead)?;
+        Some(self.v.remove(i).fd)
+    }
     pub fn somebody(&self) -> bool { self.v.iter().any(|c| c.busy) }
     fn say(&mut self, id: u32, t: &str) { if let Some(c) = self.v.iter_mut().find(|c| c.id == id) { if !net::write_all(c.fd, format!("{}\n", t).as_bytes()) { c.dead = true; } } }
     pub fn finish(&mut self, id: u32, r: Result<(), &str>) {
@@ -82,6 +90,8 @@ impl Bt {
             }
             let (cmd, x) = l.split_once(' ').unwrap_or((&l, ""));
             // a device by its address or its name
+            // ("call SERVICE DEVICE")
+            let (service, x) = if cmd == "call" { x.split_once(' ').unwrap_or((x, "")) } else { ("", x) };
             let a = dev::parse(x).or_else(|| self.devs.iter().find(|d| !x.is_empty() && d.name.eq_ignore_ascii_case(x)).map(|d| d.addr));
             match (cmd, a) {
                 ("status", _) => {
@@ -96,9 +106,11 @@ impl Bt {
                     self.ctl.finish(id, Ok(()));
                 }
                 ("pair" | "connect", Some(a)) => { if let Some(c) = self.ctl.v.iter_mut().find(|c| c.id == id) { c.busy = true; } self.connect(&a, cmd == "pair", Reply::Ctl(id)); }
+                ("call", Some(a)) => { if let Some(c) = self.ctl.v.iter_mut().find(|c| c.id == id) { c.busy = true; } self.profile_connect(&a, service, Reply::Ctl(id)); }
+                ("serve", _) => { match self.profile_serve(id, x) { Ok(()) => self.dirty = true, Err(e) => self.ctl.finish(id, Err(e)) } }
                 ("disconnect", Some(a)) => { match self.dev(&a).and_then(|d| d.conn) { Some(h) => { self.drop_link(h); self.ctl.finish(id, Ok(())) } None => self.ctl.finish(id, Err("not connected")) } }
                 ("remove", Some(a)) => if self.dev(&a).is_some() { self.forget(&a); self.ctl.finish(id, Ok(())) } else { self.ctl.finish(id, Err("no such device")) },
-                ("pair" | "connect" | "disconnect" | "remove", None) => self.ctl.finish(id, Err("no such device: look for it with 'bluetooth scan'")),
+                ("pair" | "connect" | "disconnect" | "remove" | "call", None) => self.ctl.finish(id, Err("no such device: look for it with 'bluetooth scan'")),
                 _ => self.ctl.finish(id, Err("what?")),
             }
         }

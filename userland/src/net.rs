@@ -98,6 +98,8 @@ pub fn sendto(fd: i32, d: &[u8], to: Option<&[u8]>) -> i64 {
     let (p, l) = to.map(|t| (t.as_ptr() as u64, t.len() as u64)).unwrap_or((0, 0));
     sc(44, fd as u64, d.as_ptr() as u64, d.len() as u64, 0, p, l)
 }
+/// To a stream; one that is closed is an error (-32) and not a signal
+pub fn send(fd: i32, d: &[u8]) -> i64 { sc(44, fd as u64, d.as_ptr() as u64, d.len() as u64, 0x4000, 0, 0) }
 pub fn recvfrom(fd: i32, buf: &mut [u8]) -> (i64, Option<(Ip, u16)>) {
     let mut sa = [0u8; 128]; let mut sl: u32 = 128;
     let r = sc(45, fd as u64, buf.as_mut_ptr() as u64, buf.len() as u64, 0, sa.as_mut_ptr() as u64, &mut sl as *mut u32 as u64);
@@ -314,6 +316,6 @@ pub fn tcp_connect(host: &str, port: u16) -> Result<i32, String> {
 }
 
 pub fn write_all(fd: i32, mut d: &[u8]) -> bool {
-    while !d.is_empty() { let n = sys::write(fd, d); if n <= 0 { return false; } d = &d[n as usize..]; }
+    while !d.is_empty() { let mut n = send(fd, d); if n == -88 { n = sys::write(fd, d); } if n <= 0 { return false; } d = &d[n as usize..]; }
     true
 }

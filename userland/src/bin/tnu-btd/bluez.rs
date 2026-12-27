@@ -52,7 +52,8 @@ impl Bt {
         let mut m = Objects::new();
         m.insert(String::from("/org/bluez"), vec![("org.bluez.AgentManager1", vec![]), ("org.bluez.ProfileManager1", vec![])]);
         let (a, g) = (uuid16(0x110A), uuid16(0x111F));
-        let ours = if self.hf_wanted() { vec![a.as_str(), g.as_str()] } else { vec![a.as_str()] };
+        let mut ours = if self.hf_wanted() { vec![a.as_str(), g.as_str()] } else { vec![a.as_str()] };
+        ours.extend(self.profiles.iter().filter(|p| p.ch != 0).map(|p| p.uuid.as_str()));
         m.insert(String::from(HCI), vec![(ADAPTER, vec![("Address", s(&dev::show(&self.hci.addr))), ("AddressType", s("public")), ("Name", s(&self.name)), ("Alias", s(&self.name)), ("Class", Val::U(0x1C010C)),
             ("Powered", Val::B(self.on)), ("PowerState", s(if self.on { "on" } else { "off" })), ("Discoverable", Val::B(self.visible)), ("DiscoverableTimeout", Val::U(180)), ("Pairable", Val::B(true)), ("PairableTimeout", Val::U(0)),
             ("Discovering", Val::B(self.scanning)), ("UUIDs", as_(&ours)), ("Modalias", s("usb:v1D6Bp0246d0550")), ("Roles", as_(&["central"]))]), (MEDIA, vec![("SupportedUUIDs", as_(&[a.as_str()]))])]);
@@ -128,6 +129,7 @@ impl Bt {
         let v: Vec<u16> = self.streams.iter().filter(|x| x.ep.as_ref().is_some_and(|e| e.0 == who)).map(|x| x.h).collect();
         for h in v { self.audio_close(h); }
         if self.hf_agent.as_ref().is_some_and(|x| x.who == who) { self.hf_agent_left(); }
+        self.profile_left(who);
         self.scan_owners.retain(|x| x != who);
         if self.scan_owners.is_empty() && self.scanning && self.scan_bus { self.scan_bus = false; self.discover(false); }
     }
@@ -138,7 +140,7 @@ impl Bt {
         if m.kind == dbus::RETURN || m.kind == dbus::ERROR {
             if self.asked.iter().any(|x| x.0 == m.reply_to) { return self.agent_said(&m); }
             if let Some(i) = self.apps.iter().position(|x| x.0 == m.reply_to) { let (_, call) = self.apps.remove(i); return self.app_told(call, &m); }
-            if self.hf_reply(&m) { return; }
+            if self.hf_reply(&m) || self.prog_reply(&m) { return; }
             self.audio_reply(&m);
             return;
         }
@@ -178,7 +180,7 @@ impl Bt {
             ("org.bluez.AgentManager1", "RegisterAgent") => { self.agents.retain(|x| x.0 != m.sender); let x = (m.sender.clone(), arg(0)); self.agents.push(x.clone()); if self.agent.is_none() { self.agent = Some(x); } self.ok(&m, &[]) }
             ("org.bluez.AgentManager1", "RequestDefaultAgent") => { if let Some(x) = self.agents.iter().find(|x| x.0 == m.sender) { self.agent = Some(x.clone()); } self.ok(&m, &[]) }
             ("org.bluez.AgentManager1", "UnregisterAgent") => { self.agents.retain(|x| x.0 != m.sender); if self.agent.as_ref().is_some_and(|x| x.0 == m.sender) { self.agent = self.agents.last().cloned(); } self.ok(&m, &[]) }
-            ("org.bluez.ProfileManager1", _) => self.ok(&m, &[]),
+            ("org.bluez.ProfileManager1", _) => self.profile_call(m),
             (ADAPTER, "StartDiscovery") => {
                 if !self.on { return self.dbus_error(&m, "org.bluez.Error.NotReady", "Bluetooth is off"); }
                 if !self.scan_owners.contains(&m.sender) { self.scan_owners.push(m.sender.clone()); }
@@ -190,6 +192,7 @@ impl Bt {
             (ADAPTER, "SetDiscoveryFilter") => self.ok(&m, &[]),
             (ADAPTER, "GetDiscoveryFilters") => self.ok(&m, &[as_(&["Transport"])]),
             (ADAPTER, "RemoveDevice") => match addr_of(&arg(0)).filter(|a| self.devs.iter().any(|d| d.addr == *a)) { Some(a) => { self.forget(&a); self.ok(&m, &[]) } None => self.dbus_error(&m, "org.bluez.Error.DoesNotExist", "no such device") },
+            (DEVICE, "ConnectProfile") if at.is_some() && self.profile_has(&arg(0)) => self.profile_connect(&at.unwrap(), &arg(0), Reply::Bus(m)),
             (DEVICE, "Connect" | "ConnectProfile" | "Pair") if at.is_some() => { let pair = m.member == "Pair"; if pair { self.pair_by = Some((at.unwrap(), m.sender.clone())); } self.connect(&at.unwrap(), pair, Reply::Bus(m)) }
             (DEVICE, "Disconnect" | "DisconnectProfile" | "CancelPairing") if at.is_some() => match self.dev(&at.unwrap()).and_then(|d| d.conn) {
                 Some(h) => { self.drop_link(h); self.ok(&m, &[]) } None => self.dbus_error(&m, "org.bluez.Error.NotConnected", "not connected") },

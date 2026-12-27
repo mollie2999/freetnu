@@ -49,7 +49,15 @@ checks the loading of Intel's and Realtek's firmware.
 has a microphone: PipeWire (from the network) plays a tone into it while it
 records what the headset says, at 8 and 16 kHz, and the suite checks that both
 arrive clean. `voice1` does it on a controller without the setting for 16 kHz
-(`alts=6`), as many are.
+(`alts=6`), as many are. Both press the buttons of the headset too.
+
+`... bluetooth.py build/freetnu.iso files` sends files to a simulated phone and
+takes files from it with the command, also when the phone goes away, the disk is
+full or a name means harm. `obex` does it over D-Bus, as a desktop does; its
+packages come from the network.
+
+`tests/volumes/full.sh` fills a small disk of every type and checks that programs
+are told, and that what was taken is there after an unmount.
 
 Printers and scanners are `tests/qemu/printing.py build/freetnu.iso`: one on the
 network that is found by its name, one that speaks IPP over USB, and an old

@@ -210,7 +210,7 @@ pub const CALL: u8 = 1; pub const RETURN: u8 = 2; pub const ERROR: u8 = 3; pub c
 pub struct Msg {
     pub kind: u8, pub flags: u8, pub serial: u32, pub reply_to: u32,
     pub path: String, pub iface: String, pub member: String, pub error: String,
-    pub dest: String, pub sender: String, pub sig: String, pub body: Vec<u8>,
+    pub dest: String, pub sender: String, pub sig: String, pub body: Vec<u8>, pub fds: u32,
 }
 
 impl Msg {
@@ -244,6 +244,7 @@ fn parse(m: &[u8]) -> Option<Msg> {
             (6, Val::S(t)) => msg.dest = t.clone(),
             (7, Val::S(t)) => msg.sender = t.clone(),
             (8, Val::G(t)) => msg.sig = t.clone(),
+            (9, Val::U(n)) => msg.fds = *n,
             _ => {}
         }
     }
@@ -256,7 +257,9 @@ fn field(w: &mut W, code: u8, x: Val) { w.align(8); w.y(code); w.put(&v(x)); }
 
 // ------------------------------------------------------------------ connection
 
-pub struct Bus { pub fd: i32, serial: u32, buf: Vec<u8>, pub queue: Vec<Msg>, pub name: String }
+pub struct Bus { pub fd: i32, serial: u32, buf: Vec<u8>, pub queue: Vec<Msg>, pub name: String,
+    /// descriptors sent to us, if they are wanted (`Msg::fds` of them belong to a message)
+    pub fds: Vec<i32>, pub take_fds: bool }
 
 impl Bus {
     /// Connect and authenticate (EXTERNAL, with descriptor passing); then Hello.
@@ -269,7 +272,7 @@ impl Bus {
         if net::connect(fd, &sa) < 0 { sys::close(fd); return Err(format!("cannot connect to {}", path)); }
         let uid = format!("{}", sys::geteuid());
         let hex: String = uid.bytes().map(|c| format!("{:02x}", c)).collect();
-        let mut b = Bus { fd, serial: 0, buf: Vec::new(), queue: Vec::new(), name: String::new() };
+        let mut b = Bus { fd, serial: 0, buf: Vec::new(), queue: Vec::new(), name: String::new(), fds: Vec::new(), take_fds: false };
         b.raw(format!("\0AUTH EXTERNAL {}\r\n", hex).as_bytes());
         if !b.line().starts_with("OK") { return Err("authentication refused".into()); }
         b.raw(b"NEGOTIATE_UNIX_FD\r\n");
@@ -335,7 +338,7 @@ impl Bus {
             let r = unsafe { sys::syscall3(7, pfd.as_mut_ptr() as u64, 1, ms as i64 as u64) };
             if r == 0 { return Ok(None); }
             if r < 0 { if r == -4 { continue; } return Err(()); }
-            // recvmsg: descriptors sent to us are closed (we never need them)
+            // recvmsg: descriptors sent to us are closed if nobody wants them
             let mut t = vec![0u8; 65536];
             let mut ctl = [0u8; 256];
             let mut iov = [t.as_mut_ptr() as u64, t.len() as u64];
@@ -348,7 +351,7 @@ impl Bus {
             if clen >= 20 && ctl[12] == 1 {
                 let l = u64::from_le_bytes(ctl[..8].try_into().unwrap()) as usize;
                 let mut o = 16;
-                while o + 4 <= l.min(clen) { sys::close(i32::from_le_bytes(ctl[o..o + 4].try_into().unwrap())); o += 4; }
+                while o + 4 <= l.min(clen) { let f = i32::from_le_bytes(ctl[o..o + 4].try_into().unwrap()); if self.take_fds { self.fds.push(f); } else { sys::close(f); } o += 4; }
             }
             self.buf.extend_from_slice(&t[..n as usize]);
         }

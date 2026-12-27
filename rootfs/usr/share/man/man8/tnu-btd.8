@@ -23,15 +23,23 @@ of old Bluetooth (HID) and of Low Energy (HID over GATT) become input devices th
 (A2DP) are an output of PipeWire, which needs its package
 .Li pipewire-spa-bluez
 and chooses the codec.
+Their buttons (AVRCP) are keys of a keyboard: play, pause, stop, next, previous and volume.
 .It Headsets with a microphone
 (HFP) are also an input, with speech at 16 kHz (mSBC) where controller and headset can, else at 8 kHz.
 While something records, music is heard in that quality too; afterwards it is as before.
 A headset shows a call for as long as its microphone is in use, and tells its battery.
 PipeWire gets the voice by the D-Bus interface of hsphfpd
 .Pq Li org.hsphfpd .
+.It Serial lines
+(RFCOMM) are for programs, by
+.Li org.bluez.ProfileManager1 .
+.Xr bluetooth 1
+and
+.Xr tnu-obexd 8
+send and receive files over them (Object Push).
 .El
 .Pp
-Not there: LC3 in calls, sending of files, a remote control's keys (AVRCP), Bluetooth networks.
+Not there: LC3 in calls, titles on the display of a car or a headset, setting the volume of headphones from here, the files and contacts of a phone (FTP, PBAP), Bluetooth networks.
 .Pp
 Most controllers in laptops need the package
 .Li bt-firmware ,
@@ -57,4 +65,5 @@ finds it.
 .Sh SEE ALSO
 .Xr bluetooth 1 ,
 .Xr bootctl 8 ,
-.Xr rfkill 8
+.Xr rfkill 8 ,
+.Xr tnu-obexd 8

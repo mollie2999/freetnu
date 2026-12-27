@@ -67,7 +67,7 @@ class VM:
     def start(self, cmd):
         """Run a command; its end is awaited with done()."""
         self.n += 1
-        self.type(f"{cmd}; echo RC{self.n}\"=\"$?\";\"")
+        self.type(f"{cmd}{' ' if cmd.rstrip().endswith('&') else '; '}echo RC{self.n}\"=\"$?\";\"")
     def done(self, limit=60):
         out = self.wait(f"RC{self.n}=", limit); rc = int(self.wait(";", 10))
         i = out.rfind('=\"$?\";\"')

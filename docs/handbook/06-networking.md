@@ -85,5 +85,14 @@ On the desktop, use the Bluetooth symbol in the panel. In a terminal:
     bluetooth scan
     bluetooth pair "NAME OF THE DEVICE"
 
-Keyboards, mice and headphones work. Sending files and the microphone of a
-headset do not yet.
+Keyboards, mice, headphones and headsets with their microphone work. The buttons
+of headphones (play, next, volume) are keys like those of a keyboard.
+
+Files go to a phone, and come from one:
+
+    bluetooth send "NAME OF THE PHONE" photo.jpg song.mp3
+    bluetooth receive ~/Downloads
+
+Pair the phone first. `receive` takes what paired devices send until Ctrl-C ends
+it. On the desktop, sending is in the menu of a file and of the Bluetooth symbol,
+and a file that arrives is asked about.

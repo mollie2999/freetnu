@@ -4,7 +4,7 @@ use crate::dev::{uuid128, uuid16};
 use crate::Bt;
 use tnu::prelude::*;
 
-pub const SDP: u16 = 1; pub const RFCOMM: u16 = 3; pub const HID_CTRL: u16 = 0x11; pub const HID_INTR: u16 = 0x13; pub const AVDTP: u16 = 0x19;
+pub const SDP: u16 = 1; pub const RFCOMM: u16 = 3; pub const HID_CTRL: u16 = 0x11; pub const HID_INTR: u16 = 0x13; pub const AVCTP: u16 = 0x17; pub const AVDTP: u16 = 0x19;
 const OUR_MTU: u16 = 1024;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -87,7 +87,8 @@ impl Bt {
                     (SDP, false) => self.sdp_serve(h, cid, d),
                     (HID_INTR | HID_CTRL, _) => if d.first() == Some(&0xA1) { self.hid_input(h, &d[1..]) } else if d.first() == Some(&0x15) { self.drop_link(h) },
                     (AVDTP, _) => self.avdtp(h, cid, d),
-                    (RFCOMM, _) => self.hf_frame(h, d),
+                    (AVCTP, _) => self.avctp(h, cid, d),
+                    (RFCOMM, _) => self.rf_frame(h, d),
                     _ => {}
                 }
             }
@@ -159,10 +160,10 @@ impl Bt {
         }
     }
     pub fn l2_accept(&mut self, h: u16, id: u8, psm: u16, scid: u16) {
-        let ok = match psm { SDP => true, HID_CTRL | HID_INTR | AVDTP => self.dev_of(h).is_some_and(|d| d.bonded && !d.blocked),
-            RFCOMM => self.hf_wanted() && self.dev_of(h).is_some_and(|d| d.bonded && !d.blocked), _ => false };
+        let ok = match psm { SDP => true, HID_CTRL | HID_INTR | AVDTP | AVCTP => self.dev_of(h).is_some_and(|d| d.bonded && !d.blocked),
+            RFCOMM => (self.hf_wanted() || self.prog_serves()) && self.dev_of(h).is_some_and(|d| d.bonded && !d.blocked), _ => false };
         let Some(c) = self.conn(h) else { return };
-        if !ok { return self.signal(h, 3, id, &w(&[0, scid, if matches!(psm, HID_CTRL | HID_INTR | AVDTP) { 3 } else { 2 }, 0])); }
+        if !ok { return self.signal(h, 3, id, &w(&[0, scid, if matches!(psm, HID_CTRL | HID_INTR | AVDTP | AVCTP) { 3 } else { 2 }, 0])); }
         c.next += 1;
         let cid = c.next;
         c.chans.push(Chan { cid, dcid: scid, psm, st: St::Config, ours: false, theirs: false, mtu: 672, out: false, id: 0 });
@@ -207,29 +208,39 @@ impl Bt {
         let b = self.conn(h).and_then(|c| c.sdp.take()).unwrap_or_default();
         self.l2_close(h, cid);
         let Some(dev) = self.dev_of(h) else { return };
+        dev.chans.clear();
         for rec in De::parse(&b).map(|x| x.0.list()).unwrap_or_default() {
             let a = rec.list();
             let at = |n: u64| a.chunks_exact(2).find(|p| p[0] == De::Int(n)).map(|p| p[1].clone()).unwrap_or(De::Nil);
             let classes: Vec<String> = at(1).list().into_iter().filter_map(|x| if let De::Uuid(u) = x { Some(u) } else { None }).collect();
             for u in &classes { dev.add_uuid(u.clone()); }
-            if classes.contains(&uuid16(0x1124)) { for l in at(0x206).list() { if let Some(De::Str(s)) = l.list().get(1) { dev.desc = s.clone(); } } }
             // [[L2CAP], [RFCOMM, channel]]
-            if classes.contains(&uuid16(0x111E)) { for p in at(4).list() { if let [De::Uuid(u), De::Int(c), ..] = &p.list()[..] { if *u == uuid16(3) && (1..=30).contains(c) { dev.hfp = *c as u8; } } } }
+            let ch = at(4).list().iter().find_map(|p| if let [De::Uuid(u), De::Int(c), ..] = &p.list()[..] { (*u == uuid16(3) && (1..=30).contains(c)).then_some(*c as u8) } else { None });
+            if let Some(c) = ch { for u in &classes { dev.chans.push((u.clone(), c)); } }
+            if classes.contains(&uuid16(0x1124)) { for l in at(0x206).list() { if let Some(De::Str(s)) = l.list().get(1) { dev.desc = s.clone(); } } }
+            if classes.contains(&uuid16(0x111E)) { dev.hfp = ch.unwrap_or(dev.hfp); }
             if classes.contains(&uuid16(0x1200)) { let n = |i| if let De::Int(v) = at(i) { v as u16 } else { 0 }; dev.ids = (n(0x201), n(0x202), n(0x203)); }
         }
         self.services_known(h);
+        self.profile_known(h);
     }
 
     /// What others see of this computer: a source of music (class 110A over
-    /// AVDTP, profile 110D version 1.3), and the gateway of a headset (111F
+    /// AVDTP, profile 110D version 1.3), a player their buttons work (110C over
+    /// AVCTP, profile 110E version 1.3), and the gateway of a headset (111F
     /// over RFCOMM, profile 111E version 1.7).
-    fn sdp_records(&self) -> Vec<Vec<(u16, &'static [u8])>> {
+    fn sdp_records(&self) -> Vec<Vec<(u16, Vec<u8>)>> {
         const PUBLIC: &[u8] = &[0x35, 3, 0x19, 0x10, 2];
         let mut v = vec![vec![(0, &[0x0A, 0, 1, 0, 1][..]), (1, &[0x35, 3, 0x19, 0x11, 0x0A]), (4, &[0x35, 16, 0x35, 6, 0x19, 1, 0, 9, 0, 0x19, 0x35, 6, 0x19, 0, 0x19, 9, 1, 3]),
-            (5, PUBLIC), (9, &[0x35, 8, 0x35, 6, 0x19, 0x11, 0x0D, 9, 1, 3]), (0x311, &[9, 0, 1])]];
+            (5, PUBLIC), (9, &[0x35, 8, 0x35, 6, 0x19, 0x11, 0x0D, 9, 1, 3]), (0x311, &[9, 0, 1])],
+            vec![(0, &[0x0A, 0, 1, 0, 3][..]), (1, &[0x35, 3, 0x19, 0x11, 0x0C]), (4, &[0x35, 16, 0x35, 6, 0x19, 1, 0, 9, 0, 0x17, 0x35, 6, 0x19, 0, 0x17, 9, 1, 3]),
+            (5, PUBLIC), (9, &[0x35, 8, 0x35, 6, 0x19, 0x11, 0x0E, 9, 1, 3]), (0x311, &[9, 0, 1])]];
         // (311: what it can, here mSBC; 301: it can refuse calls)
         if self.hf_wanted() { v.push(vec![(0, &[0x0A, 0, 1, 0, 2][..]), (1, &[0x35, 6, 0x19, 0x11, 0x1F, 0x19, 0x12, 3]), (4, &[0x35, 12, 0x35, 3, 0x19, 1, 0, 0x35, 5, 0x19, 0, 3, 8, crate::hfp::CHANNEL]),
             (5, PUBLIC), (9, &[0x35, 8, 0x35, 6, 0x19, 0x11, 0x1E, 9, 1, 7]), (0x301, &[8, 1]), (0x311, if self.hci.wide { &[9, 0, 0x20] } else { &[9, 0, 0] })]); }
+        let mut v: Vec<Vec<(u16, Vec<u8>)>> = v.into_iter().map(|r| r.into_iter().map(|(n, b): (u16, &[u8])| (n, b.to_vec())).collect()).collect();
+        // and what programs have registered (profile.rs)
+        v.extend(self.profiles.iter().filter(|p| p.ch != 0).map(|p| p.record()));
         v
     }
     fn sdp_serve(&mut self, h: u16, cid: u16, d: &[u8]) {
@@ -242,7 +253,7 @@ impl Bt {
         let (recs, used) = if d[0] == 4 { (recs.into_iter().filter(|r| Some(&r[0].1[1..]) == body.get(..4)).collect(), 4) } else {
             let Some((want, used)) = De::parse(body) else { return send(self, 1, vec![0, 3]) };
             let want = want.list();
-            (recs.into_iter().filter(|r| { let mut u = Vec::new(); for a in r { if let Some((v, _)) = De::parse(a.1) { v.uuids(&mut u); } } want.iter().all(|w| matches!(w, De::Uuid(w) if u.contains(w))) }).collect::<Vec<_>>(), used)
+            (recs.into_iter().filter(|r| { let mut u = Vec::new(); for a in r { if let Some((v, _)) = De::parse(&a.1) { v.uuids(&mut u); } } want.iter().all(|w| matches!(w, De::Uuid(w) if u.contains(w))) }).collect::<Vec<_>>(), used)
         };
         let Some(max) = body.get(used..used + 2).map(|b| u16::from_be_bytes([b[0], b[1]]) as usize) else { return send(self, 1, vec![0, 3]) };
         match d[0] {

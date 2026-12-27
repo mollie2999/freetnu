@@ -1,0 +1,37 @@
+.\" FreeTNU manual page. BSD 2-Clause license, see LICENSE in the source tree.
+.Dd December 27, 2026
+.Dt TNU-OBEXD 8
+.Os
+.Sh NAME
+.Nm tnu-obexd
+.Nd files over Bluetooth for the desktop (org.bluez.obex)
+.Sh SYNOPSIS
+.Nm /usr/libexec/tnu-obexd
+.Sh DESCRIPTION
+.Nm
+sends files to phones and computers and takes files from them (Object Push), for the programs of a desktop session.
+It answers on the session bus in the way of BlueZ's obexd, under the name
+.Li org.bluez.obex ,
+and gets its connections from
+.Xr tnu-btd 8 .
+.Pp
+D-Bus starts it when a program asks for it, and it ends after a minute with nothing to do.
+It takes no arguments.
+.Pp
+Files are taken only while a program has registered an agent
+.Pq Li org.bluez.obex.AgentManager1 ,
+which is asked about each one.
+Without an answer that names a place they go to the user's directory for downloads.
+Nothing is overwritten, and no name leads out of that directory.
+.Pp
+In a terminal,
+.Xr bluetooth 1
+does the same without it.
+.Sh FILES
+.Bl -tag -width Ds
+.It Pa /usr/share/dbus-1/services/org.bluez.obex.service
+Tells D-Bus how to start it.
+.El
+.Sh SEE ALSO
+.Xr bluetooth 1 ,
+.Xr tnu-btd 8
