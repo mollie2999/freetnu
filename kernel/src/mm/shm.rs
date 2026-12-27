@@ -72,6 +72,8 @@ struct Pager {
     used: u64,
     /// Page after the last read-in (sequential access: read ahead).
     next: u64,
+    /// Nothing of it could be dropped: not looked for again before this time.
+    bare: u64,
 }
 
 struct Inner { frames: BTreeMap<u64, u64>, size: u64, pager: Option<Pager>, bill: Bill }
@@ -107,6 +109,8 @@ enum For {
     Program,
     /// more data in a file: that ends with "no space left"
     Data,
+    /// the same, and every page has to stay
+    Whole,
 }
 
 impl ShmObj {
@@ -121,7 +125,7 @@ impl ShmObj {
     /// A file of `size` bytes on disk whose pages `load` reads on demand.
     pub fn paged(load: PageIn, key: u64, size: u64) -> ShmObj {
         let o = ShmObj::new(size);
-        o.inner.lock().pager = Some(Pager { load, place: None, turn: 0, key, dirty: BTreeSet::new(), disk_valid: size, size_dirty: false, local: false, used: crate::arch::pit::uptime_ms(), next: 0 });
+        o.inner.lock().pager = Some(Pager { load, place: None, turn: 0, key, dirty: BTreeSet::new(), disk_valid: size, size_dirty: false, local: false, used: crate::arch::pit::uptime_ms(), next: 0, bare: 0 });
         o
     }
 
@@ -259,6 +263,13 @@ impl ShmObj {
         };
         p.used = crate::arch::pit::uptime_ms();
         let start = idx * PAGE_SIZE;
+        // A file larger than what is left of memory: its own first pages make
+        // room for the next ones. (Whoever looks for memory further on does
+        // not come to this file: it is held here.)
+        if why != For::Whole && p.key != 0 && p.used >= p.bare && pmm::available() < 2 * AHEAD {
+            let n = Self::forget(frames, p, bill, 1024, idx..idx + 1);
+            if n < 64 { p.bare = p.used + 100; }
+        }
         if p.key == 0 || start >= p.disk_valid {
             let f = Self::new_frame(why)?;
             frames.insert(idx, f);
@@ -494,33 +505,37 @@ impl ShmObj {
         let g = &mut *g;
         let Some(p) = &g.pager else { return 0 };
         if p.key == 0 { return 0; }
+        let Inner { frames, pager, bill, .. } = g;
+        Self::forget(frames, pager.as_ref().unwrap(), bill, max, 0..0)
+    }
+
+    /// Drop up to `max` clean pages that no mapping uses, but not those of `but`.
+    fn forget(frames: &mut BTreeMap<u64, u64>, p: &Pager, bill: &mut Bill, max: usize, but: core::ops::Range<u64>) -> usize {
         // (there may be no memory for a list of them: a few at a time)
         let (mut n, mut from) = (0, 0u64);
         loop {
             let mut gone = [0u64; 256];
             let mut k = 0;
-            for (&i, &f) in g.frames.range(from..) {
+            for (&i, &f) in frames.range(from..) {
                 if k == gone.len() || n + k >= max { break; }
                 from = i + 1;
-                if !p.dirty.contains(&i) && !pmm::is_shared(f) { gone[k] = i; k += 1; }
+                if !p.dirty.contains(&i) && !but.contains(&i) && !pmm::is_shared(f) { gone[k] = i; k += 1; }
             }
-            for i in &gone[..k] { if let Some(f) = g.frames.remove(i) { let_go(f); } }
+            for i in &gone[..k] { if let Some(f) = frames.remove(i) { let_go(f); } }
             n += k;
             if k < gone.len() { break; }
         }
         CACHED.fetch_sub(n, Ordering::Relaxed);
-        g.bill.went(true, n);
+        bill.went(true, n);
         n
     }
 
     /// Does one of these pay for it?
     pub fn paid_by(&self, who: &[Arc<Data>]) -> bool { self.inner.try_lock().is_some_and(|g| g.bill.who.as_ref().is_some_and(|w| w.now().is_some_and(|w| who.iter().any(|x| Arc::ptr_eq(x, &w))))) }
 
-    /// Bytes of the object in memory, and when it was last used.
-    pub fn resident(&self) -> (usize, u64) {
-        let g = self.inner.lock();
-        (g.frames.len() * PAGE_SIZE as usize, g.pager.as_ref().map_or(0, |p| p.used))
-    }
+    /// When it was last used. None: it is in use right now (this is asked
+    /// where memory is short, maybe by the one that has it).
+    pub fn last_used(&self) -> Option<u64> { self.inner.try_lock().map(|g| g.pager.as_ref().map_or(0, |p| p.used)) }
 
     /// Stop being a disk file: read every page in (the object becomes a
     /// plain RAM object). False when memory runs out.
@@ -528,7 +543,7 @@ impl ShmObj {
         let mut g = self.inner.lock();
         if g.pager.is_none() { return true; }
         let pages = (g.size + PAGE_SIZE - 1) / PAGE_SIZE;
-        for i in 0..pages { if Self::frame_locked(&mut g, i, For::Data, false).is_none() { return false; } }
+        for i in 0..pages { if Self::frame_locked(&mut g, i, For::Whole, false).is_none() { return false; } }
         let p = g.pager.take().unwrap();
         CACHED.fetch_sub(g.frames.len(), Ordering::Relaxed);
         g.bill.moved(false);
@@ -545,7 +560,7 @@ impl ShmObj {
         CACHED.fetch_add(g.frames.len(), Ordering::Relaxed);
         g.bill.moved(true);
         DIRTY.fetch_add(dirty.len(), Ordering::Relaxed);
-        g.pager = Some(Pager { load, place: Some(place), turn: 0, key: 0, dirty, disk_valid: 0, size_dirty: true, local: false, used: crate::arch::pit::uptime_ms(), next: 0 });
+        g.pager = Some(Pager { load, place: Some(place), turn: 0, key: 0, dirty, disk_valid: 0, size_dirty: true, local: false, used: crate::arch::pit::uptime_ms(), next: 0, bare: 0 });
     }
 }
 

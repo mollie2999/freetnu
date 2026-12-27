@@ -252,12 +252,12 @@ impl Heap {
     /// included? Asked before anything is built: a file that grows until
     /// memory is full asks for twice its size again and again, and the tables
     /// for ranges it then did not get would take what is left.
-    fn room(n: usize, all: usize) -> bool { n <= 16 || pmm::available() >= (n + all / 512 + 4) as u64 }
+    fn room(n: usize, all: usize) -> bool { n <= 16 || pmm::for_block(all) >= (n + all / 512 + 4) as u64 }
 
     /// Map frames at pages `from..to` of the range at `va`; all or nothing.
     fn fill(&mut self, va: u64, from: usize, to: usize) -> bool {
         // a large request may not take what is kept for small ones
-        if to - from > 16 && pmm::available() < (to - from) as u64 { return false; }
+        if to - from > 16 && pmm::for_block(to) < (to - from) as u64 { return false; }
         let nx = paging::nx();
         for i in from..to {
             let f = pmm::alloc_reserve();
@@ -337,9 +337,14 @@ fn large(l: &Layout) -> Option<(usize, usize)> {
     if k < ORDERS { Some((n, k)) } else { None }
 }
 
-/// A large block may not take the reserve: pages of programs go to swap first.
+/// A large block should not take the reserve: file data that is on the disk too
+/// goes first, then pages of programs go to swap. (Whatever is held right now
+/// is left alone.)
 fn make_way(n: usize) {
-    if n > 16 && pmm::available() < n as u64 + 64 { super::swap::make_room(n + 256, false); }
+    if n <= 16 { return; }
+    let short = || pmm::available() < n as u64 + 64;
+    if short() { crate::fs::diskroot::reclaim_pages(n + 1024); }
+    if short() { super::swap::make_room(n + 256, false); }
 }
 
 struct Kheap;

@@ -421,19 +421,34 @@ pub fn split(a: &[String]) -> i32 {
     let Some(n) = by.1.filter(|n| *n > 0) else { return bad("split", "bad size") };
     let prefix = o.rest.get(1).map_or("x", |s| s);
     let mut st = 0;
-    let r = for_inputs("split", &o.rest[..o.rest.len().min(1)], |_, d| {
-        let (mut pos, mut k) = (0, 0usize);
-        while pos < d.len() && st == 0 {
-            let e = if by.0 { (pos + n as usize).min(d.len()) } else { d[pos..].iter().enumerate().filter(|c| *c.1 == b'\n').nth(n as usize - 1).map_or(d.len(), |c| pos + c.0 + 1) };
-            let (mut s, mut x) = (String::new(), k);
-            for _ in 0..len { if o.has('d') { s.insert(0, char::from(b'0' + (x % 10) as u8)); x /= 10; } else { s.insert(0, char::from(b'a' + (x % 26) as u8)); x /= 26; } }
-            if x > 0 { st = bad("split", "too many pieces"); break; }
-            let f = format!("{}{}", prefix, s);
-            if let Err(e) = fs::write(&f, &d[pos..e]) { st = err("split", &f, e); }
-            pos = e;
-            k += 1;
+    let (mut k, mut left, mut out) = (0usize, 0u64, -1i64);
+    let r = crate::misc::each("split", &o.rest[..o.rest.len().min(1)], |_, d| {
+        loop {
+            let mut b = d.next()?;
+            if b.is_empty() { return Ok(()); }
+            while !b.is_empty() && st == 0 {
+                if out < 0 {
+                    let (mut s, mut x) = (String::new(), k);
+                    for _ in 0..len { if o.has('d') { s.insert(0, char::from(b'0' + (x % 10) as u8)); x /= 10; } else { s.insert(0, char::from(b'a' + (x % 26) as u8)); x /= 26; } }
+                    if x > 0 { st = bad("split", "too many pieces"); break; }
+                    let f = format!("{}{}", prefix, s);
+                    out = sys::open(&f, sys::O_CREAT | sys::O_WRONLY | sys::O_TRUNC, 0o666);
+                    if out < 0 { st = err("split", &f, out); break; }
+                    (k, left) = (k + 1, n as u64);
+                }
+                // up to the end of this piece, or of what there is
+                let e = if by.0 { b.len().min(left as usize) } else { b.iter().enumerate().filter(|c| *c.1 == b'\n').nth(left as usize - 1).map_or(b.len(), |c| c.0 + 1) };
+                left -= if by.0 { e as u64 } else { b[..e].iter().filter(|c| **c == b'\n').count() as u64 };
+                let (mut w, mut at) = (0, 0);
+                while at < e { w = sys::write(out as i32, &b[at..e]); if w == -4 { continue; } if w <= 0 { w = w.min(-1); break; } at += w as usize; }
+                if w < 0 { st = err("split", "write", w); }
+                if left == 0 || w < 0 { sys::close(out as i32); out = -1; }
+                b = &b[e..];
+            }
+            if st != 0 { return Ok(()); }
         }
     });
+    if out >= 0 { sys::close(out as i32); }
     st.max(r)
 }
 

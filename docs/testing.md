@@ -56,6 +56,8 @@ takes files from it with the command, also when the phone goes away, the disk is
 full or a name means harm. `obex` does it over D-Bus, as a desktop does; its
 packages come from the network.
 
+`tests/volumes/large.sh` writes, reads and copies a file larger than memory, with
+several readers at once: give the machine 512 MB to 2 GB and an NVMe disk.
 `tests/volumes/full.sh` fills a small disk of every type and checks that programs
 are told, and that what was taken is there after an unmount.
 
