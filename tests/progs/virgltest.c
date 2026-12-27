@@ -7,7 +7,9 @@
  *   virgltest           all checks
  *   virgltest limits    one program cannot take all memory
  *   virgltest hold N    a picture, a pointer and a context for N seconds;
- *                       says what became of them (a host that is reset)
+ *                       says what became of them (a host that is reset);
+ *                       `hold N 3d`: the pointer's picture is one the host's
+ *                       3D has, as a desktop with OpenGL makes it
  *   virgltest wait      waits for the next change of the screen's size
  *
  * Exit status 0 and "virgltest: all N checks passed" when everything holds. */
@@ -146,6 +148,32 @@ static struct drm_virtgpu_resource_create plain(uint32_t w, uint32_t h, uint32_t
 {
     return (struct drm_virtgpu_resource_create){ .target = 2, .format = 1 /* B8G8R8A8 */, .bind = has3d ? 1 << 1 | 1 << 3 : 0, .width = w, .height = h, .depth = 1, .array_size = 1, .size = size };
 }
+/* memory of the host, seen through the window of the card */
+static uint32_t host_blob(uint32_t size)
+{
+    static uint64_t id;
+    /* VIRGL_CCMD_PIPE_RESOURCE_CREATE: a buffer (R8_UNORM, for vertices) that stays mapped and coherent */
+    uint32_t cmd[12] = { 48 | 11 << 16, 0, 64, 1 << 4, size, 1, 1, 1, 0, 0, 6, ++id };
+    struct drm_virtgpu_resource_create_blob b = { .blob_mem = VIRTGPU_BLOB_MEM_HOST3D, .blob_flags = VIRTGPU_BLOB_FLAG_USE_MAPPABLE, .size = size, .blob_id = id, .cmd = (uintptr_t)cmd, .cmd_size = sizeof cmd };
+    return x(DRM_IOCTL_VIRTGPU_RESOURCE_CREATE_BLOB, &b) ? 0 : b.bo_handle;
+}
+static void window(void)
+{
+    uint32_t a = host_blob(1 << 20), b = host_blob(1 << 20);
+    if (!check(a && b, "two blobs of the host")) return;
+    uint32_t *p = map(a, 1 << 20), *q = map(b, 1 << 20);
+    if (!check(p && q, "their mappings")) return;
+    for (int i = 0; i < 1 << 18; i++) { p[i] = i; q[i] = ~i; }
+    int same = 1; for (int i = 0; i < 1 << 18; i++) same &= p[i] == i && q[i] == ~i;
+    check(same, "they hold");
+    drop(a); p[5] = 77; check(p[5] == 77 && q[5] == ~5, "the mapping of a closed one");
+    munmap(p, 1 << 20); munmap(q, 1 << 20); drop(b);
+    /* (more than fits at once, one after the other: the places are used again) */
+    int bad = 0;
+    for (int i = 0; i < 600; i++) { a = host_blob(1 << 20); p = a ? map(a, 1 << 20) : NULL; if (!p) { bad++; continue; } p[i] = i; bad += p[i] != i; munmap(p, 1 << 20); drop(a); }
+    check(!bad, "600 of them, one after the other");
+}
+
 static void buffers(void)
 {
     struct drm_virtgpu_resource_create c = plain(256, 256, 256 * 1024);
@@ -210,6 +238,7 @@ static void buffers(void)
         no(DRM_IOCTL_VIRTGPU_RESOURCE_CREATE_BLOB, &z, EINVAL, "unknown flags of a blob");
         z.blob_flags = 0; z.cmd = 8; z.cmd_size = 64;
         no(DRM_IOCTL_VIRTGPU_RESOURCE_CREATE_BLOB, &z, EINVAL, "commands with a blob of ours");
+        if (has3d && visible) window();
         if (!has3d) { z = (struct drm_virtgpu_resource_create_blob){ .blob_mem = VIRTGPU_BLOB_MEM_HOST3D, .size = 4096 }; no(DRM_IOCTL_VIRTGPU_RESOURCE_CREATE_BLOB, &z, EINVAL, "a blob of the host without 3D"); }
     }
 }
@@ -341,12 +370,26 @@ static void limits(void)
     check(n == 32, "what it had is free");
 }
 
-static void hold(int seconds)
+/* 64x64 of one colour in a buffer of the 3D */
+static uint32_t pointer3d(uint32_t colour)
+{
+    struct drm_virtgpu_resource_create c = plain(64, 64, 16384);
+    c.bind |= 1 << 16; /* VIRGL_BIND_CURSOR */
+    if (!check(x(DRM_IOCTL_VIRTGPU_RESOURCE_CREATE, &c) == 0, "a pointer in the 3D")) return 0;
+    uint32_t *p = map(c.bo_handle, 16384);
+    if (check(p != NULL, "its mapping")) { for (int i = 0; i < 4096; i++) p[i] = colour; munmap(p, 16384); }
+    struct drm_virtgpu_3d_transfer_to_host to = { .bo_handle = c.bo_handle, .box = { 0, 0, 0, 64, 64, 1 } };
+    check(x(DRM_IOCTL_VIRTGPU_TRANSFER_TO_HOST, &to) == 0, "it goes to the host");
+    return c.bo_handle;
+}
+
+static void hold(int seconds, int in3d)
 {
     struct screen s = screen();
     struct pic a = picture(s.mode.hdisplay, s.mode.vdisplay), cur = picture(64, 64);
     if (failed) return;
     fill(&a, 0x008000); fill(&cur, 0xffff00ff);
+    if (in3d && has3d) cur.handle = pointer3d(0xffffff00);
     check(show(&s, &a) == 0, "the picture on the screen");
     struct drm_mode_cursor2 c = { .flags = DRM_MODE_CURSOR_BO | DRM_MODE_CURSOR_MOVE, .crtc_id = s.crtc, .x = 200, .y = 200, .width = 64, .height = 64, .handle = cur.handle };
     check(x(DRM_IOCTL_MODE_CURSOR2, &c) == 0, "a pointer");
@@ -394,7 +437,7 @@ int main(int argc, char **argv)
     no(DRM_IOCTL_VIRTGPU_GETPARAM, &g, EFAULT, "a bad address for one");
     check((access("/dev/dri/renderD128", F_OK) == 0) == (has3d == 1), "a render node exists only with 3D");
     if (!strcmp(what, "limits")) limits();
-    else if (!strcmp(what, "hold")) hold(argc > 2 ? atoi(argv[2]) : 10);
+    else if (!strcmp(what, "hold")) hold(argc > 2 ? atoi(argv[2]) : 10, argc > 3);
     else if (!strcmp(what, "wait")) wait_size();
     else { kms(); buffers(); if (has3d) commands(); }
     if (failed) printf("virgltest: %d of %d checks FAILED\n", failed, checks);
