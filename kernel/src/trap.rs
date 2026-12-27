@@ -44,7 +44,9 @@ pub fn dispatch(frame: *mut TrapFrame) -> *mut TrapFrame {
         return frame;
     }
     // (what a device has to say is short, and somebody waits for it)
-    crate::arch::smp::bkl_enter_for(crate::arch::smp::this().hurry || v == 33 || v == 44 || (0x90..=0xEF).contains(&v));
+    // (and a task of real time waits for a processor that is called for it)
+    let rush = v == 0xF1 && crate::arch::smp::this().rush.swap(false, Ordering::Relaxed);
+    crate::arch::smp::bkl_enter_for(crate::arch::smp::this().hurry || rush || v == 33 || v == 44 || (0x90..=0xEF).contains(&v));
     { let c = crate::arch::smp::this(); if c.bkl_depth == 1 { c.why = if v == 0x80 { crate::arch::smp::why_call(tf.nr()) } else { crate::arch::smp::why_trap(v) }; } }
     // a task killed from another CPU while it ran: no more kernel work for it
     if (v < 32 || v == 0x80) && tf.from_user() && proc::current_dead() { return finish(frame); }

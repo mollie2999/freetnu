@@ -30,7 +30,9 @@ pub struct PerCpu {
     pub id: u64,              // 16
     pub self_ptr: u64,        // 24
     pub current: AtomicU32,   // pid running here (0 = idle)
-    pub slice_start: AtomicU32,
+    /// it was called to work and has not looked yet (`call`); for a task of
+    /// real time
+    pub rush: AtomicBool,
     pub cr3: AtomicU64,       // address space loaded here
     pub flush: AtomicU32,     // TLB shootdowns requested, counted
     pub online: AtomicBool,
@@ -62,8 +64,19 @@ pub struct PerCpu {
     /// a signal ended a nanosleep of the task here, that wants to know how
     /// much was left
     pub rem: bool,
-    /// how long the task here may run while others wait (ms)
-    pub slice_len: u32,
+    /// until when the task here may run (uptime in ns), and whether it gave up
+    /// its turn (proc/fair.rs)
+    pub cut: AtomicU64,
+    pub yielded: bool,
+    /// when it was called to work and has not looked yet, 0: it was not
+    pub called: AtomicU64,
+    /// numbers of the core it is part of and of the cache it uses with others,
+    /// and whether it is one of the small ones
+    pub core: u32,
+    pub cache: u32,
+    pub small: bool,
+    /// a kernel thread runs here
+    pub kthread: bool,
     /// how often this CPU has taken the kernel lock (lockup.rs)
     pub bkl_turn: AtomicU32,
     /// Interrupts of its timer, and calls of the other processors to look for work.
@@ -85,7 +98,7 @@ const _: () = assert!(core::mem::offset_of!(PerCpu, bsd_curproc) == 120);
 
 const fn blank() -> PerCpu {
     PerCpu {
-        kstack_top: 0, user_rsp: 0, id: 0, self_ptr: 0, current: AtomicU32::new(0), slice_start: AtomicU32::new(0), ran_from: 0, rem: false, slice_len: 10,
+        kstack_top: 0, user_rsp: 0, id: 0, self_ptr: 0, current: AtomicU32::new(0), rush: AtomicBool::new(false), ran_from: 0, rem: false, cut: AtomicU64::new(0), yielded: false, called: AtomicU64::new(0), core: 0, cache: 0, small: false, kthread: false,
         cr3: AtomicU64::new(0), flush: AtomicU32::new(0), flushed: AtomicU32::new(0), empty: AtomicBool::new(false), park: AtomicBool::new(false), online: AtomicBool::new(false), lapic_id: 0, bkl_depth: 0,
         idle_frame: 0, idle_stack_top: 0, busy_ticks: AtomicU64::new(0), idle_ticks: AtomicU64::new(0), timer_irqs: AtomicU64::new(0), calls: AtomicU64::new(0), why: 0, since: 0, lazy: false, wants: false, hurry: false, group: 0,
         tickless_since: AtomicU64::new(0), ldt_want: AtomicU64::new(0), in_irq: 0, bsd_curproc: 0, bkl_turn: AtomicU32::new(0),
@@ -462,29 +475,26 @@ fn wait_flushed(sent: &[bool; MAX_CPUS]) {
 }
 
 /// Processor `i` looks for work, or whether the task there may go on.
-pub fn call(i: usize) { let c = cpu(i); if started() && c.online.load(Ordering::Acquire) { super::lapic::send_ipi(c.lapic_id, IPI_RESCHED); } }
+pub fn call(i: usize) {
+    let c = cpu(i);
+    if !started() || !c.online.load(Ordering::Acquire) { return; }
+    c.called.store(super::pit::uptime_ns().max(1), Ordering::Relaxed);
+    super::lapic::send_ipi(c.lapic_id, IPI_RESCHED);
+}
+/// Two threads of one core?
+pub fn same_core(i: usize, j: usize) -> bool { cpu(i).core == cpu(j).core }
+/// Do they share a cache?
+pub fn near(i: usize, j: usize) -> bool { cpu(i).cache == cpu(j).cache }
+pub fn small(i: usize) -> bool { cpu(i).small }
+fn find_place(c: &mut PerCpu) { (c.core, c.cache, c.small) = cpu::place(c.id as u32); }
 
 /// Wake an idle CPU (other than this one) to pick up runnable work.
 pub fn kick_idle() {
     if !started() { return; }
     let me = id();
-    for i in 0..count() {
-        let c = cpu(i);
-        if i != me && c.online.load(Ordering::Acquire) && c.current.load(Ordering::Acquire) == 0 {
-            super::lapic::send_ipi(c.lapic_id, IPI_RESCHED);
-            return;
-        }
-    }
-}
-
-/// Wake an idle CPU among these (one bit each), for a task that may not run
-/// on the others.
-pub fn kick_one(cpus: u64) {
-    if !started() { return; }
-    for i in (0..count().min(64)).filter(|i| cpus >> i & 1 != 0 && *i != id()) {
-        let c = cpu(i);
-        if c.online.load(Ordering::Acquire) && c.current.load(Ordering::Acquire) == 0 { super::lapic::send_ipi(c.lapic_id, IPI_RESCHED); return; }
-    }
+    // (the one that has slept for the shortest time sleeps least deeply)
+    let idle = |i: &usize| { let c = cpu(*i); *i != me && c.online.load(Ordering::Acquire) && c.current.load(Ordering::Acquire) == 0 };
+    if let Some(i) = (0..count()).filter(idle).max_by_key(|i| { let c = cpu(*i); (c.called.load(Ordering::Relaxed) == 0, c.tickless_since.load(Ordering::Relaxed)) }) { call(i); }
 }
 
 /// Stop every other CPU (kernel panic).
@@ -592,6 +602,7 @@ fn start_them() {
     let apic = super::lapic::setup_for_smp(super::pit::HZ);
     if crate::cmdline_arg("nosmp").is_some() { crate::klog!("smp: disabled (nosmp)"); return; }
     if !apic { crate::klog!("smp: no usable local APIC, staying on one CPU"); return; }
+    find_place(cpu(0));
     let Some(r) = crate::limine::MP.response() else { crate::klog!("smp: the bootloader started no other CPUs"); return };
     let max = cpu_limit();
     save_modes();
@@ -656,6 +667,7 @@ fn ap_run(idx: usize, first: bool) -> ! {
     super::syscall_entry::init();
     super::lapic::ap_init();
     alarm::reset();
+    find_place(c);
     c.cr3.store(cpu::read_cr3(), Ordering::SeqCst);
     c.current.store(0, Ordering::SeqCst);
     c.tickless_since.store(super::pit::uptime_us().max(1), Ordering::SeqCst);

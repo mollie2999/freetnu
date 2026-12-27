@@ -45,6 +45,22 @@ use core::arch::asm;
 
 pub fn halt_forever() -> ! { loop { cli(); hlt(); } }
 
+/// Numbers of the core this processor is part of and of the cache it shares with
+/// others, and whether it is one of the small ones beside larger ones. (Its own
+/// answers: CPUID tells about the processor that asks.)
+pub fn place(id: u32) -> (u32, u32, bool) {
+    let (top, more) = (cpuid(0, 0).eax, cpuid(0x8000_0000, 0).eax);
+    // threads, cores: how many bits of the number tell them apart
+    let of = [0x1f, 0xb].into_iter().find(|l| top >= *l && cpuid(*l, 0).ebx & 0xffff != 0).map(|l| cpuid(l, 0));
+    let (id, thread) = match of { Some(r) => (r.edx, if r.ecx >> 8 & 255 == 1 { r.eax & 31 } else { 0 }), None => (id, 0) };
+    // the last cache (AMD has a list of its own of the same form)
+    let list = if more >= 0x8000_001d && cpuid(0x8000_0001, 0).ecx & 1 << 22 != 0 { 0x8000_001d } else if top >= 4 { 4 } else { 0 };
+    let mut users = 1;
+    for i in 0..8 { let r = if list == 0 { break } else { cpuid(list, i).eax }; if r & 31 == 0 { break; } if r & 31 != 2 { users = (r >> 14 & 0xfff) + 1; } }
+    let mixed = top >= 0x1a && cpuid(7, 0).edx & 1 << 15 != 0;
+    (id >> thread, id >> users.next_power_of_two().trailing_zeros(), mixed && cpuid(0x1a, 0).eax >> 24 == 0x20)
+}
+
 pub struct CpuidResult { pub eax: u32, pub ebx: u32, pub ecx: u32, pub edx: u32 }
 pub fn cpuid(leaf: u32, sub: u32) -> CpuidResult {
     let r = unsafe { core::arch::x86_64::__cpuid_count(leaf, sub) };

@@ -469,7 +469,7 @@ pub fn generate(p: ProcFile, space: u64) -> Vec<u8> {
                         let prio = if pr.rtprio != 0 { -1 - pr.rtprio as i64 } else { 20 + pr.nice as i64 };
                         let _ = writeln!(s, "{} ({}) {} {} {} {} {} {} 0 0 0 0 0 {} 0 {} 0 {} {} {} 0 {} {} {} 18446744073709551615 0 0 0 0 0 {} {} 0 0 0 0 0 17 {} {} {} 0 0 0 0 0 0 0 0 0 0 0",
                             num(pid), comm(&pr.name), state_of(pr), num(pr.ppid), num(pr.pgid), num(pr.sid), tty, if fg > 0 { num(fg as u32) as i64 } else { fg }, (pr.cpu_us + pr.dead_us) / 10_000, pr.child_us / 10_000, prio, pr.nice, threads, pr.start_ms / 10,
-                            vsize(pr), pr.mem_kb() / 4, pr.sig.pending & 0x7fff_ffff, pr.sig.mask & 0x7fff_ffff, pr.home, pr.rtprio, pr.policy);
+                            vsize(pr), pr.mem_kb() / 4, pr.sig.pending & 0x7fff_ffff, pr.sig.mask & 0x7fff_ffff, pr.home.load(core::sync::atomic::Ordering::Relaxed), pr.rtprio, pr.policy);
                     }
                     ProcFile::PidComm(_) => { let _ = writeln!(s, "{}", comm(&pr.name)); }
                     ProcFile::PidMaps(_) => if let Some(sp) = &pr.space { for v in sp.vmas.lock().iter() { mapping(&mut s, v, &pr.exe); } },

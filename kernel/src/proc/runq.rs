@@ -11,6 +11,7 @@
 //! None of that is needed for correctness: every task is looked at ten times a
 //! second. What that look finds and nobody announced is a mistake here, and
 //! costs a tenth of a second at worst; /proc/sched_debug counts it.
+use super::fair::{Lane, Waited};
 use super::{alarm, gone, Block, Process, State, EVENTS, STAMPS, TICKS};
 use crate::arch::smp;
 use alloc::collections::{BTreeMap, BTreeSet};
@@ -19,7 +20,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::{AcqRel, Relaxed}};
 use spin::Mutex;
 
-type Procs = BTreeMap<u32, Process>;
+pub(super) type Procs = BTreeMap<u32, Process>;
 
 pub struct Runq {
     /// candidates, sorted by pid
@@ -35,6 +36,9 @@ pub struct Runq {
     /// by processor: whose deadline its timer is set for (alarm.rs), as (the
     /// latest moment, the task, the deadline)
     until: Vec<BTreeSet<(u64, u32, u64)>>,
+    /// by processor: who waits for it (fair.rs)
+    pub(super) lanes: Vec<Lane>,
+    pub(super) waited: Waited,
     events: u64,
     ticks: u64,
     full: u64,
@@ -47,7 +51,7 @@ pub struct Runq {
 }
 
 /// Taken after PROCS.
-pub static RUNQ: Mutex<Runq> = Mutex::new(Runq { on: Vec::new(), ready: Vec::new(), first: Vec::new(), waiters: Vec::new(), timed: Vec::new(), asleep: Vec::new(), until: Vec::new(), events: 0, ticks: 0, full: 0, swept: 0, late: 0, last_late: String::new(), missed: 0 });
+pub static RUNQ: Mutex<Runq> = Mutex::new(Runq { on: Vec::new(), ready: Vec::new(), first: Vec::new(), waiters: Vec::new(), timed: Vec::new(), asleep: Vec::new(), until: Vec::new(), lanes: Vec::new(), waited: Waited::new(), events: 0, ticks: 0, full: 0, swept: 0, late: 0, last_late: String::new(), missed: 0 });
 static MARKS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 static DIRTY: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
 static FULL: AtomicBool = AtomicBool::new(false);
@@ -72,7 +76,9 @@ pub fn pending() -> bool { MOVED.load(Relaxed) }
 /// Where a parked task is listed (in its gate).
 #[derive(Default)]
 pub struct Listed { /// in `until`: there, and of which processor
-    until: Option<(u64, u64, u8)>, timed: bool, asleep: bool }
+    until: Option<(u64, u64, u8)>, timed: bool, asleep: bool,
+    /// it waits for a processor, since then (uptime in ns)
+    pub(super) waits: bool, pub(super) since: u64 }
 
 impl Runq {
     /// Does somebody have to be looked at with every tick?
@@ -111,7 +117,7 @@ impl Runq {
     /// Look at everybody something was announced for; `ready` is right after.
     pub fn refresh(&mut self, procs: &Procs) {
         let now = crate::arch::pit::uptime_ns();
-        if self.waiters.is_empty() { self.waiters.resize_with(1024, Vec::new); self.until.resize_with(smp::MAX_CPUS, BTreeSet::new); }
+        if self.waiters.is_empty() { self.waiters.resize_with(1024, Vec::new); self.until.resize_with(smp::MAX_CPUS, BTreeSet::new); self.lanes.resize_with(smp::MAX_CPUS, Lane::new); }
         if MOVED.swap(false, AcqRel) {
             self.on.append(&mut MARKS.lock());
             for (w, d) in DIRTY.iter().enumerate() {
@@ -146,6 +152,7 @@ impl Runq {
         if crate::drivers::power::frozen() {
             self.ready = procs.values().filter(|p| super::ready(p, procs)).map(|p| p.pid).collect();
             self.first.clear();
+            self.survey(procs, now);
             FULL.store(true, Relaxed);
             return;
         }
@@ -168,17 +175,29 @@ impl Runq {
         if !late.is_empty() { self.last_late = late; }
         if self.ready.len() > known { self.ready.sort_unstable(); }
         if self.on.len() > 1 { self.on.sort_unstable(); }
+        self.survey(procs, crate::arch::pit::uptime_ns());
     }
 
     /// Is `pid` still a candidate? One that can run goes to `ready`.
     fn look(&mut self, pid: u32, procs: &Procs) -> bool {
         let Some(p) = procs.get(&pid) else { return false };
         if super::ready(p, procs) {
-            { let mut g = p.gate.lock(); if g.listed.until.is_some() { self.deadline(pid, &mut g.listed, None); } }
+            let new = {
+                let mut g = p.gate.lock();
+                if g.listed.until.is_some() { self.deadline(pid, &mut g.listed, None); }
+                !core::mem::replace(&mut g.listed.waits, true)
+            };
+            // (or it may not run any more where it waits)
+            if new || !super::allowed(p, (p.home.load(Relaxed) as usize).saturating_sub(1)) {
+                let now = crate::arch::pit::uptime_ns();
+                if new { p.gate.lock().listed.since = now; }
+                self.arrive(p, now);
+            }
             self.ready.push(pid);
             if super::level(p) > 0 { self.first.push(pid); }
             return true;
         }
+        p.gate.lock().listed.waits = false;
         // its control group has used up its time (a frozen one is marked when
         // it goes on): look again then, at what it waits for too
         if crate::cgroup::held(p) {
@@ -232,8 +251,8 @@ impl Runq {
         self.first.retain(|p| *p != pid);
     }
 
-    pub fn debug(&self) -> String {
-        alloc::format!("candidates {}\nready {}\nin_timed {}\nin_asleep {}\nin_until {}\nmissed {}\nlate {}:{}\n", self.on.len(), self.ready.len(), self.timed.len(), self.asleep.len(), self.until.iter().map(|u| u.len()).sum::<usize>(), self.missed, self.late, self.last_late)
+    pub fn debug(&mut self) -> String {
+        alloc::format!("candidates {}\nready {}\nin_timed {}\nin_asleep {}\nin_until {}\nmissed {}\nlate {}:{}\n", self.on.len(), self.ready.len(), self.timed.len(), self.asleep.len(), self.until.iter().map(|u| u.len()).sum::<usize>(), self.missed, self.late, self.last_late) + &self.waited()
     }
 }
 

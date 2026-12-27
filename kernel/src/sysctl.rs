@@ -22,10 +22,10 @@ impl Var {
     fn set(&self, v: u64) { self.0.store(v, Ordering::Relaxed) }
 }
 
-/// How long a task may run while others wait (ms).
+/// How long a task may run while others wait (ms); see proc/fair.rs.
 pub static TIMESLICE: Var = Var::new(10);
-/// A task that wakes up may take the CPU from one that has run this long
-/// (ms); 0: it waits for the end of the time slice.
+/// A task that wakes up may take the CPU from one that had this much more of
+/// it (ms); 0: it waits for the end of the time slice.
 pub static WAKEUP: Var = Var::new(4);
 /// Changed file data in memory that makes the kernel write it to disk.
 pub static DIRTY_BYTES: Var = Var::new(64 << 20);

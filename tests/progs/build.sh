@@ -43,6 +43,7 @@ zig cc -target x86_64-linux-musl $cflags -pthread "$here/pagecache.c" -o "$out/b
 zig cc -target x86_64-linux-musl $cflags "$here/beat.c" -o "$out/bin/beat"
 zig cc -target x86_64-linux-musl $cflags -pthread "$here/latency.c" -o "$out/bin/latency"
 zig cc -target x86_64-linux-musl $cflags "$here/times.c" -o "$out/bin/times"
+zig cc -target x86_64-linux-musl $cflags "$here/fair.c" -o "$out/bin/fair"
 zig cc -target x86_64-linux-musl $cflags "$here/swap.c" -o "$out/bin/swap"
 zig cc -target x86_64-linux-musl $cflags "$here/cgroup.c" -o "$out/bin/cgroup"
 zig cc -target x86_64-linux-musl $cflags "$here/kmodns.c" -o "$out/bin/kmodns"

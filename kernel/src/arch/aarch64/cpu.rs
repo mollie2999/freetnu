@@ -201,6 +201,9 @@ pub fn vendor(buf: &mut [u8; 12]) -> &str {
 
 pub struct CpuidResult { pub eax: u32, pub ebx: u32, pub ecx: u32, pub edx: u32 }
 /// (PCs only: a processor that has none of what is asked for)
+/// Numbers of the core this processor is part of and of the cache it shares, and
+/// whether it is a small one (not looked for here).
+pub fn place(id: u32) -> (u32, u32, bool) { (id, 0, false) }
 pub fn cpuid(_: u32, _: u32) -> CpuidResult { CpuidResult { eax: 0, ebx: 0, ecx: 0, edx: 0 } }
 pub unsafe fn rdmsr(_: u32) -> u64 { 0 }
 pub unsafe fn wrmsr(_: u32, _: u64) {}

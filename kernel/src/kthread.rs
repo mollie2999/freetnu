@@ -106,15 +106,16 @@ pub fn kwakeup(chan: usize) -> usize {
     for (pid, s) in SLEEPERS.lock().iter_mut() {
         if s.chan == chan && !s.woken { s.woken = true; n += 1; proc::mark(*pid); if s.kthread { mark_urgent(*pid); } }
     }
-    // this CPU may go back to what it was doing: let an idle one take them
-    if n > 0 { crate::arch::smp::kick_idle(); }
+    // this CPU takes one of them as soon as it is done here, unless it runs a
+    // kernel thread
+    if n > 1 || n == 1 && crate::arch::smp::this().kthread { crate::arch::smp::kick_idle(); }
     n
 }
 
 /// Wake one task sleeping on `chan` (the one with the lowest pid).
 pub fn kwakeup_one(chan: usize) -> bool {
     for (pid, s) in SLEEPERS.lock().iter_mut() {
-        if s.chan == chan && !s.woken { s.woken = true; proc::mark(*pid); if s.kthread { mark_urgent(*pid); } crate::arch::smp::kick_idle(); return true; }
+        if s.chan == chan && !s.woken { s.woken = true; proc::mark(*pid); if s.kthread { mark_urgent(*pid); } if crate::arch::smp::this().kthread { crate::arch::smp::kick_idle(); } return true; }
     }
     false
 }
