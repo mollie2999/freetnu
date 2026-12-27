@@ -232,9 +232,9 @@ pub fn dispatch(tf: &mut TrapFrame) {
     // for the call; the trap entry clears AC again for anything else
     crate::hardening::stac();
     if crate::ptrace::enter(tf) { crate::hardening::clac(); return; }
-    match crate::seccomp::check(tf.rax as u32, crate::seccomp::ARCH_64, tf.rip, [tf.rdi, tf.rsi, tf.rdx, tf.r10, tf.r8, tf.r9]) {
+    match crate::seccomp::check(tf.nr_seen() as u32, crate::seccomp::ARCH_64, tf.rip, tf.args_seen()) {
         None => dispatch_inner(tf),
-        Some(r) => tf.rax = r as u64,
+        Some(r) => tf.set_ret(r as u64),
     }
     crate::ptrace::leave();
     crate::hardening::clac();
@@ -288,8 +288,8 @@ fn route(tf: &mut TrapFrame, n: u64, [a, b, c, d, e, f]: [u64; 6]) -> i64 {
 }
 
 pub(super) fn dispatch_inner(tf: &mut TrapFrame) {
-    let mut args = [tf.rdi, tf.rsi, tf.rdx, tf.r10, tf.r8, tf.r9];
-    let n = tf.rax;
+    let mut args = tf.args();
+    let n = tf.nr();
     let mut fds = descriptors(n);
     while fds != 0 { let i = fds.trailing_zeros() as usize; args[i] = args[i] as i32 as i64 as u64; fds &= fds - 1; }
     proc::ns::translate_in(n, &mut args);
@@ -334,7 +334,7 @@ pub(super) fn dispatch_inner(tf: &mut TrapFrame) {
     });
     if !blocked && n != 15 {
         r = proc::ns::translate_out(n, r);
-        tf.rax = r as u64;
+        tf.set_ret(r as u64);
     }
     if TRACING.load(core::sync::atomic::Ordering::Relaxed) && !blocked { trace(n, [a, b, c, d], r); }
 }

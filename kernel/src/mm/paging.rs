@@ -17,6 +17,12 @@ pub const PS: u64 = 0x80;
 pub const NX: u64 = 1 << 63;
 pub const ADDR: u64 = 0x000f_ffff_ffff_f000;
 
+/// Where the kernel's part of its table begins. A processor may have a
+/// register for the kernel's half: then its table has room for that only.
+pub const KERNEL_HALF: u64 = if cpu::ONE_TABLE { 256 } else { 0 };
+/// The lowest address of the kernel's half.
+pub const KERNEL_BASE: u64 = if cpu::ONE_TABLE { 0xffff_8000_0000_0000 } else { 0xffff_0000_0000_0000 };
+
 pub static NX_ON: AtomicBool = AtomicBool::new(false);
 static KERNEL_PML4: AtomicU64 = AtomicU64::new(0);
 
@@ -26,12 +32,12 @@ pub fn nx() -> u64 { if NX_ON.load(Ordering::Relaxed) { NX } else { 0 } }
 #[inline] pub(super) fn table(phys: u64) -> &'static mut Table { unsafe { &mut *(phys_to_virt(phys) as *mut Table) } }
 
 pub fn init() {
-    let pml4 = cpu::read_cr3() & ADDR;
+    let pml4 = cpu::kernel_table() & ADDR;
     KERNEL_PML4.store(pml4, Ordering::Relaxed);
     // Pre-populate every upper-half slot so later kernel mappings are visible
     // in all address spaces (they all share these PDPTs).
     let t = table(pml4);
-    for i in 256..512 {
+    for i in KERNEL_HALF as usize..512 {
         if t[i] & P == 0 {
             let f = pmm::alloc_zeroed().expect("paging: out of memory");
             t[i].set(f | P | W);
@@ -315,9 +321,10 @@ pub const MMAP_BOTTOM32: u64 = 0x1000_0000;
 impl AddressSpace {
     pub fn new() -> Option<Self> {
         let f = pmm::alloc_zeroed()?;
-        let k = table(kernel_pml4());
-        let t = table(f);
-        t[256..512].copy_from_slice(&k[256..512]);
+        if cpu::ONE_TABLE {
+            let k = table(kernel_pml4());
+            table(f)[256..512].copy_from_slice(&k[256..512]);
+        }
         Some(Self { pml4: f, vmas: spin::Mutex::new(super::vmas::Vmas::new()), compat: core::sync::atomic::AtomicBool::new(false), mmap_top: AtomicU64::new(MMAP_TOP), brk: [AtomicU64::new(0), AtomicU64::new(0)], locked: spin::Mutex::new(alloc::vec::Vec::new()), ldt: spin::Mutex::new(None) })
     }
 

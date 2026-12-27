@@ -19,6 +19,41 @@ pub struct TrapFrame {
 
 impl TrapFrame {
     pub fn from_user(&self) -> bool { self.cs & 3 == 3 }
+    /// The first moment of a program (`narrow`: a 32-bit one).
+    pub fn user(rip: u64, rsp: u64, narrow: bool) -> TrapFrame {
+        TrapFrame { rip, cs: if narrow { super::gdt::USER32_CS } else { super::gdt::USER_CS } as u64, ss: super::gdt::USER_DS as u64, rflags: 0x202, rsp, rdi: rsp, ..Default::default() }
+    }
+    /// The first moment of something in the kernel, with interrupts or without.
+    pub fn kernel(rip: u64, rsp: u64, irqs: bool) -> TrapFrame {
+        TrapFrame { rip, cs: KERNEL_CS as u64, ss: super::gdt::KERNEL_DS as u64, rflags: if irqs { 0x202 } else { 2 }, rsp, ..Default::default() }
+    }
+    /// The system call that is asked for (until there is an answer), what it
+    /// is about, and the answer.
+    pub fn nr(&self) -> u64 { self.rax }
+    pub fn args(&self) -> [u64; 6] { [self.rdi, self.rsi, self.rdx, self.r10, self.r8, self.r9] }
+    pub fn set_nr(&mut self, n: u64) { self.rax = n; }
+    /// The same as the program knows them (seccomp, ptrace).
+    pub fn nr_seen(&self) -> u64 { self.nr() }
+    pub fn args_seen(&self) -> [u64; 6] { self.args() }
+    pub fn ret(&self) -> u64 { self.rax }
+    pub fn set_ret(&mut self, v: u64) { self.rax = v; }
+    /// Make the call once more when the program goes on; or not after all.
+    pub fn again(&mut self) { self.rip -= 2; }
+    pub fn go_on(&mut self) { self.rip += 2; }
+    /// What a function in the kernel is called with.
+    pub fn set_arg(&mut self, v: u64) { self.rdi = v; }
+    /// One instruction, then a trap.
+    pub fn step(&mut self, on: bool) { if on { self.rflags |= 0x100; } else { self.rflags &= !0x100; } }
+    /// The flags a function begins with (strings go upwards).
+    pub fn plain(&mut self) { self.rflags &= !(1 << 10); }
+    /// (hardening.rs) May the kernel touch the program's memory here?
+    pub fn open(&self) -> bool { self.rflags & 1 << 18 != 0 }
+    pub fn set_open(&mut self) { self.rflags |= 1 << 18; }
+    /// For the log.
+    pub fn text(&self) -> alloc::string::String {
+        alloc::format!("rax={:x} rbx={:x} rcx={:x} rdx={:x} rsi={:x} rdi={:x} rbp={:x} rsp={:x} r8={:x} r9={:x} r10={:x} r11={:x} r12={:x} r13={:x} r14={:x} r15={:x} cs={:x} ss={:x} rflags={:x}",
+            self.rax, self.rbx, self.rcx, self.rdx, self.rsi, self.rdi, self.rbp, self.rsp, self.r8, self.r9, self.r10, self.r11, self.r12, self.r13, self.r14, self.r15, self.cs, self.ss, self.rflags)
+    }
 }
 
 global_asm!(
@@ -1445,3 +1480,45 @@ extern "C" fn trap_dispatch(frame: *mut TrapFrame) -> *mut TrapFrame {
 
 #[no_mangle]
 extern "C" fn trap_paranoid_dispatch(frame: *mut TrapFrame) { crate::trap::paranoid(unsafe { &mut *frame }) }
+
+/// A call leaves this much on the stack.
+pub const CALL_PUSH: u64 = 8;
+
+// (kthread.rs) a task in the kernel gives the processor away
+global_asm!(
+    ".section .text",
+    ".global kswitch",
+    "kswitch:",
+    // a trap frame for "return to our caller": ss, rsp, rflags, cs, rip,
+    // error code, vector, then the registers as trap_common pushes them.
+    // One word of padding keeps the stack aligned for the call below
+    "mov rax, rsp",
+    "sub rsp, 8",
+    "push 0x10",
+    "push rax",
+    "pushfq",
+    "push 0x08",
+    "lea rax, [rip + 2f]",
+    "push rax",
+    "push 0",
+    "push 0x100",
+    // the system call that sleeps had opened user memory (SMAP): the
+    // scheduler and the next task do not inherit that
+    "cmp byte ptr [rip + SMAP_ON], 0",
+    "je 3f",
+    "clac",
+    "3:",
+    "push rax", "push rbx", "push rcx", "push rdx", "push rsi", "push rdi", "push rbp",
+    "push r8", "push r9", "push r10", "push r11", "push r12", "push r13", "push r14", "push r15",
+    "cld",
+    "mov rdi, rsp",
+    "call kswitch_pick",
+    "mov rsp, rax",
+    // on the next task's stack: the kernel lock can go (if that task is
+    // another sleeper it takes it again at 2: below, in its own ksleep)
+    "call trap_switched",
+    "jmp trap_return",
+    // resumed, by IRETQ: ring 0, interrupts off, the lock not held
+    "2:",
+    "ret",
+);

@@ -12,7 +12,7 @@ pub fn dispatch(tf: &mut TrapFrame, n: u64, a: u64, b: u64, c: u64, d: u64, e: u
     match n {
         13 => sys_sigaction(a as u32, b, c),
         14 => sys_sigprocmask(a as u32, b, c),
-        15 => signal::sigreturn(tf),
+        15 => crate::arch::user::sigreturn(tf),
         24 => { proc::give_way(); 0 }
         34 => { proc::block_current(tf, Block::Forever); 0 }
         35 => sys_nanosleep(tf, a, b, false, 1),
@@ -858,7 +858,7 @@ fn sys_clone(tf: &mut TrapFrame, flags: u64, stack: u64, ptid: u64, ctid: u64, t
     if r > 0 && flags & PIDFD != 0 { let _ = put(ptid, super::pidfd::open(r as u32, false) as i32); }
     if r > 0 && flags & proc::CLONE_VFORK != 0 {
         // parent sleeps until the child execs or exits (no syscall restart)
-        tf.rax = proc::ns::show(r as u32) as u64;
+        tf.set_ret(proc::ns::show(r as u32) as u64);
         proc::with_current(|p| p.state = crate::proc::State::Blocked(Block::Vfork(r as u32)));
         crate::ptrace::cloned(r as u32, flags);
     }
@@ -1070,10 +1070,8 @@ fn sys_execve(tf: &mut TrapFrame, dirfd: i64, p: u64, argv: u64, envp: u64, flag
     proc::exec_fs();
     proc::vfork_release(pid);
     crate::ptrace::execed(was);
-    *tf = TrapFrame {
-        rip: img.entry, cs: if img.compat { crate::arch::gdt::USER32_CS } else { crate::arch::gdt::USER_CS } as u64, ss: crate::arch::gdt::USER_DS as u64,
-        rflags: 0x202, rsp: img.rsp, vector: tf.vector, ..Default::default()
-    };
+    *tf = TrapFrame { vector: tf.vector, ..TrapFrame::user(img.entry, img.rsp, img.compat) };
+    tf.set_arg(0);
     0
 }
 

@@ -447,7 +447,7 @@ fn call(op: &mut Op, n: u64, a: [u64; 6]) -> Out {
     let mine = proc::with_current(|p| { p.uring.lent = lent; (core::mem::replace(&mut p.deadline, keep.0), core::mem::replace(&mut p.saving, keep.1), core::mem::replace(&mut p.opening, keep.2)) });
     proc::call_event(n, a[0]);
     let mut tf: TrapFrame = unsafe { core::mem::zeroed() };
-    tf.rax = n;
+    tf.set_nr(n);
     let r = route(&mut tf, n, a);
     let (block, keep) = proc::with_current(|p| {
         p.uring.lent = Lent::default();

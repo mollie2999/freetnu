@@ -413,7 +413,7 @@ pub fn enter_s3(page: u64) {
             reg_write(en, 8, want.iter().filter(|n| **n >= first && **n < first + 8).fold(0, |a, n| a | 1 << (n - first)));
         }
         drop(saved);
-        core::arch::asm!("wbinvd");
+        crate::arch::cpu::flush_caches();
         sleep_now(SLP3_A.load(Relaxed), SLP3_B.load(Relaxed));
         // it takes a moment
         let t = crate::arch::pit::uptime_us();
@@ -662,9 +662,7 @@ pub fn reboot() -> ! {
         crate::arch::pit::udelay(50_000);
         outb(0xCF9, 0x0E);
         crate::arch::pit::udelay(50_000);
-        // triple fault
-        let null: [u8; 10] = [0; 10];
-        core::arch::asm!("lidt [{}]", "int3", in(reg) &null);
+        crate::arch::cpu::reset();
     }
     crate::arch::cpu::halt_forever()
 }

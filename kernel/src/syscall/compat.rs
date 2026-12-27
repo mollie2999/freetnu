@@ -713,8 +713,8 @@ fn call(tf: &mut TrapFrame, saved: &TrapFrame, nr: u32, a: [u32; 6]) -> Result<R
             }
             v(r)
         }
-        119 => { proc::signal::sigreturn32(tf, false); Ok(Ret::Replaced) }
-        173 => { proc::signal::sigreturn32(tf, true); Ok(Ret::Replaced) }
+        119 => { crate::arch::user::sigreturn32(tf, false); Ok(Ret::Replaced) }
+        173 => { crate::arch::user::sigreturn32(tf, true); Ok(Ret::Replaced) }
         174 => {
             let act = sigaction_in(&mut sc, a[1])?;
             let old = sc.alloc(32)?;

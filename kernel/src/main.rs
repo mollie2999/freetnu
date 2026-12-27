@@ -446,7 +446,7 @@ extern "C" fn kmain() -> ! {
 fn trace_word(rbp: u64, n: usize) -> u64 {
     let mut r = rbp;
     for i in 0..=n {
-        if r < 0xffff_8000_0000_0000 || r & 7 != 0 { return 0; }
+        if r < crate::mm::paging::KERNEL_BASE || r & 7 != 0 { return 0; }
         let ret = unsafe { *((r + 8) as *const u64) };
         if i == n { return ret; }
         r = unsafe { *(r as *const u64) };
@@ -462,8 +462,7 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     crate::arch::smp::halt_others();
     unsafe { console::force_unlock(); }
     kprintln!("\n\x1b[41;97m KERNEL PANIC \x1b[0m {}", info);
-    let rbp: u64;
-    unsafe { core::arch::asm!("mov {}, rbp", out(reg) rbp); }
+    let rbp = cpu::frame_pointer();
     let trace = trap::backtrace(rbp);
     let mut detail = alloc::vec::Vec::new();
     if let Some(l) = info.location() { detail.push(alloc::format!("{} line {}", l.file(), l.line())); }

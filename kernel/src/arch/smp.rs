@@ -13,7 +13,6 @@
 //! IPIs: TLB shootdown (0xF0, handled without the lock), reschedule (0xF1),
 //! halt (0xF2, panic).
 use super::cpu;
-use core::arch::{asm, global_asm};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 pub const MAX_CPUS: usize = 64;
@@ -110,11 +109,8 @@ static ROW: AtomicU32 = AtomicU32::new(0);
 /// The kernel has panicked: no lock any more.
 static BROKEN: AtomicBool = AtomicBool::new(false);
 
-// control registers of the BSP, copied onto every AP
-static CR0: AtomicU64 = AtomicU64::new(0);
-static CR4: AtomicU64 = AtomicU64::new(0);
-static EFER: AtomicU64 = AtomicU64::new(0);
-static PAT: AtomicU64 = AtomicU64::new(0);
+/// Control registers of the BSP, copied onto every AP.
+static MODES: spin::Mutex<Option<cpu::Modes>> = spin::Mutex::new(None);
 
 #[inline]
 pub fn cpu(i: usize) -> &'static mut PerCpu { unsafe { &mut (*(&raw mut CPUS))[i] } }
@@ -123,9 +119,7 @@ pub fn cpu(i: usize) -> &'static mut PerCpu { unsafe { &mut (*(&raw mut CPUS))[i
 #[inline]
 pub fn this() -> &'static mut PerCpu {
     if !READY.load(Ordering::Relaxed) { return cpu(0); }
-    let p: u64;
-    unsafe { asm!("mov {}, gs:[24]", out(reg) p, options(nostack, readonly, preserves_flags)); }
-    unsafe { &mut *(p as *mut PerCpu) }
+    unsafe { &mut *(cpu::own_block() as *mut PerCpu) }
 }
 
 #[inline] pub fn id() -> usize { this().id as usize }
@@ -133,12 +127,9 @@ pub fn this() -> &'static mut PerCpu {
 pub fn count() -> usize { COUNT.load(Ordering::Relaxed) }
 pub fn started() -> bool { STARTED.load(Ordering::Relaxed) }
 
-fn set_gs(c: &mut PerCpu) {
+fn set_own(c: &mut PerCpu) {
     c.self_ptr = c as *mut PerCpu as u64;
-    unsafe {
-        cpu::wrmsr(0xC000_0101, c.self_ptr); // GS_BASE: kernel while in ring 0
-        cpu::wrmsr(0xC000_0102, 0);          // KERNEL_GS_BASE: the user's (SWAPGS)
-    }
+    unsafe { cpu::set_own_block(c.self_ptr); }
 }
 
 /// Early on the BSP, right after the GDT: GS points at CPU 0's block.
@@ -146,7 +137,7 @@ pub fn init_bsp() {
     let c = cpu(0);
     c.id = 0;
     c.online.store(true, Ordering::Relaxed);
-    set_gs(c);
+    set_own(c);
     READY.store(true, Ordering::SeqCst);
 }
 
@@ -346,15 +337,15 @@ fn flush_local() {
     let c = this();
     let asked = c.flush.load(Ordering::SeqCst);
     unsafe { cpu::write_cr3(cpu::read_cr3()); }
-    if c.empty.swap(false, Ordering::AcqRel) { unsafe { core::arch::asm!("wbinvd"); } }
+    if c.empty.swap(false, Ordering::AcqRel) { cpu::flush_caches(); }
     if c.park.load(Ordering::Acquire) {
         super::lapic::ap_timer_stop();
         unsafe {
             // not on page tables that may go away
             cpu::write_cr3(crate::mm::paging::kernel_pml4());
             c.cr3.store(cpu::read_cr3(), Ordering::SeqCst);
-            asm!("wbinvd");
         }
+        cpu::flush_caches();
         c.park.store(false, Ordering::Release);
         c.flushed.store(asked, Ordering::Release);
         c.online.store(false, Ordering::Release);
@@ -397,6 +388,8 @@ pub fn ipi(vector: u64) -> bool {
 /// it drop its TLB entries, and wait until they have.
 pub fn flush_tlb_others(pml4: u64) {
     if !started() { return; }
+    // (there are processors that tell each other)
+    if cpu::TLB_SHARED { cpu::flush_everywhere(); return; }
     let me = id();
     let mut sent = [false; MAX_CPUS];
     let mut any = false;
@@ -414,6 +407,7 @@ pub fn flush_tlb_others(pml4: u64) {
 
 /// After removing kernel mappings: every CPU drops its TLB entries.
 pub fn flush_tlb_kernel() {
+    if cpu::TLB_SHARED { cpu::flush_everywhere(); return; }
     flush_local();
     if !started() { return; }
     let me = id();
@@ -431,7 +425,7 @@ pub fn flush_tlb_kernel() {
 /// Every CPU writes back and empties its caches (devices that do not look
 /// into them: old GPUs).
 pub fn flush_caches() {
-    unsafe { core::arch::asm!("wbinvd"); }
+    cpu::flush_caches();
     if !started() { return; }
     let me = id();
     let mut sent = [false; MAX_CPUS];
@@ -497,31 +491,8 @@ pub fn halt_others() {
 
 // ---------------------------------------------------------------- bring-up
 
-#[repr(C)]
-struct MpInfo { processor_id: u32, lapic_id: u32, _reserved: u64, goto_address: AtomicU64, extra_argument: u64 }
-
-#[repr(C)]
-pub struct MpResponse { revision: u64, flags: u32, bsp_lapic_id: u32, cpu_count: u64, cpus: *const *mut MpInfo }
-
-global_asm!(
-    ".section .text",
-    ".global ap_trampoline",
-    "ap_trampoline:",
-    "cli",
-    "mov rsp, [rdi + 24]", // extra_argument: our stack for this CPU
-    "xor rbp, rbp",
-    "call ap_main",
-    "2: hlt",
-    "jmp 2b",
-    ".global ap_helper",
-    "ap_helper:",
-    "cli",
-    "mov rsp, [rdi + 24]",
-    "xor rbp, rbp",
-    "call ap_help",
-    "ud2",
-);
-extern "C" { fn ap_trampoline(); fn ap_helper(); }
+pub use super::start::{MpInfo, MpResponse};
+use super::start::{ap_helper, ap_trampoline};
 
 const AP_STACK: usize = 64 * 1024;
 
@@ -533,21 +504,8 @@ static HELP_WITH: AtomicU64 = AtomicU64::new(0);
 
 fn cpu_limit() -> usize { crate::cmdline_arg("maxcpus").and_then(|v| v.parse::<usize>().ok()).unwrap_or(MAX_CPUS).clamp(1, MAX_CPUS) }
 
-fn save_modes() {
-    CR0.store(cpu::read_cr0(), Ordering::SeqCst);
-    CR4.store(cpu::read_cr4(), Ordering::SeqCst);
-    EFER.store(unsafe { cpu::rdmsr(0xC000_0080) }, Ordering::SeqCst);
-    PAT.store(unsafe { cpu::rdmsr(0x277) }, Ordering::SeqCst);
-}
-fn load_modes() {
-    unsafe {
-        cpu::write_cr3(crate::mm::paging::kernel_pml4());
-        cpu::wrmsr(0xC000_0080, EFER.load(Ordering::SeqCst));
-        cpu::write_cr0(CR0.load(Ordering::SeqCst));
-        cpu::write_cr4(CR4.load(Ordering::SeqCst));
-        cpu::wrmsr(0x277, PAT.load(Ordering::SeqCst));
-    }
-}
+fn save_modes() { *MODES.lock() = Some(cpu::modes()); }
+fn load_modes() { let m = *MODES.lock(); if let Some(m) = &m { unsafe { cpu::set_modes(m); } } }
 
 /// Do a long piece of the boot on every processor. `work(n)` runs on each of
 /// them at the same time (n: 0 here, up to `MAX_CPUS` - 1) and returns when
@@ -562,10 +520,10 @@ pub fn everybody(work: fn(usize)) {
         let (max, mut next) = (cpu_limit(), 1);
         for i in 0..r.cpu_count as usize {
             let info = unsafe { &mut **r.cpus.add(i) };
-            if info.lapic_id == r.bsp_lapic_id { continue; }
+            if info.name() == r.first() { continue; }
             if next >= max { break; }
             let c = cpu(next);
-            c.lapic_id = info.lapic_id;
+            c.lapic_id = info.name();
             c.idle_stack_top = new_stack();
             info.extra_argument = c.idle_stack_top;
             HELP[next].store(ASKED, Ordering::SeqCst);
@@ -583,7 +541,7 @@ pub fn everybody(work: fn(usize)) {
 
 #[no_mangle]
 extern "C" fn ap_help(info: *const MpInfo) -> ! {
-    let lapic = unsafe { (*info).lapic_id };
+    let lapic = unsafe { (*info).name() };
     load_modes();
     let idx = (1..MAX_CPUS).find(|&i| HELP[i].load(Ordering::Acquire) != 0 && cpu(i).lapic_id == lapic).unwrap_or(0);
     if idx == 0 { loop { cpu::cli(); cpu::hlt(); } }
@@ -608,17 +566,17 @@ pub fn start_aps() {
     let Some(r) = crate::limine::MP.response() else { crate::klog!("smp: the bootloader started no other CPUs"); return };
     let max = cpu_limit();
     save_modes();
-    cpu(0).lapic_id = r.bsp_lapic_id;
+    cpu(0).lapic_id = r.first();
     cpu(0).cr3.store(cpu::read_cr3(), Ordering::SeqCst);
     let n = r.cpu_count as usize;
     let mut next = 1;
     for i in 0..n {
         let info = unsafe { &**r.cpus.add(i) };
-        if info.lapic_id == r.bsp_lapic_id { continue; }
+        if info.name() == r.first() { continue; }
         if next >= max { break; }
         let c = cpu(next);
         c.id = next as u64;
-        c.lapic_id = info.lapic_id;
+        c.lapic_id = info.name();
         COUNT.store(next + 1, Ordering::SeqCst);
         if HELP[next].load(Ordering::SeqCst) != 0 {
             // it helped with the boot image and waits
@@ -633,7 +591,7 @@ pub fn start_aps() {
         let t0 = super::pit::uptime_us();
         while !c.online.load(Ordering::Acquire) && super::pit::uptime_us() - t0 < 1_000_000 { super::tsc::answer(); core::hint::spin_loop(); }
         if !c.online.load(Ordering::Acquire) {
-            crate::klog!("smp: CPU{} (APIC {}) did not start", next, info.lapic_id);
+            crate::klog!("smp: CPU{} (APIC {}) did not start", next, info.name());
             COUNT.store(next, Ordering::SeqCst);
             break;
         }
@@ -643,12 +601,12 @@ pub fn start_aps() {
     super::tsc::report(count());
     publish_sysfs();
     crate::klog!("smp: {} CPUs online ({} reported by firmware), big kernel lock, per-CPU run queues, {} idle", count(), n,
-        if super::lapic::tsc_deadline() { "TSC-deadline timers, tickless" } else { "APIC timers, tickless" });
+        if super::lapic::tsc_deadline() { "timers with deadlines, tickless" } else { "APIC timers, tickless" });
 }
 
 #[no_mangle]
 extern "C" fn ap_main(info: *const MpInfo) -> ! {
-    let lapic = unsafe { (*info).lapic_id };
+    let lapic = unsafe { (*info).name() };
     let idx = (1..count()).find(|&i| cpu(i).lapic_id == lapic).unwrap_or(0);
     ap_run(idx, true)
 }
@@ -658,13 +616,13 @@ extern "C" fn ap_main(info: *const MpInfo) -> ! {
 fn ap_run(idx: usize, first: bool) -> ! {
     let c = cpu(idx);
     load_modes();
-    fpu_on();
+    super::fpu::on_cpu();
     if first { super::gdt::init_cpu(idx); } else {
         super::gdt::reload(idx);
         if let Some(m) = &*MTRRS.lock() { super::wake::mtrr_restore(m); }
     }
     super::idt::load();
-    set_gs(c);
+    set_own(c);
     super::tsc::align(idx);
     super::syscall_entry::init();
     super::lapic::ap_init();
@@ -673,18 +631,6 @@ fn ap_run(idx: usize, first: bool) -> ! {
     c.tickless_since.store(super::pit::uptime_us().max(1), Ordering::SeqCst);
     c.online.store(true, Ordering::Release);
     loop { cpu::cli(); crate::drivers::power::rest(); }
-}
-
-fn fpu_on() {
-    unsafe {
-        if crate::proc::xsave_on() {
-            let x = crate::proc::xcr0();
-            asm!("xsetbv", in("ecx") 0u32, in("eax") x as u32, in("edx") (x >> 32) as u32, options(nostack));
-        }
-        asm!("fninit", options(nostack));
-        let mxcsr: u32 = 0x1F80;
-        asm!("ldmxcsr [{}]", in(reg) &mxcsr, options(nostack));
-    }
 }
 
 // ---------------------------------------------------------------- suspend to RAM
@@ -739,10 +685,10 @@ pub fn unpark() -> usize {
 
 /// The boot processor after suspend to RAM: control registers are set.
 pub fn bsp_back() {
-    fpu_on();
+    super::fpu::on_cpu();
     super::gdt::reload(0);
     super::idt::load();
-    set_gs(cpu(0));
+    set_own(cpu(0));
     super::syscall_entry::init();
 }
 

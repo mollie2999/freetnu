@@ -51,11 +51,9 @@
 //! system work queue (`work`), and callouts (`callout_after`): functions run
 //! from the timer tick after a delay, which may not sleep.
 use crate::arch::idt::TrapFrame;
-use crate::arch::gdt;
 use crate::proc::{self, Block, State, PROCS};
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
-use core::arch::global_asm;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use spin::Mutex;
 
@@ -130,44 +128,6 @@ pub fn can_sleep() -> bool {
 
 /// Is this an interrupt handler, the timer tick or a callout?
 pub fn in_interrupt() -> bool { crate::arch::smp::this().in_irq != 0 }
-
-global_asm!(
-    ".section .text",
-    ".global kswitch",
-    "kswitch:",
-    // a trap frame for "return to our caller": ss, rsp, rflags, cs, rip,
-    // error code, vector, then the registers as trap_common pushes them.
-    // One word of padding keeps the stack aligned for the call below
-    "mov rax, rsp",
-    "sub rsp, 8",
-    "push 0x10",
-    "push rax",
-    "pushfq",
-    "push 0x08",
-    "lea rax, [rip + 2f]",
-    "push rax",
-    "push 0",
-    "push 0x100",
-    // the system call that sleeps had opened user memory (SMAP): the
-    // scheduler and the next task do not inherit that
-    "cmp byte ptr [rip + SMAP_ON], 0",
-    "je 3f",
-    "clac",
-    "3:",
-    "push rax", "push rbx", "push rcx", "push rdx", "push rsi", "push rdi", "push rbp",
-    "push r8", "push r9", "push r10", "push r11", "push r12", "push r13", "push r14", "push r15",
-    "cld",
-    "mov rdi, rsp",
-    "call kswitch_pick",
-    "mov rsp, rax",
-    // on the next task's stack: the kernel lock can go (if that task is
-    // another sleeper it takes it again at 2: below, in its own ksleep)
-    "call trap_switched",
-    "jmp trap_return",
-    // resumed, by IRETQ: ring 0, interrupts off, the lock not held
-    "2:",
-    "ret",
-);
 
 extern "C" { fn kswitch(); }
 
@@ -280,9 +240,10 @@ pub fn spawn(name: &str, f: impl FnOnce() + Send + 'static) -> u32 {
 fn spawn_entry(name: &str, f: Entry) -> u32 {
     let entry: *mut Entry = Box::into_raw(Box::new(f));
     // the stack begins below the initial frame; RSP as after a call
-    let pid = proc::new_kthread(name, |top| TrapFrame {
-        rip: kthread_start as *const () as u64, cs: gdt::KERNEL_CS as u64, ss: gdt::KERNEL_DS as u64,
-        rflags: 0x2, rsp: top - 0x200 - 8, rdi: entry as u64, ..Default::default()
+    let pid = proc::new_kthread(name, |top| {
+        let mut f = TrapFrame::kernel(kthread_start as *const () as u64, top - 0x200 - crate::arch::idt::CALL_PUSH, false);
+        f.set_arg(entry as u64);
+        f
     });
     crate::arch::smp::kick_idle();
     pid

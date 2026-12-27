@@ -276,7 +276,7 @@ fn stacks(pid: u32, s: &mut String) {
             let Some(ph) = translate(sp.pml4, a) else { break };
             if let Some(t) = place(unsafe { *(crate::mm::phys_to_virt(ph & !7) as *const u64) }) { trace.push(t); }
         }
-        let _ = writeln!(s, "    syscall {} ({:#x}, {:#x}, {:#x}, {:#x}): {}", tf.rax as i64, tf.rdi, tf.rsi, tf.rdx, tf.r10, trace.join(" < "));
+        let _ = writeln!(s, "    syscall {} ({:#x}, {:#x}, {:#x}, {:#x}): {}", tf.nr() as i64, tf.args()[0], tf.args()[1], tf.args()[2], tf.args()[3], trace.join(" < "));
     }
 }
 
