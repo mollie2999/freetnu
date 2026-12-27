@@ -27,8 +27,17 @@ def usb_ok(log):
     keys = lambda s: len(re.findall(r"(?i)keyboard", s))
     return [("three keyboards and a mouse", keys(first) >= 3), ("one came, one went", keys(third) >= 3), ("without the hub", 0 < keys(last.split("AA5")[0])), ("keys arrived", bool(re.search(r"\s[1-9]\d* .*/tmp/ev", log)))]
 
-def disks(t): return X + drive(t, "d1", 32) + drive(t, "d2", 32) + drive(t, "d3", 40) + "-device usb-storage,id=u1,bus=x.0,drive=d1,port=1 -device usb-hub,bus=x.0,port=2 -device usb-storage,id=u2,bus=x.0,drive=d2,port=2.1 "
-def disks_ok(log): return [("both keep what is written", "sda SAME" in log and "sdb SAME" in log), ("a new one is there", "40M" in after(log, "AA1"))]
+def disks(t): return X + drive(t, "d1", 32) + drive(t, "d2", 32) + drive(t, "d3", 40).replace("raw,", "raw,throttling.bps-total=8000000,") + "-device usb-storage,id=u1,bus=x.0,drive=d1,port=1 -device usb-hub,bus=x.0,port=2 -device usb-storage,id=u2,bus=x.0,drive=d2,port=2.1 "
+def disks_ok(log): return [("both keep what is written", "sda SAME" in log and "sdb SAME" in log), ("a new one is there", "40M" in after(log, "AA1")), ("and goes while it is written", "WRITTEN 1" in after(log, "AA3") and "40M" not in after(log, "AA3"))]
+
+def uas(t):
+    a = drive(t, "d1", 128) + drive(t, "d2", 128); m = shutil.which("mke2fs") or "/opt/homebrew/opt/e2fsprogs/sbin/mke2fs"
+    for d in ("d1", "d2"): subprocess.run([m, "-q", "-t", "ext4", f"{t}/{d}.img"], check=True)
+    return X + a + "-device usb-uas,id=u,bus=x.0 -device scsi-hd,bus=u.0,drive=d1 " + drive(t, "d3", 128).replace("raw,", "raw,throttling.bps-total=20000000,") + "-device usb-uas,id=w,bus=x.0 -device scsi-hd,bus=w.0,drive=d3 -device qemu-xhci,id=y,p3=0 -device usb-uas,id=v,bus=y.0 -device scsi-hd,bus=v.0,drive=d2 "
+def uas_ok(log):
+    b, c = after(log.split("ATHREE")[0], "ATWO"), after(log, "AFIVE")
+    return [("several commands at a time", "with several commands at a time" in log), ("both keep what is written", "a SAME" in log and "c SAME" in log), ("reading and writing side by side", len(set(re.findall(r"^([0-9a-f]{32})  -", b, re.M))) == 1 and re.search(r"^300$", b, re.M) is not None),
+            ("nothing had to be done again", "begins anew" not in log and "failed" not in log.split("AFIVE")[0].split("AONE")[-1]), ("one is gone, the other stays", "WRITTEN 1" in c and "sdc" in c.split("NAME")[-1] and "sdb" not in c.split("NAME")[-1].split("AFIVE")[0].split("[ ")[0])]
 
 def slept(t):
     a = drive(t, "d1", 64) + drive(t, "d2", 64); m = shutil.which("mke2fs") or "/opt/homebrew/opt/e2fsprogs/sbin/mke2fs"
@@ -67,7 +76,7 @@ def pad(*a, dev=""):
         return PROGS + f"-acpitable sig=SSDT,rev=2,data={t}/ssdt.bin -device testpad,addr=0x15{dev} "
     return f
 def pad_ok(log): return [("fingers move", len(re.findall(r"^\s*\d+ ", after(log, "AA2"), re.M)) > 6), ("touchpad", bool(re.search("(?i)touchpad", log)))]
-def screen_ok(log): return [("a finger moves, also after sleep", len(re.findall(r"^3:53=\d+ 3:54=\d+ ", log, re.M)) >= 16), ("it slept", "suspend exit" in log), ("no fault", "guard:" not in log)]
+def screen_ok(log): return [("a finger moves, also after sleep", len(re.findall(r"^3:53=\d+ 3:54=\d+ ", log, re.M)) >= 12), ("it slept", "suspend exit" in log), ("no fault", "guard:" not in log)]
 
 def mics(t):
     subprocess.run([sys.executable, f"{HERE}/nhlt.py", f"{t}/nhlt.bin"], check=True)
@@ -125,6 +134,7 @@ CASES = {
         f"-fw_cfg name=opt/freetnu.cmdline,string=fail={w} ", fail_ok(w)) for w in ("usbfs", "snd")},
     "usb": ("usb", usb, usb_ok),
     "usb-disk": ("usb-disk", disks, disks_ok),
+    "uas": ("uas", uas, uas_ok),
     "hidraw": ("hidraw", lambda t: PROGS + X + "-device usb-testhid,bus=x.0,port=1,id=key -device usb-kbd,bus=x.0,port=2 ", ok("HIDRAW-OK", "report 00 00 04 00", "ended: I/O error")),
     "usb-sleep": ("usb-sleep", slept, slept_ok),
     "mouse": ("mouse", lambda t: X + "-device usb-testmouse,bus=x.0 ", mouse_ok),

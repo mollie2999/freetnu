@@ -15,3 +15,10 @@ MON device_add usb-storage,id=u1b,bus=x.0,drive=d3,port=3
 SLEEP 3
 SEND lsblk; tail -n 4 /proc/driver/usb; echo A"A2"\n
 WAIT AA2
+# pulled out while it is written (this one is slow: throttling.bps-total=...)
+SEND (dd if=/dev/zero of=/dev/sda bs=1M count=40 conv=fsync; echo WRITTEN $?) & sleep 0.5; echo A"A3"\n
+WAIT AA3
+MON device_del u1b
+SLEEP 3
+SEND lsblk; uptime; echo A"A4"\n
+WAIT AA4
