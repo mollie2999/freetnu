@@ -92,7 +92,7 @@ struct Iwl {
     Ap ap[2], *on;
     int step, peer;
     bool authed, assoc, keyed, has_gtk, ba, asked;
-    int baid, ba_queue;
+    int baid, ba_queue, ask_sn;
     uint8_t pmk[32], ptk[48], gtk[16], anonce[32], snonce[32];
     uint64_t replay, pn;
     uint16_t seq, dseq;
@@ -355,7 +355,7 @@ static void ask_block(Iwl *s)
 {
     uint8_t b[9] = { 3, 0, 7 };
     if (s->asked) { return; }
-    s->asked = true;
+    s->asked = true; s->ask_sn = s->dseq & 0xfff;
     stw_le_p(b + 3, 1 << 1 | 64 << 6); stw_le_p(b + 7, (s->dseq & 0xfff) << 4);
     mgmt(s, s->on, 0xd0, b, 9);
 }
@@ -675,6 +675,7 @@ static void command(Iwl *s, int grp, int cmd, uint16_t seq, const uint8_t *p, in
         int id = W(p, 0); NEED(4);
         if (id >= NSTA || !s->sta[id].on) { ERR(s, "station %d goes, which does not exist", id); break; }
         for (int q = 1; q < NQ; q++) { if (s->tx[q].on && s->tx[q].sta == 1u << id) { ERR(s, "station %d goes before its queue %d", id, q); } }
+        if (id == s->peer && s->baid >= 0) { ERR(s, "station %d goes before its block", id); }
         s->sta[id].on = false; if (id == s->peer) { s->peer = -1; } SAY(s, "station %d goes", id); break;
     }
     case 0x0305: {
@@ -705,7 +706,7 @@ static void command(Iwl *s, int grp, int cmd, uint16_t seq, const uint8_t *p, in
         stl_le_p(u, id); stl_le_p(u + 4, 1); stl_le_p(u + 8, p[5] >= 3 ? 3 << 14 | 4 << 8 | 2 << 11 | 1 << 5 | 9 : 1 << 14 | 1 << 8 | 3); notif(s, 5, 0xf7, u, 20); break;
     }
     case 0x0516:
-        if (W(p, 0) == 0) { NEED(16); s->baid = 5; stl_le_p(r, 5); s->ba_queue = 0; SAY(s, "block 5: stations %x, tid %d, from %d, %d frames", W(p, 1), W(p, 2), lduw_le_p(p + 12), lduw_le_p(p + 14)); if (lduw_le_p(p + 12) != (s->dseq & 0xfff)) { ERR(s, "the block begins at %d instead of %d", lduw_le_p(p + 12), s->dseq); } }
+        if (W(p, 0) == 0) { NEED(16); s->baid = 5; stl_le_p(r, 5); s->ba_queue = 0; SAY(s, "block 5: stations %x, tid %d, from %d, %d frames", W(p, 1), W(p, 2), lduw_le_p(p + 12), lduw_le_p(p + 14)); if (lduw_le_p(p + 12) != s->ask_sn) { ERR(s, "the block begins at %d instead of %d", lduw_le_p(p + 12), s->ask_sn); } }
         else { SAY(s, "the block goes"); s->ba = false; s->baid = -1; }
         break;
     case 0x0517: queue_cfg(s, p, r, &rn); break;
@@ -903,7 +904,7 @@ static void iwl_realize(PCIDevice *dev, Error **errp)
     memory_region_init_io(&s->bar, OBJECT(s), &iwl_ops, s, "testiwl", BAR);
     pci_register_bar(dev, 0, PCI_BASE_ADDRESS_MEM_TYPE_64, &s->bar);
     if (msi_init(dev, 0xd0, 1, true, false, errp)) { return; }
-    pcie_endpoint_cap_init(dev, 0x40);
+    pcie_endpoint_cap_init(dev, 0x40); pcie_cap_flr_init(dev);
     if (s->vectors) {
         if (msix_init(dev, s->vectors, &s->bar, 0, 0x2000, &s->bar, 0, 0x3000, 0x80, errp)) { return; }
         for (int i = 0; i < (int)s->vectors; i++) { msix_vector_use(dev, i); }
@@ -929,6 +930,9 @@ static void iwl_realize(PCIDevice *dev, Error **errp)
     m = s->conf.macaddr.a;
     R(s, 0x30) = m[0] << 24 | m[1] << 16 | m[2] << 8 | m[3]; R(s, 0x34) = m[4] << 8 | m[5];
 }
+/* A reset by way of the configuration, of this function only. */
+static void iwl_config(PCIDevice *dev, uint32_t at, uint32_t v, int n) { pci_default_write_config(dev, at, v, n); pcie_cap_flr_write_config(dev, at, v, n); }
+static void iwl_reset(DeviceState *d) { Iwl *s = TESTIWL(d); if (s->st != S_OFF) { SAY(s, "reset by the bus"); } reset(s); }
 static const Property iwl_props[] = {
     DEFINE_NIC_PROPERTIES(Iwl, conf),
     DEFINE_PROP_STRING("ssid", Iwl, ssid), DEFINE_PROP_STRING("pass", Iwl, pass),
@@ -939,9 +943,9 @@ static const Property iwl_props[] = {
 static void iwl_class(ObjectClass *c, const void *d)
 {
     PCIDeviceClass *k = PCI_DEVICE_CLASS(c);
-    k->realize = iwl_realize; k->vendor_id = 0x8086; k->device_id = 0x272b; k->revision = 0x1a;
+    k->realize = iwl_realize; k->config_write = iwl_config; k->vendor_id = 0x8086; k->device_id = 0x272b; k->revision = 0x1a;
     k->subsystem_vendor_id = 0x8086; k->subsystem_id = 0x00f4; k->class_id = PCI_CLASS_NETWORK_OTHER;
-    device_class_set_props(DEVICE_CLASS(c), iwl_props);
+    device_class_set_props(DEVICE_CLASS(c), iwl_props); device_class_set_legacy_reset(DEVICE_CLASS(c), iwl_reset);
 }
 static const TypeInfo iwl_info = { .name = TYPE_TESTIWL, .parent = TYPE_PCI_DEVICE, .instance_size = sizeof(Iwl), .class_init = iwl_class, .interfaces = (const InterfaceInfo[]) { { INTERFACE_PCIE_DEVICE }, { } } };
 static void iwl_register(void) { type_register_static(&iwl_info); }
