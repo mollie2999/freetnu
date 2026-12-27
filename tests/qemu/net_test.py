@@ -292,7 +292,7 @@ def sysctl():
         vm.ok("sysctl -w kernel.sched_wakeup_granularity_ms=0"); print("  no wake-up preemption:"); vm.nettest("latency 3")
         for bad in ("kernel.profile=fast", "kernel.sched_timeslice_ms=0", "kernel.sched_timeslice_ms=abc", "net.core.somaxconn=70000", "vm.dirty_background_bytes=1", "net.ipv4.ip_local_port_range=5000", "kernel.osrelease=1", "no.such.key=1", "../../etc/hostname=x"):
             vm.fails(f"sysctl -w {bad}")
-        vm.ok("mkdir -p /etc/sysctl.d; printf 'net.core.somaxconn = 100\\nkernel.profile=server\\n' > /etc/sysctl.d/10-a.conf; printf 'net/core/somaxconn=200\\n' > /etc/sysctl.d/20-b.conf; printf '# last\\nkernel.sched_timeslice_ms = 7\\n-no.such = 1\\n' > /etc/sysctl.conf")
+        vm.ok("mkdir -p /etc/sysctl.d; printf 'net.core.somaxconn = 100\\nkernel.profile=server\\n' > /etc/sysctl.d/50-a.conf; printf 'net/core/somaxconn=200\\n' > /etc/sysctl.d/60-b.conf; printf '# last\\nkernel.sched_timeslice_ms = 7\\n-no.such = 1\\n' > /etc/sysctl.conf")
         vm.ok("sysctl --system"); check(vm.ok("sysctl -n net.core.somaxconn kernel.profile kernel.sched_timeslice_ms").split() == ["200", "server", "7"], "order: sysctl.d by name, then sysctl.conf")
         vm.ok("sysctl -n kernel.sched_timeslice_ms=9; sysctl -p"); check(vm.ok("cat /proc/sys/kernel/sched_timeslice_ms") == "7", "-p reads /etc/sysctl.conf")
         check(vm.ok("cat /proc/sys/kernel/osrelease") == vm.run("uname -r")[1], "fixed values stay")
