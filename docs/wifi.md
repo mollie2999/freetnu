@@ -169,12 +169,27 @@ kernel options for finding out more:
 - `iwx=rust`: the older driver of our own for Intel Wi-Fi 6 (54 Mbit/s at most);
 - `iwx=off`: no driver for Intel Wi-Fi 6 (the boot menu has an entry for it).
 
+## Ethernet cards
+
+All of OpenBSD's drivers for PCI: Intel (em, igc, ix, ixl, ice, ixgb, fxp), Realtek (re, rge,
+rl), Broadcom (bge, bnx, bnxt), Marvell and SysKonnect (msk, sk), Atheros and Killer (alc, ale,
+age, lii), Aquantia (aq), Mellanox (mcx), Emulex, Intel's and others' servers' cards, and the old
+ones down to the NE2000. Added to them: Motorcomm's YT6801, which is in many new laptops
+and small computers, by OpenBSD's driver for the same MAC (dwqe); and about sixty cards that
+have a chip with a driver under a number that the driver does not know (`pci_alias` in
+`kernel/compat/bsd/freetnu/pci_machdep.c`, `usb_alias` in `usb.c`).
+
+Without a driver: AMD's 10-gigabit controller in the processor (xgbe), Broadcom's and QLogic's
+BCM577xx/578xx (bnx2x), Mellanox's ConnectX-3 and older, Chelsio, Solarflare, Cisco, and the
+virtual cards of Amazon's, Google's and Microsoft's clouds.
+
 ## USB network adapters and phones
 
 The same way, all of OpenBSD's: ASIX AX88172/178/179 (axe, axen), Realtek
 RTL8150, 8152, 8153, 8156 (url, ure), Aquantia (uaq), SMSC and Microchip
-(smsc, mue), Moschip (mos), Davicom (udav), ADMtek (aue), CATC (cue), Kawasaki
-(kue), and by class CDC Ethernet, NCM and RNDIS (cdce, uncm, urndis): most
+(smsc, mue), Moschip (mos), Davicom DM9601 and DM9620, CoreChip SR9700 (udav),
+ADMtek (aue), CATC (cue), Kawasaki (kue), one of our own for the WCH CH9200 of the
+cheapest adapters (uche), and by class CDC Ethernet, NCM and RNDIS (cdce, uncm, urndis): most
 phones sharing their connection by USB. An adapter may be plugged in at any
 time: it gets an address by itself (`dhclient -w`, the network service).
 

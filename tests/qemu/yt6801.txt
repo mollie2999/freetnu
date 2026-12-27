@@ -1,0 +1,14 @@
+# Motorcomm YT6801 (dwqe): found, address from the fuses, DHCP, traffic both ways, sleep. QEMU with dev-testyt.c:
+# -nic none -netdev user,id=n -device testyt,netdev=n,mac=02:59:54:68:01:07
+# or, with dev-testusbeth.c, -device qemu-xhci -device usb-testeth,chip=0x9200,netdev=n,mac=02:59:54:68:01:07
+# A web server on the host's port 9490 has a file "big" and takes one with PUT.
+WAIT login:
+SEND root\n
+WAIT assword
+SEND freetnu\n
+WAIT #
+SLEEP 5
+SEND dmesg | grep -E "(dwqe|uche|udav)0"; ip addr | grep -E "02:59:54:68:01:07|inet 10.0.2"; echo ADDR E"ND"\n
+WAIT ADDR END
+SEND ping -c 4 -s 1400 10.0.2.2 | tail -2; curl -sS -o big http://10.0.2.2:9490/big; sha1sum big | cut -c1-12; curl -sS -o /dev/null -T big http://10.0.2.2:9490/up; echo LOAD E"ND"\n
+WAIT LOAD END

@@ -169,6 +169,10 @@ fails 4 s after each association.
 the access point sends, `crash=6000` has the firmware fail once 6 s after the association,
 together with `silent=1` without a word, `msi=0` takes the interrupts away.
 The access point is `testap.h`, the same for both.
+`dev-testyt.c` is a Motorcomm YT6801, a wired card (`tests/qemu/yt6801.txt`): with `msi=0` its interrupts are
+lost, with `hang=300` its transmitter stops once after 300 frames, with `nomac=1` it has no address of its own.
+`dev-testusbeth.c` is a USB Ethernet adapter: `chip=0x9200` (WCH CH9200), `0x9601`, `0x9620` (Davicom)
+or `0x9700` (CoreChip); `yt6801.txt` does for them too.
 `devices/ps2-pad.patch` makes QEMU's PS/2 mouse a touchpad of Synaptics or Elantech
 (`tests/qemu/ps2pad.txt`).
 

@@ -72,7 +72,9 @@ def state(src, a, b):
     if not os.path.exists(theirs): return "GONE"       # no longer in OpenBSD
     o, t = read(ours), read(theirs)
     if o == t: return "same"
-    return "patched" if strip_freetnu(o) == t else "DRIFT"
+    # (a block of FreeTNU's may leave an empty line more behind)
+    close = lambda x: re.sub(r"\n\s*\n+", "\n\n", x)
+    return "patched" if close(strip_freetnu(o)) == close(t) else "DRIFT"
 
 def copy(src, a, b):
     dst = os.path.join(TOP, b)
