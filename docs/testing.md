@@ -33,6 +33,12 @@ machine then reports `free page ... was changed`. `tests/qemu/x87cross.txt` tell
 whether a QEMU has it; the cause is the unsigned subtraction in `access_ptr()`
 in `target/i386/tcg/access.c`.
 
+Another one: `vpmaskmovd` and its like (AVX, AVX2) read the whole vector, also the
+parts that the mask leaves out, which a real processor does not touch. At the edge
+of a mapping that is a page fault that no computer would have: Qt draws scaled
+pictures so, and KWin or KRunner then end now and then with a fault in
+`libQt6Gui.so.6`. Start desktops with `-cpu max,-avx2`.
+
 `tests/qemu/devices` has devices that QEMU does not: `dev-testcam.c` is a USB
 camera whose picture `tests/progs/camera.c` can check pixel by pixel. Copy the
 file to `hw/usb/` of QEMU's sources, add it beside `dev-wacom.c` in
@@ -174,6 +180,15 @@ it, which gets as far as the card's BIOS.
 `tests/progs/rt.c` checks real-time priorities: who goes first, who may ask for
 them, that they are not handed on, and that programs which never stop do not take
 everything.
+
+`tests/progs/latency.c` measures how late sleeps, wake-ups, pictures and input are,
+alone and beside programs that compute, and how many interrupts a quiet machine
+takes. `times.c` checks what waits for time or for a signal, `fair.c` how the
+processors are shared (nice, control groups, sleepers, new programs), `futex.c` who
+is woken first, `left.c` what the end of a thread leaves in its memory, also when
+that is slow. Each has a script of its name in `tests/qemu`. Compare measurements only
+with those of another kernel at the same time on the same computer: when it has much
+else to do, the virtual processors stand still for tenths of a second.
 
 `tests/progs/uevent.c` prints the messages about devices that come and go.
 
