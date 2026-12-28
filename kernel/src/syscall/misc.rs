@@ -122,8 +122,10 @@ fn process_vm(pid: u32, local: u64, nl: u64, remote: u64, nr: u64, flags: u64, w
     let (mut at, mut left) = (0, 0);
     let mut done = 0i64;
     let mut buf = vec![0u8; 64 << 10];
+    let mut last = 0i64;
     for (mut from, mut n) in r {
         while n > 0 {
+            if !super::fs::turn(true, done, &mut last) { return done; }
             if left == 0 { match mine.next() { Some(v) => (at, left) = v, None => return done } }
             let k = n.min(left).min(buf.len() as u64) as usize;
             let good = if write { match uslice(at, k) { Ok(b) => space.write(from, b), Err(_) => false } }

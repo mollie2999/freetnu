@@ -611,8 +611,10 @@ fn sys_prwv(tf: &mut TrapFrame, fd: u64, iov: u64, cnt: u64, off: i64, write: bo
     if off < 0 { return EINVAL; }
     let v = match iovecs(iov, cnt) { Ok(v) => v, Err(e) => return e };
     if v.is_empty() { return match get_fd_for(fd, write) { Ok(_) => 0, Err(e) => e }; }
-    let mut total = 0i64;
+    let (mut total, mut last) = (0i64, 0i64);
     for (base, len) in v {
+        // (what has places in it is a file or a disk: all of it is done)
+        if !turn(true, total, &mut last) { break; }
         if len == 0 { continue; }
         let r = sys_pread(tf, fd, base, len, off.saturating_add(total), write);
         if r < 0 { return if total > 0 { total } else { r }; }
@@ -625,9 +627,9 @@ fn sys_prwv(tf: &mut TrapFrame, fd: u64, iov: u64, cnt: u64, off: i64, write: bo
 fn gathered(f: &FileRef) -> bool { file::node_of(f).is_some_and(|n| matches!(n.inner.lock().kind, Kind::File(_) | Kind::Shm(_))) }
 
 /// Between two pieces of a readv or writev that has done `total` bytes: a
-/// device has done enough at some point, with a file the others get their
-/// turn. False: no more. (Nothing is held.)
-fn turn(file: bool, total: i64, last: &mut i64) -> bool {
+/// device has done enough at some point, with a file (or the memory of another
+/// program) the others get their turn. False: no more. (Nothing is held.)
+pub(super) fn turn(file: bool, total: i64, last: &mut i64) -> bool {
     if !file { return (total as u64) < MOST; }
     if total - *last < PIECE as i64 { return true; }
     *last = total;
