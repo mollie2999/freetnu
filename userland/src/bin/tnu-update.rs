@@ -37,6 +37,9 @@ const DERIVED: &str = "/usr/share/freetnu/derived";
 /// There: what FreeTNU says in its own /etc/os-release.
 const BASE: &str = "/usr/share/freetnu/base-release";
 const FREETNU: &str = "tnu-update";
+/// The snapshot of an update that left the kernel alone, because a newer one was
+/// here: going back to it leaves the kernel alone too.
+const KEPT: &str = "/var/lib/freetnu/kernel-kept";
 
 /// The name this program was started with.
 fn me() -> String {
@@ -566,12 +569,14 @@ fn apply(path: Option<&String>, yes: bool) -> i32 {
     // FreeTNU alone when a newer one than its own is here already (unless this
     // is a step back: then all of it goes back)
     let list = inside(DERIVED);
+    // (which FreeTNU is in it stands beside its files, or among them)
+    let below = entries.iter().find(|e| e.path == "UPDATE/base-release").map(|e| String::from_utf8_lossy(&e.data).into_owned()).or_else(|| inside(BASE));
     let mut skip = BTreeSet::new();
     let mut ahead = false;
     if base() { skip = listed(&fs::read_to_string(DERIVED).unwrap_or_default(), "-"); }
-    else if let (true, Some(l), Some(r)) = (derived, &list, inside(BASE)) {
+    else if let (true, Some(l), Some(r)) = (derived, &list, &below) {
         let have = release_field(&fs::read_to_string(BASE).unwrap_or_default(), "VERSION_ID");
-        ahead = vercmp(&release_field(&r, "VERSION_ID"), &have) == core::cmp::Ordering::Less && vercmp(&b.version, &cur) != core::cmp::Ordering::Less;
+        ahead = vercmp(&release_field(r, "VERSION_ID"), &have) == core::cmp::Ordering::Less && vercmp(&b.version, &cur) != core::cmp::Ordering::Less;
         if ahead { skip = listed(l, "="); skip.insert(BASE.trim_start_matches('/').to_string()); println!("FreeTNU {} stays: it is newer than the one in this update", have); }
     }
     println!("\x1b[1m{} system update\x1b[0m  {} → {}{}", os(), cur, b.version, quoted(&b.codename));
@@ -610,7 +615,7 @@ fn apply(path: Option<&String>, yes: bool) -> i32 {
     println!("[3/5] Updating the kernel");
     match entries.iter().find(|e| e.path == "boot/freetnu") {
         None => println!("      no new kernel in this bundle"),
-        Some(_) if ahead => println!("      the newer one stays"),
+        Some(_) if ahead => { println!("      the newer one stays"); let _ = fs::mkdir_p(&fs::dirname(KEPT), 0o755); let _ = fs::write(KEPT, format!("{}\n", s.id).as_bytes()); }
         Some(k) => match update_boot(&k.data, entries.iter().find(|e| e.path == "boot/initrd.tar" && !base()).map(|e| e.data.as_slice())) {
             Ok(true) => println!("      new kernel written to the EFI system partition (previous one kept as a boot entry)"),
             Ok(false) => println!("      live system: the new kernel is used by the next ISO, nothing to write"),
@@ -629,6 +634,7 @@ fn apply(path: Option<&String>, yes: bool) -> i32 {
         let text: String = inside("/etc/os-release").unwrap_or_default().lines().filter(|l| !l.starts_with("VARIANT") && !l.starts_with("BUILD_ID=live")).map(|l| format!("{}\n", l)).collect();
         if !text.is_empty() { let _ = tnu::bootd::put(BASE, text.as_bytes(), 0o644); }
     }
+    else if let (false, true, Some(r)) = (ahead, derived, &below) { let _ = tnu::bootd::put(BASE, r.as_bytes(), 0o644); }
     step(80, "Updating the packages");
     println!("[5/5] Upgrading packages");
     tnu::process::run(&["tpkg", "update"]);
@@ -694,7 +700,8 @@ fn main() -> i32 {
             }
             println!("Rolling back to snapshot #{} ({})", s.id, s.desc);
             if let Err(e) = snap::rollback(s.id, |t| println!("  restoring {}", t)) { eprintln!("{}: {}", me(), e); return 1; }
-            match restore_boot() {
+            let kept = fs::read_to_string(KEPT).is_ok_and(|k| k.trim() == format!("{}", s.id));
+            match if kept { Err(String::from("the update had not changed it")) } else { restore_boot() } {
                 Ok(true) => println!("  previous kernel restored on the EFI system partition (reboot to use it)"),
                 Ok(false) => {}
                 Err(e) => println!("  kernel left as is: {}", e),
