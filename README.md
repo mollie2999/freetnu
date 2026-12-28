@@ -119,7 +119,7 @@ run on it, from `bash` and `curl` to KDE Plasma 6 and Firefox.
 | **Printers and scanners** | With the package `printing`: IPP over USB and on the network (AirPrint, IPP Everywhere) without drivers, older ones with CUPS's, scanners with SANE. They set themselves up. Tested with simulated printers, not with real ones yet. |
 | **Webcams** | USB cameras (UVC 1.0 to 1.5: YUYV, NV12, MJPEG, H.264, infrared) as `/dev/video*` with the V4L2 interface. Tested with a simulated camera and Firefox, not with a real one yet. |
 | **Input** | PS/2 keyboard and mouse, USB HID, I2C HID touchpads (Windows Precision → Linux multitouch), touch screens and pens, game controllers (Xbox 360 and One, and those that are ordinary HID devices), `/dev/uinput`. Controllers, pens and touch screens were tried with simulated ones only. All FreeBSD console keymaps (`keymap=`, chosen in the installer). |
-| **Wi-Fi** | OpenBSD's drivers: Intel (iwx, iwm, iwn, wpi…), Realtek (rtwn, urtwn…), Atheros (athn, ath), Ralink and MediaTek (ral, run, mwx), Broadcom (bwfm) and more, PCI and USB. WPA2 and WPA3 (which cards: below). Only Intel AX201 has been used on a real computer so far. Not covered: recent Realtek chips (rtw88/rtw89), ath10k and later. |
+| **Wi-Fi** | OpenBSD's drivers: Intel (iwx, iwm, iwn, wpi…), Realtek (rtwn, urtwn…), Atheros (athn, ath), Ralink and MediaTek (ral, run, mwx), Broadcom (bwfm) and more, PCI and USB. Drivers written for Linux for what OpenBSD has none for: Intel Wi-Fi 7 (iwlwifi), Realtek (rtw88, rtw89), Qualcomm (ath9k, ath10k), MediaTek (mt76), older Broadcom (brcmsmac). WPA2, WPA3 and 802.1X (eduroam, companies). Only Intel AX201 has been used on a real computer by us; the others were tested on simulated cards. |
 | **Ethernet** | All PCI Ethernet drivers of OpenBSD (Intel, Realtek, Broadcom, Marvell, Aquantia…), Motorcomm's YT6801, 30 USB adapters' drivers, virtio-net. |
 | **Virtual machines** | KVM/QEMU guests with VirtIO devices only: virtio-blk, virtio-scsi, virtio-net, virtio-rng, virtio-gpu (2D), on the VirtIO 1.x and the legacy PCI transport ([details and limits](docs/virtual-machines.md)). |
 | **Audio** | Intel HD Audio (Realtek/Conexant/… codecs, speaker/headphone jack switching, analog microphone and line-in capture), exposed through ALSA (`/dev/snd/*`). Digital microphones behind Intel's audio DSP: see **Sound**. |
@@ -288,10 +288,11 @@ are still simpler than Linux's:
 - **Devices.** USB audio, the microphones and buttons of Bluetooth headsets and
   files over Bluetooth are new and have not met a real device yet, nor printing a
   real printer.
-- **Wi-Fi.** Recent Realtek chips, Qualcomm's QCA6174 and QCA9377 and some of
-  MediaTek's have drivers since 0.6.0, which were written for Linux; none of them has
-  met a real card yet. Broadcom's BCM4313, 43142, 43224, 4352 and 4360, and Realtek's
-  RTL8723BE, 8812AE and 8821AE have none. WPA3 needs a driver that protects management
+- **Wi-Fi.** Recent Realtek chips, Qualcomm's QCA6174 and QCA9377, Intel's Wi-Fi 7,
+  most of MediaTek's and Broadcom's BCM4313 and 43224 have drivers that were written for
+  Linux. They were tested on simulated cards; reports from real ones are welcome. Wi-Fi 7
+  cards join as Wi-Fi 6 ones. Broadcom's BCM43142, 4352 and 4360 and Marvell's Wi-Fi 5
+  have no driver that we may use. WPA3 needs a driver that protects management
   frames (see [docs/wifi.md](docs/wifi.md)); it was tested with a simulated radio only.
 - **Not supported yet:** the microphones of AMD laptops, sound over SoundWire, the MIPI
   cameras of the newest Intel laptops, the PCI Express side of Thunderbolt docks, and

@@ -28,6 +28,14 @@ FreeTNU's own code is under the BSD 2-Clause license (see `LICENSE`).
   `brcmsmac`, is ours after Broadcom's `aiutils.c`, `srom.c`, `otp.c`, `nicpci.c` and
   `pmu.c` as Linux 3.2 had them (ISC, © 2010 Broadcom Corporation); the notice is in the
   files. Linux's `bcma`, which is GPL, is not in it.
+  In `linuxwlan/own/rtw88` are two pieces of ours for `rtw88`: `rings.c`, the older
+  Realtek cards' way of talking over PCIe, after rtw88's `pci.c` (BSD 3-Clause,
+  © Realtek Corporation) and FreeBSD's `rtwn` (BSD 2-Clause, © 2026 Ahmad Khalifa,
+  © 2026 Mir Saheb Ali); and `rtw8192e.c`, the RTL8192EE, after rtw88's `rtw8723b.c`
+  (BSD 3-Clause, © Realtek Corporation, Luka Gejak, Michael Straube), FreeBSD's `rtwn`
+  (BSD 2-Clause and ISC, © 2014, 2017 Kevin Lo, © 2015-2016 Andriy Voskoboinyk) and
+  OpenBSD's `rtwn` (ISC, © 2010 Damien Bergamini, © 2015 Stefan Sperling, © 2016
+  Nathanial Sloss), whose table of initial values it uses.
 - **iPhone hotspot** (`kernel/compat/bsd/freetnu/if_ipheth.c`): written for OpenBSD's
   interfaces after the protocol as FreeBSD's `if_ipheth.c` (BSD 2-Clause) and Linux's
   driver describe it. The file has the notices.

@@ -189,6 +189,11 @@ itself: with `crash=4000,crashes=3` the firmware fails, with `mute=45` it falls 
 `away=8000` the access point is gone for 12 s. `tests/qemu/iwlsleep.txt` puts the computer to sleep. The firmware itself does not run in it: the
 file `iwlwifi-gl-c0-fm-c0-c101.ucode` has to be in `/lib/firmware/intel/iwlwifi`, but what
 answers is the simulator.
+`dev-testrtl.c` is six Realtek cards for `rtw88`: `chip=8812ae`, `8821ae`, `8723be`, `8192ee`,
+`8821ce` or `8822ce` (`tests/qemu/rtl.txt`, with `tests/qemu/sum_server.py` at port 9790 of the computer; mistakes of
+the driver as `rtl: ERROR`). `lose=50` loses every 50th interrupt, `msi=0` all that are messages, `intx=1` uses the old
+wire, `hang=1` stops the sender once; `rtlcrash.txt` has the firmware fail three times (`crash=8000`), `rtlwait.txt` looks
+whether the system stands still while the driver waits (`full=1`), `spurious.txt` touches the wire without a reason (`intx=2`).
 `devices/ps2-pad.patch` makes QEMU's PS/2 mouse a touchpad of Synaptics or Elantech
 (`tests/qemu/ps2pad.txt`).
 

@@ -8,3 +8,4 @@ pub fn in_service(_: u8) -> bool { false }
 pub fn level_triggered(_: u8) -> bool { true }
 pub fn save() -> [u8; 4] { [0; 4] }
 pub fn restore(_: [u8; 4]) {}
+pub fn spurious(_: u8) {}

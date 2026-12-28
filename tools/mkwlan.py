@@ -27,7 +27,7 @@ OURS = ["-Wall", "-Wno-pointer-sign", "-Wno-address-of-packed-member", "-Wno-unu
 
 # family: (directories, flags)
 IMAGES = {
-    "rtw88": (["rtw88"], LAX),
+    "rtw88": (["rtw88", "own/rtw88"], LAX),
     "rtw89": (["rtw89"], LAX),
     "ath9k": (["ath/ath9k", "ath"], LAX + ["-DCONFIG_ATH9K_PCI", "-DCONFIG_ATH9K_BTCOEX_SUPPORT", "-DCONFIG_ATH9K_PCOEM"]),
     "ath10k": (["ath/ath10k", "ath"], LAX + ["-DCONFIG_ATH10K_DEBUG", "-DCONFIG_ATH10K_PCI"]),

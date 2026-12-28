@@ -11,13 +11,17 @@ pci	10ec:8178	rtwn	netbsd,openbsd	Realtek RTL8192CE
 pci	10ec:8179	rtwn	openbsd	Realtek 8188EE
 pci	10ec:8180	rtw	netbsd,openbsd	Realtek 8180
 pci	10ec:8185	rtw	netbsd,openbsd	Realtek 8185
+pci	10ec:818b	rtw88	linux	rtw8192ee
 pci	10ec:8723	rtwn	openbsd	Realtek 8723AE
+pci	10ec:8812	rtw88	linux	rtw8812ae
 pci	10ec:8813	rtw88	freebsd	rtw8814ae
+pci	10ec:8821	rtw88	linux	rtw8821ae
 pci	10ec:8852	rtw89	freebsd	rtw8852ae
 pci	10ec:8922	rtw89	freebsd	rtw8922ae
 pci	10ec:892b	rtw89	freebsd	rtw8922ae
 pci	10ec:a85a	rtw89	freebsd	rtw8852ae
 pci	10ec:b520	rtw89	freebsd	rtw8852bte
+pci	10ec:b723	rtw88	linux	rtw8723be
 pci	10ec:b821	rtw88	freebsd	rtw8821ce
 pci	10ec:b822	rtw88	freebsd	rtw8822be
 pci	10ec:b851	rtw89	freebsd	rtw8851be

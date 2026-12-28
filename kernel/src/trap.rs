@@ -133,7 +133,7 @@ pub fn dispatch(frame: *mut TrapFrame) -> *mut TrapFrame {
             crate::drivers::keyboard::irq();
             pic::eoi(12);
         }
-        39 | 47 if !pic::in_service((v - 32) as u8) => {} // spurious
+        39 | 47 if !pic::in_service((v - 32) as u8) => pic::spurious((v - 32) as u8),
         34..=47 => { crate::drivers::irq::legacy((v - 32) as u8); pic::eoi((v - 32) as u8); }
         0x80 => {
             // the entry stubs say which instruction it was: 0 SYSCALL (64-bit

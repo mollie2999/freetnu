@@ -143,7 +143,7 @@ drivers are Linux's own, as far as their licence allows it (ISC, BSD):
 
 | Image | Chips |
 |---|---|
-| `rtw88` | Realtek Wi-Fi 5: RTL8723DE, 8821CE, 8822BE, 8822CE, 8814AE; USB 8723DU, 8811AU/8821AU, 8812AU, 8814AU, 8811CU/8821CU, 8822BU, 8822CU |
+| `rtw88` | Realtek Wi-Fi 5: RTL8812AE, 8821AE, 8821CE, 8822BE, 8822CE, 8814AE; Wi-Fi 4 RTL8723BE, 8723DE, 8192EE; USB 8723DU, 8811AU/8821AU, 8812AU, 8814AU, 8811CU/8821CU, 8822BU, 8822CU |
 | `rtw89` | Realtek Wi-Fi 6 and 7: RTL8851BE, 8852AE, 8852BE, 8852BTE, 8852CE, 8922AE; USB 8851BU, 8852AU, 8852BU, 8852CU |
 | `ath9k` | Qualcomm Atheros Wi-Fi 4 that `athn` does not know: AR9462, AR9565, QCA9565 and relatives |
 | `ath10k` | Qualcomm Atheros Wi-Fi 5: QCA6174, QCA9377, QCA988x, QCA9984 |
@@ -171,8 +171,8 @@ adapters) are told to become network adapters.
 
 As on Linux, `brcmsmac` uses channels of 20 MHz only and has no power saving.
 
-Still without a driver: Broadcom BCM43142, 43227, 43228, 4352 and 4360,
-Realtek RTL8723BE, 8812AE, 8821AE and 8192EE, Marvell's Wi-Fi 5. Their drivers
+Still without a driver: Broadcom BCM43142, 43227, 43228, 4352 and 4360, and
+Marvell's Wi-Fi 5. Their drivers
 exist only under licences that we cannot use here, or need parts that do. A small
 USB adapter is the way out. `wifi hw` names the card and says so.
 
@@ -202,8 +202,9 @@ on cards that answer nonsense: they have to give up without harm. `ath10k` also 
 whole, on a simulated QCA6174 (`tests/qemu/ath10k.txt`): firmware, scan, WPA2, traffic, lost
 interrupts, a firmware that fails; `mt76` the same way on a simulated MT7921 and MT7902
 (`tests/qemu/mtk.txt`), `brcmsmac` on a simulated BCM4313 and BCM43224
-(`tests/qemu/brcmsmac.txt`, `brcmsmac-load.txt`), and `iwlwifi` on a simulated BE200
-(`tests/qemu/iwlwifi.txt`, `tests/qemu/iwlfail.txt`). **What is still missing is reports from real cards.** If
+(`tests/qemu/brcmsmac.txt`, `brcmsmac-load.txt`), `iwlwifi` on a simulated BE200
+(`tests/qemu/iwlwifi.txt`, `tests/qemu/iwlfail.txt`) and `rtw88` on six simulated Realtek
+cards: RTL8812AE, 8821AE, 8723BE, 8192EE, 8821CE and 8822CE (`tests/qemu/rtl.txt`, `rtlcrash.txt`). **What is still missing is reports from real cards.** If
 yours does not work, please open an issue with `dmesg` and `lspci -nn`; the
 kernel options for finding out more:
 
