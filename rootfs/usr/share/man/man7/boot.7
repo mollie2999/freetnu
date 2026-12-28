@@ -311,11 +311,11 @@ when they are found.
 Do not convert a root partition in the format of FreeTNU 0.2 to ext3.
 .It Cm nocpufreq
 Leave the frequency of the processor to the firmware.
+.It Cm nodisk
+Do not start the AHCI, NVMe and eMMC drivers.
 .It Cm nogpio
 Do not use the GPIO controllers of AMD's and Intel's chipsets.
 Touchpads whose interrupt goes there are read by the clock.
-.It Cm nodisk
-Do not start the AHCI, NVMe and eMMC drivers.
 .It Cm mmc Ns = Ns Cm hs | slow | off
 How fast eMMC storage and SD cards may go:
 .Cm hs
@@ -379,6 +379,16 @@ are still shown.
 .It Cm root= Ns Ar device
 The partition of the root file system; see
 .Sx The root file system .
+.It Cm serial Ns = Ns Cm queue | now
+Whether text for the serial port waits until the port has room.
+The default is
+.Cm queue
+on a computer and
+.Cm now
+in a virtual machine.
+With
+.Cm now
+the last words of a system that stops during the start are not lost.
 .It Cm smap=strict
 Make a kernel access to user memory outside a system call a kernel panic.
 By default it is logged and allowed.

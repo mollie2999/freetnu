@@ -224,6 +224,7 @@ extern "C" fn kmain() -> ! {
     if PC { klog!("syscall: SYSCALL/SYSRET MSRs programmed (LSTAR fast path)"); }
     pic::init();
     pit::init();
+    serial::begin();
     if PC { klog!("irq: 8259A PIC remapped to 0x20-0x2f, PIT at {} Hz", pit::HZ); }
     // recent Intel chipsets may gate the 8254 clock: then IRQ0 never fires
     // and the local APIC timer becomes the tick (clock=lapic forces it)
@@ -514,6 +515,7 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     crate::arch::smp::halt_others();
     mm::heap::spare();
     unsafe { console::force_unlock(); }
+    drivers::serial::flush();
     kprintln!("\n\x1b[41;97m KERNEL PANIC \x1b[0m {}", info);
     let trace = trap::backtrace(rbp);
     let mut detail = alloc::vec::Vec::new();

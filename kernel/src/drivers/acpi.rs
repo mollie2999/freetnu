@@ -623,6 +623,7 @@ pub fn heard() {
 
 pub fn poweroff() -> ! {
     crate::arch::cpu::cli();
+    super::serial::flush();
     unsafe {
         if SLP_A.load(Relaxed) != 0xffff { crate::klog!("poweroff: ACPI S5"); sleep_s5(); }
         if super::efi::available() { crate::klog!("poweroff: EFI ResetSystem"); super::efi::reset_system(super::efi::RESET_SHUTDOWN); }
@@ -639,6 +640,7 @@ pub fn poweroff() -> ! {
 
 pub fn reboot() -> ! {
     crate::arch::cpu::cli();
+    super::serial::flush();
     unsafe {
         let r = RESET.get();
         if r.addr != 0 {

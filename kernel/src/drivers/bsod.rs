@@ -29,6 +29,7 @@ pub fn stop_name(vector: u64) -> (&'static str, u32) {
 
 /// Draw the stop screen. `detail`: lines for the technical section.
 pub fn show(name: &str, code: u32, params: [u64; 4], detail: &[String]) {
+    super::serial::flush();
     let mut text: Vec<String> = Vec::new();
     text.push(String::from("A problem has been detected and FreeTNU has been shut down to prevent"));
     text.push(String::from("damage to your computer."));

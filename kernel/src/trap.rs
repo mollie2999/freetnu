@@ -124,6 +124,7 @@ pub fn dispatch(frame: *mut TrapFrame) -> *mut TrapFrame {
             if crate::drivers::power::waiting() { crate::drivers::power::tick(); }
             else {
             crate::tty::poll_serial();
+            crate::drivers::serial::pump();
             crate::drivers::keyboard::tick();
             crate::drivers::xhci::poll();
             crate::drivers::uhid::poll();
@@ -250,6 +251,7 @@ fn kernel_fault(tf: &TrapFrame) -> ! {
     crate::arch::smp::halt_others();
     crate::mm::heap::spare();
     unsafe { crate::drivers::console::force_unlock(); }
+    crate::drivers::serial::flush();
     kprintln!("\n\x1b[41;97m KERNEL PANIC \x1b[0m CPU exception: {} (vector {})", EXC_NAMES[tf.vector as usize], tf.vector);
     kprintln!("  at {:#018x}, error {:#x}, address {:#018x}, table {:#018x}", tf.rip, tf.error, cpu::read_cr2(), cpu::read_cr3());
     kprintln!("  {}", tf.text());

@@ -1,5 +1,12 @@
 //! The serial line, used as a mirror of the kernel console: a 16550 UART on
 //! COM1, or what the firmware names as its console where there is no such port.
+//!
+//! A real one needs 90 microseconds for a character: a line of text 7 ms, and the
+//! messages of a start several seconds. So they wait in `QUEUE` and go out
+//! sixteen at a time whenever the port has room (`pump`). What must not be lost
+//! is written at once (`flush`: a stop screen, the end). In a virtual machine a
+//! character takes no time, and nothing waits. `serial=queue` and `serial=now`
+//! at boot choose.
 use crate::arch::cpu::{inb, mmio_read, mmio_write, outb};
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 
@@ -35,8 +42,47 @@ pub fn init_at(virt: u64, pl011: bool, step: u8) {
     PRESENT.store(true, Ordering::Release);
 }
 
+const ROOM: usize = 65536;
+struct Queue { text: [u8; ROOM], from: usize, len: usize }
+static QUEUE: spin::Mutex<Queue> = spin::Mutex::new(Queue { text: [0; ROOM], from: 0, len: 0 });
+static QUEUED: AtomicBool = AtomicBool::new(false);
+
+/// The clock runs: from now on text may wait.
+pub fn begin() {
+    let queue = match crate::cmdline_arg("serial") { Some("queue") => true, Some("now") => false, _ => crate::arch::cpu::cpuid(1, 0).ecx & 1 << 31 == 0 };
+    if queue && AT.load(Ordering::Relaxed) == 0 { QUEUED.store(true, Ordering::Release); }
+}
+/// Sixteen characters if the port has room, from the timer of the first processor.
+pub fn pump() {
+    if !QUEUED.load(Ordering::Acquire) { return; }
+    let Some(mut q) = QUEUE.try_lock() else { return };
+    let mut rounds = 0;
+    while q.len > 0 && rounds < 4 && unsafe { inb(COM1 + 5) } & 0x20 != 0 {
+        for _ in 0..q.len.min(16) { let b = q.text[q.from]; q.from = (q.from + 1) % ROOM; q.len -= 1; unsafe { outb(COM1, b); } }
+        rounds += 1;
+    }
+}
+/// Everything goes out now, and nothing waits any more.
+pub fn flush() {
+    if !QUEUED.swap(false, Ordering::AcqRel) { return; }
+    // (whoever held it may have been stopped)
+    let mut q = match QUEUE.try_lock() { Some(q) => q, None => { unsafe { QUEUE.force_unlock(); } QUEUE.lock() } };
+    while q.len > 0 { let b = q.text[q.from]; q.from = (q.from + 1) % ROOM; q.len -= 1; write_byte(b); }
+}
+
 pub fn write_byte(b: u8) {
     if !PRESENT.load(Ordering::Acquire) { return; }
+    if QUEUED.load(Ordering::Acquire) {
+        if let Some(mut q) = QUEUE.try_lock() {
+            if q.len < ROOM { let at = (q.from + q.len) % ROOM; q.text[at] = b; q.len += 1; return; }
+            // full: as fast as the port is
+            let at = q.from; let old = core::mem::replace(&mut q.text[at], b); q.from = (at + 1) % ROOM;
+            return put(old);
+        }
+    }
+    put(b);
+}
+fn put(b: u8) {
     let (at, step) = (AT.load(Ordering::Relaxed), STEP.load(Ordering::Relaxed) as u64);
     let mut guard = 0;
     unsafe {
