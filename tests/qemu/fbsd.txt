@@ -1,0 +1,23 @@
+# Google's virtual network card (devices/dev-testgve.c) with the driver gve, which is FreeBSD's: the image is loaded by
+# itself, the card gets an address, fetches 60 MB and sends them, goes down and up again. At port 9790 of the computer
+# there is tests/qemu/sum_server.py. Again with lose=7 (every seventh interrupt does not arrive: the data are right, a ping may be late). The card says on stderr
+# what is wrong ("ERROR").
+#   QEMU=.../qemu-system-x86_64 QS_PORT=4850 tests/qemu/run.sh build/freetnu.iso tests/qemu/fbsd.txt -nic none -netdev user,id=n -device testgve,netdev=n,log=1
+WAIT login:
+SEND root\n
+WAIT assword
+SEND freetnu\n
+WAIT #
+SEND for i in $(seq 60); do ifconfig 2>/dev/null | grep -q "inet 10.0.2" && break; sleep 0.5; done; ifconfig; dmesg | grep -i "gve\|kmod\|wlan:" | tail -25; I=$(ifconfig | grep -B9 "inet 10.0.2" | grep -o "^[a-z]*[0-9]*" | tail -1); echo CARD E"ND"\n
+WAIT CARD END
+SEND U=http://10.0.2.2:9790; pings() { ping -c 3 10.0.2.2 | grep -q " 0% packet loss" && echo "$1: o""k"; }; pings address\n
+SEND big() { curl -s $U/sum > /tmp/a; time curl -s $U/f | sha1sum | cut -c1-40 > /tmp/b; cmp /tmp/a /tmp/b && [ -s /tmp/a ] && echo "$1, 60 MB: o""k"; }; big received; echo BIG E"ND"\n
+WAIT BIG END
+SEND curl -s $U/f -o /tmp/f; time curl -s -T /tmp/f $U/f | grep -q same && echo "sent, 60 MB: o""k"; echo SENT E"ND"\n
+WAIT SENT END
+SEND for i in 1 2 3 4; do curl -s $U/f | sha1sum | cut -c1-40 > /tmp/b$i & done; wait; for i in 1 2 3 4; do cmp /tmp/a /tmp/b$i || echo bad; done | grep -q . || echo "four at once: o""k"; echo FOUR E"ND"\n
+WAIT FOUR END
+SEND for i in 1 2 3; do ifconfig $I down; sleep 1; ifconfig $I up; sleep 1; done; sleep 4; pings "down and up"; big "after it"; echo AGAIN E"ND"\n
+WAIT AGAIN END
+SEND ifconfig $I; grep -i "gve" /proc/interrupts; dmesg | tail -25; echo ALL E"ND"\n
+WAIT ALL END

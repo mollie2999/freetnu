@@ -75,8 +75,16 @@ pub fn usb_device(v: u16, d: u16, port: u8) -> bool { report("usb", v, d, alloc:
 /// `@wlan` has been written to kmod_load: the files are there.
 static READY: AtomicBool = AtomicBool::new(false);
 
-/// The image for a card (`pci|usb vvvv:dddd NAME`, a line each: made with the
-/// images by tools/mkwlan.py).
+/// The tables of cards and their images: wireless ones (tools/mkwlan.py), and
+/// those of servers with a cable, whose drivers are FreeBSD's (tools/mkfbsd.py).
+fn tables() -> Vec<u8> {
+    let mut t = crate::kmod::read_table("modules.wlan").unwrap_or_default();
+    t.push(b'\n');
+    t.extend(crate::kmod::read_table("modules.net").unwrap_or_default());
+    t
+}
+
+/// The image for a card (`pci|usb vvvv:dddd NAME`, a line each).
 fn image_for(table: &[u8], bus: &str, v: u16, d: u16) -> Option<String> {
     let id = alloc::format!("{:04x}:{:04x}", v, d);
     core::str::from_utf8(table).ok()?.lines().find_map(|l| {
@@ -101,12 +109,12 @@ fn load_image(name: &str) -> Option<Arc<AtomicBool>> {
     Some(done)
 }
 
-/// `@wlan` written to /proc/sys/kernel/kmod_load: the images for the wireless
+/// `@wlan` written to /proc/sys/kernel/kmod_load: the images for the network
 /// cards that no other driver has taken. Those of cards that are plugged in
 /// later follow by themselves.
 pub fn load_drivers() -> Result<(), i64> {
     READY.store(true, Ordering::Relaxed);
-    let table = crate::kmod::read_table("modules.wlan").unwrap_or_default();
+    let table = tables();
     let taken: Vec<(u8, u8, u8)> = crate::net::with(|n| n.ifs.iter().filter_map(|i| i.driver.pci()).collect());
     let mut names: Vec<String> = Vec::new();
     if crate::cmdline_arg("wlansim") == Some("linux") { names.push(String::from("wlsimlx")); }

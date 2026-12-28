@@ -1,0 +1,9 @@
+# A network card that is dead (devices/dev-testgve.c, testid): its driver says so and gives up, and the system goes on.
+#   QEMU=.../qemu-system-x86_64 QS_PORT=4850 tests/qemu/run.sh build/freetnu.iso tests/qemu/deadnic.txt -nic none -device testid,vendor=0x14e4,device=0x168e,fill=0
+WAIT login:
+SEND root\n
+WAIT assword
+SEND freetnu\n
+WAIT #
+SEND for i in $(seq 90); do test -e /var/lib/wlan/loading || break; sleep 0.5; done; dmesg | grep -A40 -i "00:0[2-9].0.*eth\|kmod\| at pci0 dev" | tail -40; test -e /var/lib/wlan/loading || echo "the driver came back: o""k"; ps ax | wc -l; echo ALL E"ND"\n
+WAIT ALL END

@@ -31,6 +31,7 @@ kmods: kernel
 	python3 tools/mkdrm.py --kernel $(KERNEL) --out build/kmods
 	python3 tools/mknvidia.py --kernel $(KERNEL) --out build/kmods
 	python3 tools/mkwlan.py --kernel $(KERNEL) --out build/kmods
+	python3 tools/mkfbsd.py --kernel $(KERNEL) --out build/kmods
 
 rootfs: userland kmods
 	FREETNU_EDITION=$(EDITION) python3 tools/build_rootfs.py

@@ -225,9 +225,27 @@ and small computers, by OpenBSD's driver for the same MAC (dwqe); and about sixt
 have a chip with a driver under a number that the driver does not know (`pci_alias` in
 `kernel/compat/bsd/freetnu/pci_machdep.c`, `usb_alias` in `usb.c`).
 
-Without a driver: AMD's 10-gigabit controller in the processor (xgbe), Broadcom's and QLogic's
-BCM577xx/578xx (bnx2x), Mellanox's ConnectX-3 and older, Chelsio, Solarflare, Cisco, and the
-virtual cards of Amazon's, Google's and Microsoft's clouds.
+And ten of FreeBSD's, for the cards of servers that OpenBSD has none for. They are images of
+their own (`tools/mkfbsd.py`), loaded when the card is there and no other driver has taken it:
+
+| Image | Cards |
+|---|---|
+| `bxe` | Broadcom and QLogic NetXtreme II, 10 gigabit: BCM57710, 57711, 57712, 57800, 57810, 57811, 57840 (Dell's and HP's too) |
+| `qlnxe` | QLogic FastLinQ QL41xxx and QL45xxx, 10 to 100 gigabit |
+| `qlxgb`, `qlxgbe` | QLogic 8200 and 8300 |
+| `sfxge` | Solarflare SFC9000, 9100, 9200, 9250 |
+| `cxgb` | Chelsio T3 (S3xx, N3xx) |
+| `liquidio` | Cavium LiquidIO CN2350 and CN2360, with its firmware in `/lib/firmware` |
+| `ena`, `gve`, `mana` | the virtual cards of Amazon's, Google's and Microsoft's clouds |
+
+`gve` has been tried whole, on a simulated card (`tests/qemu/fbsd.txt`): two queues each way,
+60 MB in both directions, four transfers at once, down and up. That is also the test of what
+all ten stand on. The others have been tried only as far as a card that does not answer
+(`tests/qemu/deadnic.txt`): the driver finds it, gives up, and the system goes on. **None has
+met a real card yet.** `NAME=off` on the kernel's command line keeps one away.
+
+Without a driver: AMD's 10-gigabit controller in the processor (xgbe), Mellanox's ConnectX-3
+and older, Chelsio's T4 and later, Cisco's.
 
 ## USB network adapters and phones
 
