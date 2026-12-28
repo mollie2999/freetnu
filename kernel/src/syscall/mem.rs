@@ -82,11 +82,18 @@ pub(super) fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u64, fd: i64, off:
         if !crate::fs::file::may(&f, false) { return EACCES; }
         let writes = f.lock().flags & 3 == 2;
         if flags & MAP_SHARED != 0 && prot & PROT_WRITE != 0 && !writes { return EACCES; }
+        let told = crate::fs::fuse::of(&f);
+        if let Some(n) = &told {
+            // (nobody would tell the program what is written into it)
+            if flags & MAP_SHARED != 0 && prot & PROT_WRITE != 0 { return -19; }
+            let r = crate::fs::fuse::fill(n);
+            if r < 0 { return r; }
+        }
         let g = f.lock();
         let nx = g.mount_flags() & crate::fs::mount::NOEXEC != 0;
         if nx && prot & PROT_EXEC != 0 { return EPERM; }
         let read_only = if nx { "shared-ro-nx" } else { "shared-ro" };
-        name = if flags & MAP_SHARED != 0 && !writes { read_only } else if nx { "file-nx" } else { "file" };
+        name = if flags & MAP_SHARED != 0 && (!writes || told.is_some()) { read_only } else if nx { "file-nx" } else { "file" };
         match &g.kind {
             FileKind::Node(node) => {
                 let k = match &node.inner.lock().kind { Kind::File(_) => 0, Kind::Dev(Device::Fb) => 1, Kind::Dev(Device::Zero) => 2, Kind::Dir(_) => 3, Kind::Shm(_) => 5, Kind::Dev(Device::Snd(_)) => 7, Kind::Dev(Device::Video(_)) => 8, _ => 4 };

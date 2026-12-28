@@ -1,0 +1,12 @@
+# tests/progs/fuse.c
+#   tests/progs/build.sh && QS_PORT=4860 tests/qemu/run.sh build/freetnu.iso tests/qemu/fuse.txt -smp 4 -drive file=build/test/progs/progs.img,format=raw,if=ide,index=1
+WAIT login:
+SEND root\n
+WAIT assword
+SEND freetnu\n
+WAIT #
+SEND mkdir -p /mnt/p; mount /dev/sda /mnt/p; /mnt/p/fuse && echo FUSE-"OK"; echo E"ND"\n
+WAIT FUSE-OK
+WAIT END
+SEND poweroff\n
+SLEEP 2

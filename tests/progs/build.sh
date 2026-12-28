@@ -38,6 +38,7 @@ zig cc -target x86_64-linux-musl $cflags "$here/drmown.c" -o "$out/bin/drmown"
 zig cc -target x86_64-linux-musl $cflags -pthread "$here/gfxlag.c" -o "$out/bin/gfxlag"
 zig cc -target x86_64-linux-musl $cflags "$here/handover.c" -o "$out/bin/handover"
 zig cc -target x86_64-linux-musl $cflags "$here/fwload.c" -o "$out/bin/fwload"
+zig cc -target x86_64-linux-musl $cflags "$here/fuse.c" -o "$out/bin/fuse"
 zig cc -target x86_64-linux-musl $cflags "$here/xetest.c" -o "$out/bin/xetest"
 zig cc -target x86_64-linux-musl $cflags "$here/virgltest.c" -o "$out/bin/virgltest"
 # (loads Mesa when it runs: for the disk of tests/qemu/gldisk.py, --with OUTDIR/gl)

@@ -4,6 +4,7 @@ pub mod mount;
 pub mod volume;
 pub mod overlay;
 pub mod epoll;
+pub mod fuse;
 pub mod file;
 pub mod initrd;
 pub mod image;

@@ -195,8 +195,13 @@ checks honour;
 pipes; memfd.
 File systems: the root file system
 .Pq ext3 with extents on an installed system, memory on the live one ,
-tmpfs, proc, sysfs, devtmpfs, devpts, and ext2, ext3, ext4, FAT, exFAT and NTFS volumes, all read-write; see
+tmpfs, proc, sysfs, devtmpfs, devpts, overlay, and ext2, ext3, ext4, FAT, exFAT and NTFS volumes, all read-write; see
 .Xr mount 8 .
+File systems told by a program through
+.Pa /dev/fuse ,
+with version 7.22 of the protocol: sshfs, AppImages, the document portal of
+Flatpak.
+A file there can be mapped, but not shared and writable at once.
 .It Partial
 Times of files are kept in whole seconds, and the time of the last access is
 that of the last change.
@@ -220,12 +225,8 @@ or
 .Ql binfmt_misc
 succeeds and gives an empty directory.
 .It Absent
-The calls of the newer mount interface
-.Pq Fn fsopen , Fn move_mount ,
-asynchronous I/O
-.Pq Fn io_setup , Fn io_uring_setup ,
 .Fn quotactl .
-FUSE, overlay file systems, loop devices, network file systems.
+Loop devices, network file systems.
 .El
 .Ss Waiting for events
 .Fn select ,
@@ -344,8 +345,6 @@ Overlay file systems, for the superuser.
 Time namespaces: asking for one fails
 with
 .Er EINVAL .
-Control groups.
-File capabilities.
 Landlock, and every Linux security module.
 .Fn setfsuid
 and
@@ -379,9 +378,7 @@ without isochronous transfers.
 Kernel modules of Linux: a driver built for Linux cannot be loaded.
 The graphics drivers of FreeTNU are images of its own kind, made from the
 sources of Linux for this kernel.
-Device events over netlink, so no udev daemon.
 .Pa /dev/kvm ,
-.Pa /dev/fuse ,
 .Pa /dev/loop* ,
 .Pa /dev/mem ,
 serial ports, video capture devices.

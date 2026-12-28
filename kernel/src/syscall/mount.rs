@@ -128,6 +128,10 @@ fn new_mnt(ns: Option<&MountNs>, fst: &str, source: &str, flags: u64, data: &str
             let id = |k: &str, own: u32, g: bool| match opt(k) { Some(v) => v.parse().ok().and_then(|v| real_id(v, g)).ok_or(EINVAL), None => Ok(own) };
             Ok(Mnt::new(Node::new_dir(mode, id("uid", uid, false)?, id("gid", gid, true)?), "/", fst, &name(if fst == "mqueue" { "mqueue" } else { "tmpfs" }), mflags))
         }
+        _ if fst == "fuse" || fst == "fuseblk" || fst.starts_with("fuse.") || fst.starts_with("fuseblk.") => {
+            let all: Vec<&str> = data.split(',').collect();
+            Ok(Mnt::new(crate::fs::fuse::mount(opt, |k| all.contains(&k))?, "/", fst, &name("fuse"), mflags))
+        }
         "overlay" | "overlayfs" => {
             // (the files of a lower directory are copied as they are, owner and
             // set-id bits included: by the root of a user namespace, only those
@@ -464,7 +468,7 @@ pub fn sys_fsopen(name: u64, flags: u64) -> i64 {
     if let Err(e) = may_mount() { return e; }
     if flags & !1 != 0 { return EINVAL; }
     let fst = match ustr(name) { Ok(s) => s, Err(e) => return e };
-    if !matches!(fst.as_str(), "proc" | "sysfs" | "devtmpfs" | "devpts" | "tmpfs" | "ramfs" | "mqueue" | "overlay" | "cgroup2" | "efivarfs" | "binfmt_misc" | "ext2" | "ext3" | "ext4" | "vfat" | "msdos" | "exfat" | "ntfs" | "ntfs3" | "xfs" | "btrfs" | "iso9660" | "udf") { return ENODEV; }
+    if !matches!(fst.as_str(), "proc" | "sysfs" | "devtmpfs" | "devpts" | "tmpfs" | "ramfs" | "mqueue" | "overlay" | "fuse" | "cgroup2" | "efivarfs" | "binfmt_misc" | "ext2" | "ext3" | "ext4" | "vfat" | "msdos" | "exfat" | "ntfs" | "ntfs3" | "xfs" | "btrfs" | "iso9660" | "udf") { return ENODEV; }
     let c = Ctx { fst, source: String::new(), opts: Vec::new(), ro: false, made: None, done: false, of: None };
     crate::fs::devfile::install(Arc::new(FsCtx(spin::Mutex::new(c))), 2 | if flags & 1 != 0 { crate::fs::file::O_CLOEXEC } else { 0 })
 }

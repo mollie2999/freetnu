@@ -4,7 +4,7 @@ use crate::fs::file::{self, EventFd, FileKind, O_ACCMODE, O_APPEND, O_CLOEXEC, O
     O_NONBLOCK, O_PATH, O_RDONLY, O_TRUNC, O_WRONLY, POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT, POLLPRI};
 use super::path::{at_fd, fd_check_rw, set_cwd};
 use super::process::wait_mask;
-use crate::fs::mount;
+use crate::fs::{fuse, mount};
 use crate::fs::vfs::{Device, Kind, Node};
 use crate::proc::cred::{self, real_id, CAP_CHOWN, CAP_DAC_OVERRIDE, CAP_FOWNER, CAP_FSETID};
 use crate::proc::Block;
@@ -157,7 +157,7 @@ pub fn rdev_of(d: Device) -> u64 {
     let (maj, min) = match d {
         Device::Null => (1, 3), Device::Zero => (1, 5), Device::Full => (1, 7), Device::Random => (1, 8), Device::Urandom => (1, 9), Device::Kmsg => (1, 11),
         Device::Tty => (5, 0), Device::Num(n, _) => ((n >> 20) as u64, (n & 0xF_FFFF) as u64),
-        Device::Console => (5, 1), Device::Vt(n) => (4, n as u64 + 1), Device::Fb => (29, 0), Device::Kbd => (10, 150), Device::Tun => (10, 200), Device::Uhid => (10, 239), Device::Uinput => (10, 223), Device::Latency => (10, 259), Device::Hidraw(n) => (crate::drivers::hidraw::MAJOR as u64, n as u64), Device::TtyUsb(acm, n) => (if acm { 166 } else { 188 }, n as u64), Device::Rfkill => (10, 242), Device::DmControl => (10, 236),
+        Device::Console => (5, 1), Device::Vt(n) => (4, n as u64 + 1), Device::Fb => (29, 0), Device::Kbd => (10, 150), Device::Tun => (10, 200), Device::Fuse => (10, 229), Device::Uhid => (10, 239), Device::Uinput => (10, 223), Device::Latency => (10, 259), Device::Hidraw(n) => (crate::drivers::hidraw::MAJOR as u64, n as u64), Device::TtyUsb(acm, n) => (if acm { 166 } else { 188 }, n as u64), Device::Rfkill => (10, 242), Device::DmControl => (10, 236),
         Device::Blk(b) => return crate::drivers::block::rdev(b as usize),
         Device::BootFile(_) | Device::Attr(_) | Device::Efi(_) => return 0,
         Device::Snd(d) => (116, crate::drivers::sound::minor(d) as u64),
@@ -176,6 +176,7 @@ pub fn rdev_of(d: Device) -> u64 {
 }
 
 pub fn stat_node(n: &Node) -> Stat {
+    if fuse::holds(n) { fuse::fresh(n); }
     let tb = if crate::fs::overlay::whiteout_here(n) { vfs::S_IFCHR } else { n.type_bits() };
     let size = n.size();
     let (uid, gid) = { let g = n.inner.lock(); (g.uid, g.gid) };
@@ -196,9 +197,9 @@ pub fn stat_node(n: &Node) -> Stat {
         _ => g.nlink as u64,
     };
     let rdev = if let Kind::Dev(d) = g.kind { rdev_of(d) } else { 0 };
-    let dev = if matches!(g.kind, Kind::Proc(_)) { 3 } else if g.on_disk { crate::fs::diskroot::number_of(g.vol).unwrap_or(1) } else { 1 };
+    let dev = if matches!(g.kind, Kind::Proc(_)) { 3 } else if fuse::is(g.vol) { let m = (g.vol & 0xfff) as u64 + 64; m & 0xff | (m & 0xfff00) << 12 } else if g.on_disk { crate::fs::diskroot::number_of(g.vol).unwrap_or(1) } else { 1 };
     Stat {
-        dev, ino: n.ino, nlink: nlink as _, mode: tb | g.mode, uid, gid, rdev, size: size as i64, blksize: 4096,
+        dev, ino: n.number(&g), nlink: nlink as _, mode: tb | g.mode, uid, gid, rdev, size: size as i64, blksize: 4096,
         blocks: ((size + 511) / 512) as i64, atime: g.mtime as i64, mtime: g.mtime as i64, ctime: g.mtime as i64, ..Default::default()
     }
 }
@@ -292,6 +293,11 @@ fn sys_statfs(path: Option<u64>, fd: Option<u64>, out: u64) -> i64 {
         || node.is_none() && fd.and_then(|fd| get_fd_path(fd).ok()).is_some_and(|f| matches!(&f.lock().kind, FileKind::Dev(d) if d.ns().is_some()));
     let pseudo = if space { 0x6e73_6673 } else { pseudo };
     let procfs = node.as_ref().map(|n| matches!(n.inner.lock().kind, Kind::Proc(_)) || vfs::proc_space(n.ino).is_some()).unwrap_or(false);
+    if let Some(n) = node.as_ref().filter(|n| fuse::holds(n)) {
+        let r = match fuse::statfs(n) { Ok(r) => r, Err(e) => return e };
+        let s = [fuse::MAGIC, r[5], r[0], r[1], r[2], r[3], r[4], 0, r[6], r[5], mflags as i64 | 0x20, 0, 0, 0, 0];
+        return match put(out, s) { Ok(()) => 0, Err(e) => e };
+    }
     let (total, free) = crate::mm::pmm::stats();
     let mut s = [0i64; 15];
     s[0] = if procfs { 0x9fa0 } else { 0x01021994 }; // PROC_SUPER_MAGIC / TMPFS_MAGIC
@@ -395,6 +401,7 @@ pub fn open_how(tf: &mut TrapFrame, dirfd: i64, p: u64, flags: u32, mode: u32, h
     if flags & O_DIRECTORY != 0 && !is_dir { return ENOTDIR; }
     let acc = flags & O_ACCMODE;
     let path = at.path.clone();
+    let mut opened = None;
     if flags & O_PATH == 0 {
         if is_dir && acc != O_RDONLY { return EISDIR; }
         let device = matches!(node.inner.lock().kind, Kind::Dev(d) if !matches!(d, Device::Attr(_) | Device::BootFile(_) | Device::Efi(_)));
@@ -407,16 +414,21 @@ pub fn open_how(tf: &mut TrapFrame, dirfd: i64, p: u64, flags: u32, mode: u32, h
         if !created && !device && acc != O_RDONLY { node = match at.node_w(flags & O_TRUNC != 0) { Ok(n) => n, Err(e) => return e }; }
         // (the kernel writes to its swap files by itself: ETXTBSY)
         if acc != O_RDONLY && crate::mm::swap::is_area(&node) { return -26; }
-        if flags & O_TRUNC != 0 && acc != O_RDONLY {
+        let told = fuse::holds(&node) && !is_dir;
+        if told {
+            if matches!(node.inner.lock().kind, Kind::File(_) | Kind::Shm(_)) { opened = Some(node.clone()); }
+        }
+        if flags & O_TRUNC != 0 && acc != O_RDONLY && !told {
             let mut g = node.inner.lock();
             if let Kind::File(d) = &mut g.kind { d.clear(); g.loaded = true; g.mtime = crate::time::now(); g.mark(0); }
             if g.vol != 0 && !g.on_disk && matches!(&g.kind, Kind::Shm(o) if o.is_paged()) { g.kind = Kind::File(Vec::new()); g.dirty_from = crate::fs::vfs::CLEAN; g.mark(0); }
             if let Kind::Shm(o) = &g.kind { o.truncate(0); g.mtime = crate::time::now(); g.mark(0); }
         }
         // (it may be read, and nothing is held: the others go on until it is there)
-        if !created { crate::fs::diskroot::bring(&node); }
-        vfs::ensure(&node);
+        if !created && !told { crate::fs::diskroot::bring(&node); }
+        if !told { vfs::ensure(&node); }
     }
+    if let Some(n) = opened { if let Err(e) = fuse::open(&n, flags) { return e; } }
     let fifo = if let Kind::Fifo(p) = &node.inner.lock().kind { Some(p.clone()) } else { None };
     if let (Some(p), true) = (fifo, flags & O_PATH == 0) {
         let (f, seen) = file::open_fifo(&node, p, path, flags & !(O_CREAT | O_EXCL | O_TRUNC));
@@ -452,6 +464,9 @@ pub fn open_how(tf: &mut TrapFrame, dirfd: i64, p: u64, flags: u32, mode: u32, h
     }
     if let Some(Device::Tun) = dev {
         if flags & O_PATH == 0 { return crate::net::virt::open(flags & !(O_CREAT | O_EXCL | O_TRUNC)); }
+    }
+    if let Some(Device::Fuse) = dev {
+        if flags & O_PATH == 0 { return fuse::open_dev(flags & !(O_CREAT | O_EXCL | O_TRUNC)); }
     }
     if let Some(Device::Latency) = dev {
         if flags & O_PATH == 0 { return crate::drivers::latency::open(flags & !(O_CREAT | O_EXCL | O_TRUNC)); }
@@ -546,6 +561,7 @@ fn bring(f: &FileRef, off: Option<u64>, len: u64) {
 fn read_piece(tf: &mut TrapFrame, fd: u64, buf: u64, len: u64) -> i64 {
     let f = match get_fd_for(fd, false) { Ok(f) => f, Err(e) => return e };
     bring(&f, None, len);
+    if let Some(n) = fuse::of(&f) { let off = f.lock().offset; let r = told_io(&n, &f, buf, len, Some(off), false); if let Ok((end, _)) = r { f.lock().offset = end; } return r.map_or_else(|e| e, |r| r.1); }
     let s = match uslice_mut(buf, len.min(1 << 24) as usize) { Ok(s) => s, Err(e) => return e };
     let io = file::read(&f, s);
     io_result(tf, io)
@@ -558,9 +574,29 @@ fn patience(f: &FileRef) {
     if crate::kthread::can_sleep() { while crate::drivers::block::busy(b) { crate::drivers::block::nap(); } }
 }
 
+/// Read or write a file that a program tells of (fs::fuse), which sleeps: the
+/// data is copied before or after that. Where it ended, and how much it was.
+fn told_io(n: &Arc<Node>, f: &FileRef, buf: u64, len: u64, off: Option<u64>, write: bool) -> Result<(u64, i64), i64> {
+    let len = len.min(1 << 20) as usize;
+    let end = if write {
+        let data = uslice(buf, len)?.to_vec();
+        let off = if f.lock().flags & O_APPEND != 0 { None } else { off };
+        if off.is_some_and(|o| file::too_large(o + len as u64)) { return Err(-27); }
+        fuse::write(n, off, &data).map(|(e, k)| (e, k as i64))?
+    } else {
+        let off = off.unwrap_or(0);
+        uslice_mut(buf, len)?;
+        let data = fuse::read(n, off, len)?;
+        put_bytes(buf, &data)?;
+        (off + data.len() as u64, data.len() as i64)
+    };
+    Ok(end)
+}
+
 fn write_piece(tf: &mut TrapFrame, fd: u64, buf: u64, len: u64) -> i64 {
     let f = match get_fd_for(fd, true) { Ok(f) => f, Err(e) => return e };
     patience(&f);
+    if let Some(n) = fuse::of(&f) { let off = f.lock().offset; let r = told_io(&n, &f, buf, len, Some(off), true); if let Ok((end, _)) = r { f.lock().offset = end; } return r.map_or_else(|e| e, |r| r.1); }
     let s = match uslice(buf, len.min(1 << 24) as usize) { Ok(s) => s, Err(e) => return e };
     let io = file::write(&f, s);
     let r = io_result(tf, io);
@@ -581,6 +617,7 @@ fn pread_piece(tf: &mut TrapFrame, fd: u64, buf: u64, len: u64, off: i64, write:
     if !seekable(&f) { return ESPIPE; }
     if !file::may(&f, write) { return EBADF; }
     if write { patience(&f); } else { bring(&f, Some(off as u64), len); }
+    if let Some(n) = fuse::of(&f) { return told_io(&n, &f, buf, len, Some(off as u64), write).map_or_else(|e| e, |r| r.1); }
     let saved = f.lock().offset;
     f.lock().offset = off as u64;
     // (a file opened with O_APPEND is written at its end: Linux does so here
@@ -847,11 +884,12 @@ pub fn sys_vmsplice(tf: &mut TrapFrame, fd: u64, iov: u64, n: u64) -> i64 {
 
 fn sys_lseek(fd: u64, off: i64, whence: u32) -> i64 {
     let f = match get_fd(fd) { Ok(f) => f, Err(e) => return e };
+    let told = fuse::of(&f).map(|n| { if whence > 1 { fuse::fresh(&n); } n.size() as i64 });
     let mut g = f.lock();
     let size: Result<i64, i64> = match &g.kind {
         FileKind::Node(n) => match &n.inner.lock().kind {
-            Kind::File(d) => Ok(d.len() as i64),
-            Kind::Shm(o) => Ok(o.size() as i64),
+            Kind::File(d) => Ok(told.unwrap_or(d.len() as i64)),
+            Kind::Shm(o) => Ok(told.unwrap_or(o.size() as i64)),
             Kind::Dir(_) => Ok(0),
             Kind::Dev(Device::Fb) => Ok(crate::drivers::fbdev::info().map(|i| (i.pitch * i.height) as i64).unwrap_or(0)),
             Kind::Dev(Device::Blk(b)) => Ok(crate::drivers::block::size(*b as usize) as i64),
@@ -926,6 +964,7 @@ fn sys_fsync(tf: &mut TrapFrame, f: &file::FileRef) -> i64 {
     let Some(n) = file::node_of(f) else { return EINVAL }; // a pipe, a socket
     let (vol, on_disk, blk) = { let g = n.inner.lock(); (g.vol, g.on_disk, match &g.kind { Kind::Dev(vfs::Device::Blk(b)) => Some(*b as usize), _ => None }) };
     if let Some(b) = blk { return if crate::drivers::block::settle(b) { 0 } else { -5 }; }
+    if fuse::is(vol) { return fuse::fsync(&n, false); }
     if on_disk { return save(tf, Some(&n)).unwrap_or(0); }
     if vol == crate::fs::overlay::OVERLAY { return crate::fs::persist::sync(false); }
     if vol != 0 { return if crate::kthread::can_sleep() { crate::fs::volume::flush_gently(vol) } else { crate::fs::volume::flush(vol) }; }
@@ -945,6 +984,7 @@ fn sys_truncate(p: u64, len: i64) -> i64 {
 
 fn truncate_node(n: &Node, len: i64) -> i64 {
     if len < 0 { return EINVAL; }
+    if fuse::holds(n) { return fuse::truncate(n, len as u64); }
     vfs::written(n);
     if len == 0 { n.inner.lock().loaded = true; } else { vfs::ensure(n); }
     let size = match &n.inner.lock().kind { Kind::File(d) => d.len() as i64, Kind::Shm(o) => o.size() as i64, _ => i64::MAX };
@@ -971,6 +1011,7 @@ fn sys_fallocate(fd: u64, mode: u32, off: i64, len: i64) -> i64 {
     if off.checked_add(len).is_none() { return -27; } // EFBIG
     let f = match get_fd_for(fd, true) { Ok(f) => f, Err(e) => return e };
     let Some(n) = file::node_of(&f) else { return -19 };
+    if fuse::holds(&n) { return fuse::fallocate(&n, mode, off as u64, len as u64); }
     if crate::mm::swap::is_area(&n) { return -26; }
     // 1 keep the size, 2 punch a hole (only with 1), 0x10 zero the range;
     // collapse, insert, unshare: EOPNOTSUPP
@@ -1344,7 +1385,7 @@ fn sys_getdents(fd: u64, buf: u64, len: u64, is64: bool) -> i64 {
     let Kind::Dir(m) = &d.kind else { return ENOTDIR };
     let end = 2 + m.len() as u64;
     let mut go = true;
-    while go && idx < 2 { go = put(idx + 1, node.ino, 4, ["." , ".."][idx as usize]); if go { idx += 1; } }
+    while go && idx < 2 { go = put(idx + 1, node.number(&d), 4, ["." , ".."][idx as usize]); if go { idx += 1; } }
     if go {
         use core::ops::Bound::{Excluded, Unbounded};
         let known = f.listed.as_ref().filter(|(at, _)| *at == idx && idx > 2);
@@ -1354,10 +1395,11 @@ fn sys_getdents(fd: u64, buf: u64, len: u64, is64: bool) -> i64 {
         };
         let mut prev: Option<&String> = None;
         for (name, n) in range.skip(skip) {
-            let t = if Arc::ptr_eq(n, &node) { 4 } else {
-                match n.inner.lock().kind { Kind::Dir(_) => 4, Kind::File(_) | Kind::Ns(_) | Kind::Proc(_) | Kind::Shm(_) => 8, Kind::Dev(_) => 2, Kind::Symlink(_) => 10, Kind::Socket(_) => 12, Kind::Fifo(_) => 1 }
+            let (t, ino) = if Arc::ptr_eq(n, &node) { (4, n.number(&d)) } else {
+                let g = n.inner.lock();
+                (match g.kind { Kind::Dir(_) => 4, Kind::File(_) | Kind::Ns(_) | Kind::Proc(_) | Kind::Shm(_) => 8, Kind::Dev(_) => 2, Kind::Symlink(_) => 10, Kind::Socket(_) => 12, Kind::Fifo(_) => 1 }, n.number(&g))
             };
-            go = put(idx + 1, n.ino, t, name);
+            go = put(idx + 1, ino, t, name);
             if !go { break; }
             idx += 1;
             prev = Some(name);
@@ -1500,6 +1542,7 @@ fn chmod_node(n: &Node, mode: u32) -> i64 {
     if !owner_or(ouid, ogid, CAP_FOWNER) { return EPERM; }
     // set-group-id for a group one is not in would hand out its rights
     let keep = proc::with_current(|p| p.in_group(ogid) || p.inode_capable(ouid, ogid, CAP_FSETID));
+    if fuse::holds(n) { return fuse::chmod(n, mode & if keep { 0o7777 } else { 0o5777 }); }
     let mut g = n.inner.lock();
     g.mode = mode & if keep { 0o7777 } else { 0o5777 };
     vfs::acl_chmod(&mut g);
@@ -1537,7 +1580,7 @@ fn acl_ids(v: &mut [u8], to_real: bool) -> Result<(), i64> {
 /// May the caller read (`write` false) or change attribute `name` of `n`?
 fn xattr_allowed(n: &Node, name: &str, write: bool) -> Result<(), i64> {
     let (uid, gid) = creds();
-    if { let g = n.inner.lock(); !g.on_disk && !matches!(g.vol, 0 | crate::fs::overlay::OVERLAY) } { return Err(ENOTSUP); }
+    if { let g = n.inner.lock(); !g.on_disk && !fuse::is(g.vol) && !matches!(g.vol, 0 | crate::fs::overlay::OVERLAY) } { return Err(ENOTSUP); }
     if name.starts_with("user.") {
         let g = n.inner.lock();
         // user attributes only on regular files and directories
@@ -1575,6 +1618,7 @@ fn sys_setxattr(kind: u64, a: u64, name: u64, val: u64, size: u64, flags: u64) -
     let acl = name.starts_with("system.posix_acl_");
     if acl && !v.is_empty() && !vfs::acl_valid(&v) { return EINVAL; }
     if acl { if let Err(e) = acl_ids(&mut v, true) { return e; } }
+    if fuse::holds(&n) { return fuse::setxattr(&n, &name, &v, flags as u32); }
     if name == "security.capability" { v = match proc::with_current(|p| cred::caps_to_disk(p, &v)) { Some(v) => v, None => return EINVAL }; }
     vfs::ensure_xattrs(&n);
     let mut g = n.inner.lock();
@@ -1602,7 +1646,7 @@ fn sys_getxattr(kind: u64, a: u64, name: u64, val: u64, size: u64) -> i64 {
     let name = match ustr(name) { Ok(s) => s, Err(e) => return e };
     if let Err(e) = xattr_allowed(&n, &name, false) { return e; }
     vfs::ensure_xattrs(&n);
-    let mut v = match n.inner.lock().xattrs.iter().find(|x| x.0 == name) { Some(x) => x.1.clone(), None => return ENODATA };
+    let mut v = if fuse::holds(&n) { match fuse::getxattr(&n, Some(&name)) { Ok(v) => v, Err(e) => return e } } else { match n.inner.lock().xattrs.iter().find(|x| x.0 == name) { Some(x) => x.1.clone(), None => return ENODATA } };
     if name.starts_with("system.posix_acl_") { let _ = acl_ids(&mut v, false); }
     if name == "security.capability" { v = proc::with_current(|p| cred::caps_from_disk(p, v)); }
     if size == 0 { return v.len() as i64; }
@@ -1612,6 +1656,12 @@ fn sys_getxattr(kind: u64, a: u64, name: u64, val: u64, size: u64) -> i64 {
 
 fn sys_listxattr(kind: u64, a: u64, list: u64, size: u64) -> i64 {
     let n = match xattr_node(kind, a, false) { Ok(n) => n, Err(e) => return e };
+    if fuse::holds(&n) {
+        let v = match fuse::getxattr(&n, None) { Ok(v) => v, Err(-95) => Vec::new(), Err(e) => return e };
+        if size == 0 { return v.len() as i64; }
+        if (size as usize) < v.len() { return ERANGE; }
+        return match put_bytes(list, &v) { Ok(()) => v.len() as i64, Err(e) => e };
+    }
     if { let g = n.inner.lock(); !g.on_disk && !matches!(g.vol, 0 | crate::fs::overlay::OVERLAY) } { return 0; }
     vfs::ensure_xattrs(&n);
     let root = is_root();
@@ -1630,6 +1680,7 @@ fn sys_removexattr(kind: u64, a: u64, name: u64) -> i64 {
     let n = match xattr_node(kind, a, true) { Ok(n) => n, Err(e) => return e };
     let name = match ustr(name) { Ok(s) => s, Err(e) => return e };
     if let Err(e) = xattr_allowed(&n, &name, true) { return e; }
+    if fuse::holds(&n) { return fuse::removexattr(&n, &name); }
     vfs::ensure_xattrs(&n);
     let mut g = n.inner.lock();
     let Some(i) = g.xattrs.iter().position(|x| x.0 == name) else { return ENODATA };
@@ -1692,6 +1743,7 @@ fn chown_node(n: &Node, uid: u32, gid: u32) -> i64 {
     if !ok { return EPERM; }
     // nobody else's file loses its set-user-id bit by a call that changes nothing
     if !own { return 0; }
+    if fuse::holds(n) { return fuse::chown(n, uid, gid); }
     let mut g = n.inner.lock();
     if uid != u32::MAX { g.uid = uid; }
     if gid != u32::MAX { g.gid = gid; }
@@ -1740,6 +1792,7 @@ fn set_mtime(n: &Node, t: Option<u64>) -> i64 {
         let (uid, gid) = creds();
         if !vfs::access(n, uid, gid, 2) { return EACCES; }
     }
+    if fuse::holds(n) { return fuse::utime(n, t); }
     let mut g = n.inner.lock();
     g.mtime = t.unwrap_or_else(crate::time::now);
     g.mark_meta();

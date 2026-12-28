@@ -310,6 +310,7 @@ extern "C" fn kmain() -> ! {
     let _ = vfs::create("/dev/mapper/control", Kind::Dev(Device::DmControl), 0o600, 0, 0);
     let _ = vfs::create("/dev/uhid", Kind::Dev(Device::Uhid), 0o600, 0, 0);
     let _ = vfs::create("/dev/uinput", Kind::Dev(Device::Uinput), 0o660, 0, 13);
+    let _ = vfs::create("/dev/fuse", Kind::Dev(Device::Fuse), 0o666, 0, 0);
     let _ = vfs::create("/dev/cpu_dma_latency", Kind::Dev(Device::Latency), 0o600, 0, 0);
     // evdev devices and their sysfs (see drivers/input.rs)
     drivers::input::register(drivers::input::KBD);
@@ -348,6 +349,11 @@ extern "C" fn kmain() -> ! {
         let _ = vfs::create(&alloc::format!("{}/subsystem", dev), Kind::Symlink(String::from("../../../../../class/graphics")), 0o777, 0, 0);
         let _ = vfs::mkdir_p("/sys/bus/platform/devices", 0o755, 0, 0);
         let _ = vfs::create("/sys/devices/platform/simple-framebuffer.0/subsystem", Kind::Symlink(String::from("../../../bus/platform")), 0o777, 0, 0);
+        // (libudev takes the driver from this link; nvtop's code, in Mission
+        // Center, ends with a null pointer for a card without one)
+        let _ = vfs::mkdir_p("/sys/bus/platform/drivers/simple-framebuffer", 0o755, 0, 0);
+        let _ = vfs::create("/sys/bus/platform/drivers/simple-framebuffer/simple-framebuffer.0", Kind::Symlink(String::from("../../../../devices/platform/simple-framebuffer.0")), 0o777, 0, 0);
+        let _ = vfs::create("/sys/devices/platform/simple-framebuffer.0/driver", Kind::Symlink(String::from("../../../bus/platform/drivers/simple-framebuffer")), 0o777, 0, 0);
         let _ = vfs::create("/sys/devices/platform/simple-framebuffer.0/uevent", Kind::File(alloc::vec::Vec::from(&b"DRIVER=simple-framebuffer\nOF_NAME=framebuffer\n"[..])), 0o444, 0, 0);
         let _ = vfs::create("/sys/bus/platform/devices/simple-framebuffer.0", Kind::Symlink(String::from("../../../devices/platform/simple-framebuffer.0")), 0o777, 0, 0);
         let _ = vfs::mkdir_p("/sys/dev/char", 0o755, 0, 0);

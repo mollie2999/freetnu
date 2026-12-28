@@ -543,8 +543,9 @@ def main():
     # clock has no local zone and shows nothing
     lt = os.path.join(STAGE, "etc/localtime")
     if not os.path.lexists(lt): os.symlink("/usr/share/zoneinfo/UTC", lt)
-    # /var/run and /var/lock point into /run, like on Linux (dbus, seatd, sddm use them)
-    for l, t in [("var/run", "../run"), ("var/lock", "../run/lock")]:
+    # /var/run and /var/lock point into /run, like on Linux (dbus, seatd, sddm use
+    # them); fusermount3 looks at /etc/mtab
+    for l, t in [("var/run", "../run"), ("var/lock", "../run/lock"), ("etc/mtab", "../proc/self/mounts")]:
         if not os.path.lexists(os.path.join(STAGE, l)): os.symlink(t, os.path.join(STAGE, l))
     # its name until 0.5
     os.symlink("apps", os.path.join(STAGE, "Applications"))

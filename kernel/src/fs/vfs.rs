@@ -19,7 +19,7 @@ pub const S_IFBLK: u32 = 0o060000;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Device {
     /// virtual terminal tty1..tty6 (0-based)
-    Vt(u8), Console, Null, Zero, Random, Urandom, Kmsg, Fb, Kbd, Full, Tun, Uhid, Uinput, Latency, Rfkill, /// USB serial: ttyACM or ttyUSB, and its number
+    Vt(u8), Console, Null, Zero, Random, Urandom, Kmsg, Fb, Kbd, Full, Tun, Fuse, Uhid, Uinput, Latency, Rfkill, /// USB serial: ttyACM or ttyUSB, and its number
     TtyUsb(bool, u8), /// /dev/mapper/control (drivers::block::dm)
     DmControl, Blk(u16), BootFile(u8), Input(u8), Ptmx, PtyM(u16), Pts(u16), Dri, Card(u8),
     /// NVIDIA's driver: 255 /dev/nvidiactl, 254 /dev/nvidia-modeset, n /dev/nvidiaN
@@ -103,6 +103,10 @@ pub struct Inner {
     pub on_disk: bool,
     pub loaded: bool,
     pub disk: u32,
+    /// The number programs see (st_ino) of what was read from a disk: its
+    /// inode there, the same after every start (or what a FUSE program says).
+    /// 0: `Node::ino`.
+    pub number: u64,
     pub disk_size: u64,
     pub saved_ver: u64,
     /// Live system: the file's data is still only in the boot image, at
@@ -159,18 +163,25 @@ pub struct Node {
     pub mounts: AtomicBool,
 }
 
-static NEXT_INO: AtomicU64 = AtomicU64::new(1);
+/// (above the numbers of inodes on disks, `Inner::number`; 32-bit programs can
+/// read 32 bits of it)
+static NEXT_INO: AtomicU64 = AtomicU64::new(1 << 31);
+
+/// A node is dropped: what is known of it elsewhere goes too.
+fn gone(vol: u16, ino: u64) {
+    if vol == super::overlay::OVERLAY { super::overlay::forget(ino); } else if super::fuse::is(vol) { super::fuse::forget(vol, ino); }
+}
 
 impl Drop for Node {
     /// A tree goes from a list, not by recursion: a program can nest
     /// directories deeper than the kernel stack is.
     fn drop(&mut self) {
-        if self.inner.get_mut().vol == super::overlay::OVERLAY { super::overlay::forget(self.ino); }
+        gone(self.inner.get_mut().vol, self.ino);
         let Kind::Dir(m) = &mut self.inner.get_mut().kind else { return };
         let mut todo: Vec<Arc<Node>> = core::mem::take(m).into_values().collect();
         while let Some(n) = todo.pop() {
             let Some(mut n) = Arc::into_inner(n) else { continue };
-            if n.inner.get_mut().vol == super::overlay::OVERLAY { super::overlay::forget(n.ino); }
+            gone(n.inner.get_mut().vol, n.ino);
             if let Kind::Dir(m) = &mut n.inner.get_mut().kind { todo.extend(core::mem::take(m).into_values()); }
         }
     }
@@ -184,10 +195,12 @@ impl Node {
             mounts: AtomicBool::new(false),
             ino,
             inner: Mutex::new(Inner { kind, mode, uid, gid, mtime: crate::time::now(), nlink: 1, ver: NEXT_VER.fetch_add(1, Ordering::Relaxed), dirty_from: 0,
-                on_disk: false, loaded: true, disk: 0, disk_size: 0, saved_ver: 0, img: 0, vol: 0,
+                on_disk: false, loaded: true, disk: 0, number: 0, disk_size: 0, saved_ver: 0, img: 0, vol: 0,
                 xattrs: Vec::new(), xa_disk: false, xa_dirty: false, me: me.clone(), listed: false }),
         })
     }
+    /// st_ino, with the node's lock held by the caller
+    pub fn number(&self, g: &Inner) -> u64 { if g.number != 0 { g.number } else { self.ino } }
     /// The root of the /proc of a pid namespace: the tasks (procfs::dynamic),
     /// and all else as in the first one's.
     pub fn proc_root(space: u64) -> Arc<Node> { Node::numbered(PROC_ROOTS | space, Kind::Dir(BTreeMap::new()), 0o555, 0, 0) }
@@ -305,6 +318,7 @@ pub fn init() {
 pub fn ensure(n: &Node) {
     let (loaded, img, vol, on_disk) = { let g = n.inner.lock(); (g.loaded, g.img, g.vol, g.on_disk) };
     if loaded { return; }
+    if super::fuse::is(vol) { super::fuse::fill(n); return; }
     if vol == crate::drivers::efi::UNREAD { crate::drivers::efi::fill(n); } else if vol >= super::procfs::FDINFO { super::procfs::load_dir(n, vol); } else if vol == super::overlay::OVERLAY { super::overlay::load(n); } else if img != 0 { load_image(n); } else if vol != 0 && !on_disk { crate::fs::volume::load(n); } else { crate::fs::diskroot::load(n); }
 }
 
@@ -365,6 +379,7 @@ fn load_image(n: &Node) {
 /// Like `ensure`, for directories only (path walks never read file data).
 pub fn ensure_dir(n: &Node) {
     let (need, vol, on_disk) = { let g = n.inner.lock(); (!g.loaded && matches!(g.kind, Kind::Dir(_)), g.vol, g.on_disk) };
+    if super::fuse::is(vol) { if need { super::fuse::list(n); } return; }
     if need && vol == crate::drivers::efi::UNREAD { return crate::drivers::efi::fill(n); }
     if need && vol >= super::procfs::FDINFO { return super::procfs::load_dir(n, vol); }
     if need && vol == super::overlay::OVERLAY { return super::overlay::load(n); }
@@ -461,6 +476,8 @@ pub fn follow(at: Loc, path: &str, follow: bool, search: Search) -> Result<Optio
         let top = proc_space(cur.ino).is_some();
         proc |= top;
         let Some(next) = child(&cur, c) else {
+            let e = super::fuse::why(&cur);
+            if e != -2 { return Err(e); }
             if !cur.is_dir() { return Err(-20); }
             // (a directory that was removed takes no new entries)
             if !last || cur.inner.lock().nlink == 0 { return Err(-2); }
@@ -553,6 +570,7 @@ pub fn child(dir: &Arc<Node>, name: &str) -> Option<Arc<Node>> {
     }
     if let Some(v6) = super::procfs::conf_dir(dir.ino) { return super::procfs::conf(v6, name); }
     super::overlay::enter(dir);
+    if super::fuse::holds(dir) { return super::fuse::child(dir, name); }
     let g = dir.inner.lock();
     if g.loaded { return match &g.kind { Kind::Dir(m) => m.get(name).cloned(), _ => None }; }
     let (far, dirs) = (g.on_disk && g.disk != 0, matches!(g.kind, Kind::Dir(_)));
@@ -582,6 +600,7 @@ pub fn create_in(dir: &Arc<Node>, name: &str, kind: Kind, mode: u32, uid: u32, g
     if name.len() > 255 { return Err(-36); }
     if let Some(r) = crate::cgroup::make(dir, name, &kind, uid, gid) { return r; }
     if let Some(r) = crate::drivers::efi::make(dir, name, &kind) { return r; }
+    if super::fuse::holds(dir) { return super::fuse::create(dir, name, kind, mode).inspect(|n| crate::fs::anonfd::notify(dir.ino, name, crate::fs::anonfd::IN_CREATE | if n.is_dir() { crate::fs::anonfd::IN_ISDIR } else { 0 })); }
     ensure_dir(dir);
     let kind = match kind {
         Kind::File(d) if dir.ino == SHM_DIR_INO.load(Ordering::Relaxed) => match crate::mm::shm::ShmObj::from_bytes(&d) {
@@ -741,6 +760,7 @@ pub fn link_in(dir: &Arc<Node>, name: &str, node: Arc<Node>) -> Result<(), i64> 
     crate::fs::persist::touch();
     if name.is_empty() { return Err(-17); }
     if name.len() > 255 { return Err(-36); }
+    if super::fuse::holds(dir) { return super::fuse::link(dir, name, &node); }
     ensure_dir(dir);
     if dir.inner.lock().vol == super::overlay::OVERLAY { return super::overlay::link(dir, name, node); }
     let mut g = dir.inner.lock();
@@ -768,6 +788,7 @@ pub fn unlink_in(dir: &Arc<Node>, name: &str, want_dir: bool) -> Result<(), i64>
     if name.is_empty() { return Err(-16); } // EBUSY (root)
     if let Some(r) = crate::cgroup::remove(dir, name, want_dir) { return r; }
     if let Some(r) = crate::drivers::efi::remove(dir, name, want_dir) { return r; }
+    if super::fuse::holds(dir) { return super::fuse::unlink(dir, name, want_dir).inspect(|_| crate::fs::anonfd::notify(dir.ino, name, crate::fs::anonfd::IN_DELETE | if want_dir { crate::fs::anonfd::IN_ISDIR } else { 0 })); }
     ensure_dir(dir);
     if dir.inner.lock().vol == super::overlay::OVERLAY { return super::overlay::unlink(dir, name, want_dir).inspect(|_| crate::fs::anonfd::notify(dir.ino, name, crate::fs::anonfd::IN_DELETE | if want_dir { crate::fs::anonfd::IN_ISDIR } else { 0 })); }
     { let v = dir.inner.lock().vol; if v != 0 && crate::fs::volume::read_only(v) { return Err(-30); } }
@@ -807,6 +828,12 @@ pub fn rename_in(fdir: &Arc<Node>, fname: &str, tdir: &Arc<Node>, tname: &str) -
     if crate::cgroup::holds(fdir) || crate::cgroup::holds(tdir) || crate::drivers::efi::holds(fdir) || crate::drivers::efi::holds(tdir) { return Err(-1); }
     if tname.len() > 255 { return Err(-36); }
     if !tdir.is_dir() { return Err(-20); }
+    if super::fuse::holds(fdir) || super::fuse::holds(tdir) {
+        return super::fuse::rename(fdir, fname, tdir, tname).inspect(|_| {
+            crate::fs::anonfd::notify(fdir.ino, fname, crate::fs::anonfd::IN_MOVED_FROM);
+            crate::fs::anonfd::notify(tdir.ino, tname, crate::fs::anonfd::IN_MOVED_TO);
+        });
+    }
     ensure_dir(fdir);
     ensure_dir(tdir);
     if fdir.inner.lock().vol == super::overlay::OVERLAY || tdir.inner.lock().vol == super::overlay::OVERLAY {
@@ -847,6 +874,7 @@ pub fn rename_in(fdir: &Arc<Node>, fname: &str, tdir: &Arc<Node>, tname: &str) -
 /// RENAME_EXCHANGE: two names change places, with no moment without either.
 pub fn exchange_in(fdir: &Arc<Node>, fname: &str, tdir: &Arc<Node>, tname: &str) -> Result<(), i64> {
     crate::fs::persist::touch();
+    if super::fuse::holds(fdir) || super::fuse::holds(tdir) { return Err(-22); }
     ensure_dir(fdir);
     ensure_dir(tdir);
     let get = |d: &Arc<Node>, n: &str| match &d.inner.lock().kind { Kind::Dir(m) => m.get(n).cloned(), _ => None };
@@ -869,12 +897,13 @@ pub fn exchange_in(fdir: &Arc<Node>, fname: &str, tdir: &Arc<Node>, tname: &str)
 /// Search permission on a directory, for each step of each path: most are open
 /// to all, which is told by the mode alone.
 pub fn search(dir: &Node, uid: u32, gid: u32) -> bool {
-    { let g = dir.inner.lock(); if g.mode & 0o111 == 0o111 && !g.xa_disk && g.xattrs.is_empty() && matches!(g.kind, Kind::Dir(_)) { return true; } }
+    { let g = dir.inner.lock(); if g.mode & 0o111 == 0o111 && !super::fuse::is(g.vol) && !g.xa_disk && g.xattrs.is_empty() && matches!(g.kind, Kind::Dir(_)) { return true; } }
     access(dir, uid, gid, 1)
 }
 
 /// Unix permission check. `want`: 4 read, 2 write, 1 exec.
 pub fn access(node: &Node, uid: u32, gid: u32, want: u32) -> bool {
+    if super::fuse::holds(node) { if let Some(ok) = super::fuse::may(node, uid, want) { return ok; } }
     if access_as(node, uid, gid, want, false) { return true; }
     // only what the mode denies needs a capability
     let (ouid, ogid, attr) = { let g = node.inner.lock(); (g.uid, g.gid, match g.kind { Kind::Dev(Device::Attr(i)) => Some(i), _ => None }) };

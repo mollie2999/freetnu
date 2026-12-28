@@ -123,6 +123,7 @@ fn node_for(id: u16, cache: &Mutex<BTreeMap<u32, Weak<Node>>>, fs: &mut dyn Disk
         g.nlink = m.links as u32;
         g.vol = id;
         g.disk = ino;
+        g.number = ino as u64;
         g.on_disk = true;
         g.loaded = loaded;
         g.disk_size = m.size;
@@ -425,6 +426,7 @@ fn convert_one(node: &Arc<Node>, to_disk: bool) -> bool {
         g.on_disk = false;
         if let Some(d) = disk(g.vol).filter(|_| g.disk != 0) { d.free_inos.lock().push(g.disk); d.icache.lock().remove(&g.disk); }
         g.disk = 0;
+        g.number = 0;
     }
     matches!(g.kind, Kind::Dir(_))
 }

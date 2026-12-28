@@ -182,7 +182,7 @@ fn su(a: &[String]) -> i32 {
     let mut v: Vec<String> = Vec::new();
     let mut open = true;
     for (k, w) in a.iter().enumerate() {
-        if k > 0 && (w == "--" || !w.starts_with('-') && !matches!(v.last().map(|s| s.as_str()), Some("-c" | "-s" | "--command" | "--shell"))) { open = false; }
+        if k > 0 && w == "--" { open = false; }
         if k == 0 || !open || w.starts_with("--") || w.len() < 3 || !w.starts_with('-') || matches!(v.last().map(|s| s.as_str()), Some("-c" | "-s" | "--command" | "--shell")) { v.push(w.clone()); continue; }
         for (j, c) in w.char_indices().skip(1) { v.push(format!("-{}", c)); if (c == 'c' || c == 's') && j + 1 < w.len() { v.push(w[j + 1..].to_string()); break; } }
     }
@@ -191,13 +191,12 @@ fn su(a: &[String]) -> i32 {
         let x = a[i].as_str();
         let value = |i: &mut usize| { *i += 1; a.get(*i).cloned() };
         match x {
-            // after the user, everything is for the shell
-            _ if !rest.is_empty() => { rest.extend(a[i..].iter().map(|s| s.as_str())); break; }
             "-" | "-l" | "--login" => login = true,
             "-m" | "-p" | "--preserve-environment" => keep = true,
             "-c" | "--command" => cmd = value(&mut i),
             "-s" | "--shell" => shell = value(&mut i),
             "-h" | "--help" => { println!("{}", USAGE); return 0; }
+            // (options count after the user too; what follows this is for the shell)
             "--" => { rest.extend(a[i + 1..].iter().map(|s| s.as_str())); break; }
             _ if x.starts_with("--command=") => cmd = Some(String::from(&x[10..])),
             _ if x.starts_with("--shell=") => shell = Some(String::from(&x[8..])),

@@ -385,7 +385,7 @@ pub fn generate(p: ProcFile, space: u64) -> Vec<u8> {
             let running = (0..n).filter(|&i| crate::arch::smp::cpu(i).current.load(Relaxed) != 0).count().max(1);
             let _ = writeln!(s, "btime {}\nprocesses {}\nprocs_running {}\nprocs_blocked 0", crate::time::boot_time(), crate::proc::count(), running);
         }
-        ProcFile::Filesystems => { let _ = write!(s, "nodev\ttnuramfs\nnodev\tproc\nnodev\tdevtmpfs\nnodev\tsysfs\nnodev\tcgroup2\nnodev\ttmpfs\nnodev\tdevpts\nnodev\tmqueue\nnodev\toverlay\nnodev\tefivarfs\n\text3\n\text2\n\text4\n\tvfat\n\tmsdos\n\texfat\n\tntfs3\n\txfs\n\tbtrfs\n\tiso9660\n\tudf\n\ttnufs\n"); }
+        ProcFile::Filesystems => { let _ = write!(s, "nodev\ttnuramfs\nnodev\tproc\nnodev\tdevtmpfs\nnodev\tsysfs\nnodev\tcgroup2\nnodev\ttmpfs\nnodev\tdevpts\nnodev\tmqueue\nnodev\toverlay\nnodev\tfuse\nnodev\tefivarfs\n\text3\n\text2\n\text4\n\tvfat\n\tmsdos\n\texfat\n\tntfs3\n\txfs\n\tbtrfs\n\tiso9660\n\tudf\n\ttnufs\n"); }
         ProcFile::Interrupts => {
             let n = crate::arch::smp::count();
             s.push_str("     ");
@@ -429,7 +429,7 @@ pub fn generate(p: ProcFile, space: u64) -> Vec<u8> {
             let files = crate::proc::PROCS.lock().get(&pid).map(|p| p.files.clone());
             let Some(f) = files.and_then(|f| f.lock().fds.get(fd as usize).cloned().flatten()) else { return Vec::new() };
             let (pos, flags) = { let g = f.lock(); (g.offset, g.flags) };
-            let ino = super::file::node_of(&f).map_or(0, |n| n.ino);
+            let ino = super::file::node_of(&f).map_or(0, |n| n.number(&n.inner.lock()));
             let _ = write!(s, "pos:\t{}\nflags:\t0{:o}\nmnt_id:\t1\nino:\t{}\n", pos, flags, ino);
             if let Ok((p, _)) = crate::syscall::pidfd::of(&f) {
                 let n = crate::proc::ns::show(p);

@@ -137,6 +137,7 @@ impl Drop for OpenFile {
             FileKind::Socket(s) => { crate::net::socket::release(s); }
             FileKind::Node(n) => {
                 super::locks::file_gone(Arc::as_ptr(n) as usize, self as *const OpenFile as usize);
+                if super::fuse::holds(n) { super::fuse::close(n, self.flags); return; }
                 // not under the node's lock: the last close of a terminal removes
                 // the node from /dev/pts, which takes it
                 let dev = match n.inner.lock().kind { Kind::Dev(d) => Some(d), _ => None };
@@ -247,6 +248,14 @@ pub fn may(f: &FileRef, write: bool) -> bool {
 /// that forgets to ask changes nothing.)
 pub fn read(f: &FileRef, buf: &mut [u8]) -> Io {
     if !may(f, false) { return Io::Done(-9); }
+    if let Some(n) = super::fuse::of(f) {
+        // (it sleeps until the data is there: the place it goes to is looked at anew)
+        let (at, off) = ((buf.as_mut_ptr() as u64, buf.len()), f.lock().offset);
+        let data = match super::fuse::read(&n, off, buf.len()) { Ok(d) => d, Err(e) => return Io::Done(e) };
+        if at.0 >> 47 == 0 { if let Err(e) = crate::syscall::put_bytes(at.0, &data) { return Io::Done(e); } } else { buf[..data.len()].copy_from_slice(&data); }
+        f.lock().offset = off + data.len() as u64;
+        return Io::Done(data.len() as i64);
+    }
     // a /proc file kept open and rewound (top, mount monitors) is current again
     let again = { let of = f.lock(); if of.offset == 0 && (of.rd_seq > 0 || of.map.is_some()) { of.proc_src } else { None } };
     if let Some((p, space)) = again {
@@ -448,7 +457,7 @@ fn read_file(f: &FileRef, buf: &mut [u8]) -> Io {
                         let n = crate::drivers::xhci::usbfs_read(u, uid, off as u64, buf);
                         (Io::Done(n), n.max(0) as usize)
                     }
-                    Device::Tun | Device::Uhid | Device::Hidraw(_) | Device::Uinput | Device::Latency | Device::TtyUsb(..) | Device::Rfkill | Device::DmControl | Device::Snd(_) | Device::Video(_) | Device::Tty | Device::Num(..) => (Io::Done(-22), 0),
+                    Device::Tun | Device::Fuse | Device::Uhid | Device::Hidraw(_) | Device::Uinput | Device::Latency | Device::TtyUsb(..) | Device::Rfkill | Device::DmControl | Device::Snd(_) | Device::Video(_) | Device::Tty | Device::Num(..) => (Io::Done(-22), 0),
                     Device::Efi(id) => {
                         drop(g);
                         match crate::drivers::efi::read(id) {
@@ -488,6 +497,12 @@ fn read_file(f: &FileRef, buf: &mut [u8]) -> Io {
 
 pub fn write(f: &FileRef, data: &[u8]) -> Io {
     if !may(f, true) { return Io::Done(-9); }
+    if let Some(n) = super::fuse::of(f) {
+        // (a copy: whose memory this is may be another one's after a sleep)
+        let (data, off) = (data.to_vec(), { let g = f.lock(); if g.flags & O_APPEND != 0 { None } else { Some(g.offset) } });
+        if off.is_some_and(|o| too_large(o + data.len() as u64)) { return Io::Done(-27); }
+        return match super::fuse::write(&n, off, &data) { Ok((end, k)) => { f.lock().offset = end; Io::Done(k as i64) } Err(e) => Io::Done(e) };
+    }
     let r = write_file(f, data);
     if !matches!(r, Io::Done(n) if n == data.len() as i64) { f.lock().wr_seq += 1; }
     // the disk writes it later, but it is this program that wants it written

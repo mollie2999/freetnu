@@ -192,9 +192,10 @@ pub fn close_fd(fd: u64) -> i64 {
     };
     // fcntl's locks: closing any descriptor of the file gives them up
     if let Some(n) = old.as_ref().and_then(crate::fs::file::node_of) { crate::fs::locks::closed(alloc::sync::Arc::as_ptr(&n) as usize, proc::with_current(|p| p.tgid)); }
+    let r = old.as_ref().map_or(0, crate::fs::fuse::flush);
     drop(old);
     crate::compat::gfx::release_dead();
-    0
+    r
 }
 
 pub fn io_result(tf: &mut TrapFrame, io: Io) -> i64 {

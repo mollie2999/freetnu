@@ -844,6 +844,8 @@ fn steps(root: &Pos, start: Pos, floor: usize, path: &str, follow: bool, may_sea
         }
         if c.len() > 255 || chain.len() >= MAX_DEPTH { return Err(-36); }
         let Some(node) = vfs::child(&cur.node, &c) else {
+            let e = crate::fs::fuse::why(&cur.node);
+            if e != ENOENT { return Err(e); }
             if !todo.is_empty() { return Err(ENOENT); }
             // a directory that was removed takes no new entries
             if cur.node.inner.lock().nlink == 0 { return Err(ENOENT); }

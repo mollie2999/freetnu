@@ -16,7 +16,7 @@
 //!   /org/freedesktop/NetworkManager/Devices/<n>        Device (+ Device.Wireless / Device.Wired)
 //!   /org/freedesktop/NetworkManager/AccessPoint/<n>    AccessPoint
 //!   /org/freedesktop/NetworkManager/ActiveConnection/<n>  Connection.Active
-//!   /org/freedesktop/NetworkManager/IP4Config/<n>      IP4Config
+//!   /org/freedesktop/NetworkManager/IP4Config/<n>      IP4Config (IP6Config likewise)
 //!   /org/freedesktop/NetworkManager/AgentManager       AgentManager (secret agents)
 #![no_std]
 #![no_main]
@@ -39,6 +39,7 @@ const I_WIRED: &str = "org.freedesktop.NetworkManager.Device.Wired";
 const I_AP: &str = "org.freedesktop.NetworkManager.AccessPoint";
 const I_ACT: &str = "org.freedesktop.NetworkManager.Connection.Active";
 const I_IP4: &str = "org.freedesktop.NetworkManager.IP4Config";
+const I_IP6: &str = "org.freedesktop.NetworkManager.IP6Config";
 const I_AGENTS: &str = "org.freedesktop.NetworkManager.AgentManager";
 const CONF: &str = "/etc/wlan.conf";
 const WIFI: &str = "/usr/bin/wifi";
@@ -92,6 +93,22 @@ fn p_ap(n: u32) -> String { format!("{}/AccessPoint/{}", NM, n) }
 fn p_conn(n: u32) -> String { format!("{}/{}", SETTINGS, n) }
 fn p_act(n: u32) -> String { format!("{}/ActiveConnection/{}", NM, n) }
 fn p_ip4(n: u32) -> String { format!("{}/IP4Config/{}", NM, n) }
+fn p_ip6(n: u32) -> String { format!("{}/IP6Config/{}", NM, n) }
+/// The IPv6 addresses of an interface, and the gateway its default route has.
+fn ip6(name: &str) -> (Vec<(std::net::Ipv6Addr, u32)>, Option<std::net::Ipv6Addr>) {
+    let a = |h: &str| u128::from_str_radix(h, 16).ok().map(std::net::Ipv6Addr::from);
+    let addrs = fs::read_to_string("/proc/net/if_inet6").unwrap_or_default().lines().filter_map(|l| {
+        let w: Vec<&str> = l.split_whitespace().collect();
+        if w.len() < 6 || w[5] != name { return None; }
+        Some((a(w[0])?, u32::from_str_radix(w[2], 16).ok()?))
+    }).collect();
+    let gw = fs::read_to_string("/proc/net/ipv6_route").unwrap_or_default().lines().find_map(|l| {
+        let w: Vec<&str> = l.split_whitespace().collect();
+        if w.len() < 10 || w[9] != name || w[1] != "00" { return None; }
+        a(w[4]).filter(|g| !g.is_unspecified())
+    });
+    (addrs, gw)
+}
 fn id_of(path: &str, prefix: &str) -> Option<u32> { path.strip_prefix(prefix)?.strip_prefix('/')?.parse().ok() }
 
 fn uuid_for(key: &str) -> String {
@@ -445,6 +462,7 @@ fn objects(st: &St) -> Vec<(String, Vec<&'static str>)> {
     for d in &st.devs {
         v.push((p_dev(d.n), vec![I_DEV, if d.wifi { I_WIFI } else { I_WIRED }]));
         v.push((p_ip4(d.n), vec![I_IP4]));
+        v.push((p_ip6(d.n), vec![I_IP6]));
     }
     for a in &st.aps { v.push((p_ap(a.id), vec![I_AP])); }
     for a in &st.acts { v.push((p_act(a.id), vec![I_ACT])); }
@@ -511,7 +529,7 @@ fn props(st: &St, path: &str, iface: &str) -> Vec<(&'static str, Val)> {
                     ("Driver", s(&d.driver)), ("DriverVersion", s("")), ("FirmwareVersion", s("")), ("Capabilities", Val::U(1 | 2)),
                     ("Ip4Address", Val::U(ip)), ("State", Val::U(d.state)), ("StateReason", Val::R(vec![Val::U(d.state), Val::U(d.reason)])),
                     ("ActiveConnection", root((d.active != 0).then(|| p_act(d.active)))),
-                    ("Ip4Config", root((d.state == DEV_ACTIVATED).then(|| p_ip4(d.n)))), ("Dhcp4Config", o("/")), ("Ip6Config", o("/")), ("Dhcp6Config", o("/")),
+                    ("Ip4Config", root((d.state == DEV_ACTIVATED).then(|| p_ip4(d.n)))), ("Dhcp4Config", o("/")), ("Ip6Config", root((d.state == DEV_ACTIVATED).then(|| p_ip6(d.n)))), ("Dhcp6Config", o("/")),
                     ("Managed", Val::B(true)), ("Autoconnect", Val::B(true)), ("FirmwareMissing", Val::B(d.wifi && d.driver.is_empty())), ("NmPluginMissing", Val::B(false)),
                     ("DeviceType", Val::U(if d.wifi { 2 } else { 1 })), ("AvailableConnections", dbus::ao(&avail)), ("PhysicalPortId", s("")),
                     ("Mtu", Val::U(d.mtu)), ("Metered", Val::U(d.modem as u32)), ("LldpNeighbors", Val::A("a{sv}".into(), vec![])), ("Real", Val::B(true)),
@@ -561,7 +579,7 @@ fn props(st: &St, path: &str, iface: &str) -> Vec<(&'static str, Val)> {
                 ("State", Val::U(a.state)), ("StateFlags", Val::U(if a.state == AC_ACTIVATED { 0x1 | 0x4 | 0x10 } else { 0 })),
                 ("Default", Val::B(is_primary)), ("Default6", Val::B(false)),
                 ("Ip4Config", root((a.state == AC_ACTIVATED).then(|| p_ip4(a.dev)))), ("Dhcp4Config", o("/")),
-                ("Ip6Config", o("/")), ("Dhcp6Config", o("/")), ("Vpn", Val::B(false)), ("Master", o("/")), ("Controller", o("/")),
+                ("Ip6Config", root((a.state == AC_ACTIVATED).then(|| p_ip6(a.dev)))), ("Dhcp6Config", o("/")), ("Vpn", Val::B(false)), ("Master", o("/")), ("Controller", o("/")),
             ]
         }
         I_IP4 => {
@@ -586,6 +604,20 @@ fn props(st: &St, path: &str, iface: &str) -> Vec<(&'static str, Val)> {
                 ("Nameservers", Val::A("u".into(), dns.iter().map(|a| Val::U(u32::from_le_bytes(*a))).collect())),
                 ("Domains", as_(&[])), ("Searches", as_(&[])), ("DnsOptions", as_(&[])), ("DnsPriority", Val::I(100)),
                 ("WinsServerData", as_(&[])), ("WinsServers", Val::A("u".into(), vec![])),
+            ]
+        }
+        I_IP6 => {
+            let Some(d) = id_of(path, &format!("{}/IP6Config", NM)).and_then(|i| st.devs.iter().find(|d| d.n == i)) else { return vec![] };
+            let (addrs, gw) = ip6(&d.name);
+            let mut routes = Vec::new();
+            if let Some(g) = gw { routes.push(asv(vec![("dest", s("::")), ("prefix", Val::U(0)), ("next-hop", s(&g.to_string())), ("metric", Val::U(100))])); }
+            vec![
+                ("AddressData", Val::A("a{sv}".into(), addrs.iter().map(|(a, p)| asv(vec![("address", s(&a.to_string())), ("prefix", Val::U(*p))])).collect())),
+                ("Addresses", Val::A("(ayuay)".into(), vec![])),
+                ("Gateway", s(&gw.map(|g| g.to_string()).unwrap_or_default())),
+                ("RouteData", Val::A("a{sv}".into(), routes)), ("Routes", Val::A("(ayuayu)".into(), vec![])),
+                ("Nameservers", Val::A("ay".into(), vec![])),
+                ("Domains", as_(&[])), ("Searches", as_(&[])), ("DnsOptions", as_(&[])), ("DnsPriority", Val::I(100)),
             ]
         }
         _ => vec![],
