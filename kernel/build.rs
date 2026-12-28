@@ -31,9 +31,12 @@ fn main() {
     println!("cargo:rerun-if-env-changed=FREETNU_VERSION");
     let ver = std::env::var("FREETNU_VERSION").ok().filter(|v| !v.is_empty()).or_else(|| {
         std::process::Command::new("git").args(["describe", "--tags", "--abbrev=0"]).current_dir(&dir).output().ok()
-            .and_then(|o| String::from_utf8(o.stdout).ok()).map(|t| t.trim().trim_start_matches('v').to_string())
-            .filter(|t| t.split('.').count() == 3 && t.split('.').all(|x| !x.is_empty() && x.bytes().all(|c| c.is_ascii_digit())))
-    }).unwrap_or_else(|| std::env::var("CARGO_PKG_VERSION").unwrap());
+            // (v0.6.1, and base-0.6.1-1: what a system made from FreeTNU is built on)
+            .and_then(|o| String::from_utf8(o.stdout).ok()).and_then(|t| t.trim().split(['v', '-']).find(|t| t.split('.').count() == 3 && t.split('.').all(|x| !x.is_empty() && x.bytes().all(|c| c.is_ascii_digit()))).map(String::from))
+    }).unwrap_or_else(|| {
+        println!("cargo:warning=no tag says which version this is (FREETNU_VERSION=0.6.1): the kernel calls itself 0.1.0");
+        std::env::var("CARGO_PKG_VERSION").unwrap()
+    });
     println!("cargo:rustc-env=FREETNU_RELEASE={}", ver);
     // the release of NVIDIA's driver sources: its libraries must be the same
     println!("cargo:rerun-if-changed=compat/nvidia/version.mk");
