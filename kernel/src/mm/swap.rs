@@ -38,7 +38,7 @@ static COUNT: AtomicU64 = AtomicU64::new(0);
 static TOTAL: AtomicU64 = AtomicU64::new(0);
 static USED: AtomicU64 = AtomicU64::new(0);
 /// Pages written at once.
-const BATCH: usize = 64;
+pub const BATCH: usize = 64;
 static BUFFER: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 /// Where the hand stands: a page table and an address.
 static HAND: Mutex<(u64, u64)> = Mutex::new((0, 0));
@@ -95,6 +95,56 @@ pub fn read(e: u64, f: u64) -> bool {
     let ok = block::read(dev, at, unsafe { core::slice::from_raw_parts_mut(phys_to_virt(f), PAGE_SIZE as usize) }) == PAGE_SIZE as i64;
     if !ok { crate::klog!("\x1b[31mswap: cannot read a page back from {}\x1b[0m", block::name(dev)); }
     ok
+}
+
+/// The page at `addr` of `space` comes back, with up to seven around it that
+/// went together, while the other processors use the kernel: the caller holds
+/// nothing. False: it is not away.
+pub fn bring(space: &AddressSpace, m: &super::paging::Vma, addr: u64) -> bool {
+    use super::paging::{entry, prot_flags};
+    let away = |a: u64| entry(space.pml4, a).map(|p| unsafe { p.get() }).filter(|e| *e & (P | SWP) == SWP);
+    let Some(first) = away(addr) else { return false };
+    let (area, slot) = split(first);
+    let near = addr & !0x7fff;
+    let mut list: Vec<(u64, u64, u64)> = Vec::new(); // address, entry, frame
+    // (none: the fault itself sees to it)
+    let Some(f) = pmm::alloc().or_else(|| frame(true)) else { return false };
+    crate::cgroup::page();
+    list.push((addr, first, f));
+    for a in (near..near + 0x8000).step_by(PAGE_SIZE as usize) {
+        if a == addr || a < m.start || a >= m.end || pmm::short() { continue; }
+        let Some(e) = away(a) else { continue };
+        if split(e).0 != area || split(e).1.abs_diff(slot) > 16 { continue; }
+        let Some(f) = pmm::alloc() else { break };
+        crate::cgroup::page();
+        list.push((a, e, f));
+    }
+    // their places stay theirs until they are here (nobody else writes there)
+    for x in &list { share(x.1); }
+    let mut runs: Vec<(usize, u64, usize)> = Vec::new();
+    let dev = { let g = AREAS.lock(); g.get(area).and_then(|a| a.as_ref()).map(|a| { for (k, x) in list.iter().enumerate() { if let Some((at, _)) = a.place(split(x.1).1) { runs.push((k * PAGE_SIZE as usize, at, PAGE_SIZE as usize)); } } a.dev }) };
+    runs.sort_unstable_by_key(|r| r.1);
+    let ok = dev.is_some_and(|dev| runs.len() == list.len() && {
+        let list = &list[..];
+        block::read_unlocked(dev, &runs, &mut || (), &mut |at, d| {
+            let mut done = 0;
+            while done < d.len() {
+                let (k, o) = ((at + done) / PAGE_SIZE as usize, (at + done) % PAGE_SIZE as usize);
+                let n = (PAGE_SIZE as usize - o).min(d.len() - done);
+                unsafe { core::ptr::copy_nonoverlapping(d.as_ptr().add(done), phys_to_virt(list[k].2).add(o), n); }
+                done += n;
+            }
+        })
+    });
+    for (a, e, f) in list {
+        let prot = space.find_vma(a).map(|m| m.prot);
+        match (prot, entry(space.pml4, a)) {
+            (Some(prot), Some(p)) if ok && unsafe { p.get() } == e => { p.set(f | prot_flags(prot) | P); free(e); }
+            _ => pmm::free(f),
+        }
+        free(e);
+    }
+    true
 }
 
 /// A page to write: its entry, and those of the others who have it, with whose
@@ -208,6 +258,17 @@ fn scan(all: &[Arc<AddressSpace>], me: usize, skip: Option<usize>, va: &mut u64,
     out
 }
 
+/// A frame, after as many pages went out as it takes (what the kernel took of
+/// its reserve comes first), one write at a time.
+pub fn frame(own: bool) -> Option<u64> {
+    for _ in 0..32 {
+        let n = make_room(BATCH, own);
+        if let Some(f) = pmm::alloc() { return Some(f); }
+        if n == 0 { break; }
+    }
+    None
+}
+
 /// Memory is short: `want` pages of programs go out. How many did.
 pub fn make_room(want: usize, own: bool) -> usize {
     use core::sync::atomic::AtomicBool;
@@ -222,7 +283,7 @@ fn room(want: usize, own: bool) -> usize {
     static NOT_BEFORE: AtomicU64 = AtomicU64::new(0);
     let (total, used) = stats();
     // (a disk at work means that this is the middle of reading or writing one)
-    if total == 0 || used + 1 >= total || block::at_work() || BUFFER.is_locked() || AREAS.is_locked() { return 0; }
+    if total == 0 || used + 1 >= total || block::in_use_here() || BUFFER.is_locked() || AREAS.is_locked() { return 0; }
     let now = crate::arch::pit::uptime_us();
     if now < NOT_BEFORE.load(Relaxed) { return 0; }
     let mine = crate::arch::cpu::read_cr3() & ADDR;

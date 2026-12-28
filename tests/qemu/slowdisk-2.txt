@@ -1,0 +1,18 @@
+# The disk of slowdisk-1.txt, now 100 requests a second (a hard disk that seeks): others go on while directories, inodes and
+# small files come from it, and everything is as it was written. The worst case of "clock" is what matters (before 0.7.0: 270 ms)
+#   ... --qemu-args "-smp 4 -cpu max -drive file=build/test/slow.img,format=raw,if=none,id=s,throttling.iops-total=100 -device virtio-blk-pci,drive=s,serial=s -drive file=build/test/progs/progs.img,format=raw,if=ide,index=1"
+WAIT login:
+SEND root\n
+WAIT assword
+SEND freetnu\n
+WAIT #
+SEND mkdir -p /mnt/p; mount /dev/sda /mnt/p; cp /mnt/p/latency /tmp; mount -o ro /dev/vda /mnt/s 2>/dev/null || { mkdir -p /mnt/s; mount -o ro /dev/vda /mnt/s; }; cd /tmp; ls /mnt/s; echo M"NT"\n
+WAIT MNT
+SEND (time ls -lR /mnt/s > /tmp/ls) 2> /tmp/t1 & sleep 0.3; ./latency -L clock; wait; cat /tmp/t1; echo A"ONE"\n
+WAIT AONE
+SEND (time find /mnt/s/t -type f | xargs cat > /tmp/cat) 2> /tmp/t2 & sleep 0.3; ./latency -L clock; wait; cat /tmp/t2; echo B"ONE"\n
+WAIT BONE
+SEND cd /; find /mnt/s -type f | grep -v '^/mnt/s/[ab]$' | sort | sed 's,/mnt/s,/mnt,' > /tmp/n; sed 's,^[0-9a-f]*  ,,' /mnt/s/a | diff - /tmp/n && sed 's, /mnt/, /mnt/s/,' /mnt/s/a | md5sum -c | grep -v ': OK$'; find /mnt/s -exec stat -c '%A %h %u %g %s %Y %n %N' {} + | grep -v ' /mnt/s/[ab]$' | sort -k 7 | sed 's,/mnt/s,/mnt,g' > /tmp/b; sed 's,/mnt/s,/mnt,g' /mnt/s/b | diff - /tmp/b | head; echo C"ONE" $(wc -l < /tmp/b)\n
+WAIT CONE
+SEND poweroff\n
+SLEEP 3

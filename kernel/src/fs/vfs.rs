@@ -523,6 +523,28 @@ pub fn lookup(abs: &str, last: bool) -> Result<Arc<Node>, i64> {
     match mount::walk(&r, (*r).clone(), 0, abs, last, None)? { mount::Found { pos, missing: None, file: None } => Ok(pos.last().node.clone()), _ => Err(-2) }
 }
 
+/// The task that is looking for a path and holds nothing (`patient`), and the
+/// directory it needs from the disk first.
+static LOOKING: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static AWAITED: spin::Mutex<Option<Arc<Node>>> = spin::Mutex::new(None);
+
+/// Look for a path with `look`, which changes nothing. A directory on the way
+/// that was not read yet comes from the disk while the other processors use the
+/// kernel, and it is looked for again: the caller holds nothing.
+pub fn patient<T>(mut look: impl FnMut() -> Result<T, i64>) -> Result<T, i64> {
+    use core::sync::atomic::Ordering::Relaxed;
+    if !crate::arch::smp::may_leave() { return look(); }
+    for _ in 0..64 {
+        LOOKING.store(crate::proc::current_pid(), Relaxed);
+        let r = look();
+        LOOKING.store(0, Relaxed);
+        let Some(d) = AWAITED.lock().take() else { return r };
+        crate::fs::diskroot::bring(&d);
+        ensure_dir(&d);
+    }
+    look()
+}
+
 /// Entry `name` of directory `dir` (/proc/<pid> is made on the spot).
 pub fn child(dir: &Arc<Node>, name: &str) -> Option<Arc<Node>> {
     if let Some(space) = proc_space(dir.ino) {
@@ -533,7 +555,12 @@ pub fn child(dir: &Arc<Node>, name: &str) -> Option<Arc<Node>> {
     super::overlay::enter(dir);
     let g = dir.inner.lock();
     if g.loaded { return match &g.kind { Kind::Dir(m) => m.get(name).cloned(), _ => None }; }
+    let (far, dirs) = (g.on_disk && g.disk != 0, matches!(g.kind, Kind::Dir(_)));
     drop(g);
+    if far && dirs && LOOKING.load(core::sync::atomic::Ordering::Relaxed) == crate::proc::current_pid() && crate::proc::current_pid() != 0 {
+        *AWAITED.lock() = Some(dir.clone());
+        return None;
+    }
     ensure_dir(dir);
     match &dir.inner.lock().kind { Kind::Dir(m) => m.get(name).cloned(), _ => None }
 }

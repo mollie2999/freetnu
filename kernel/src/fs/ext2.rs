@@ -270,6 +270,13 @@ pub struct Fs {
     filetype: bool,
     uuid: [u8; 16],
     cache: BTreeMap<u32, Vec<u8>>,
+    /// How many are reading metadata from the disk without this file system
+    /// (`missing`), and what was changed meanwhile: that they may not bring.
+    out: u32,
+    stale: BTreeSet<u32>,
+    /// `get` reads nothing: the block is written down (`way`).
+    stay: bool,
+    need: u32,
     dirty: BTreeSet<u32>,
     /// Blocks whose committed content is in the journal and not yet in its
     /// place, and where in the journal the last copy is (`settle`).
@@ -357,6 +364,7 @@ impl Fs {
     fn get(&mut self, blk: u32) -> R<&Vec<u8>> {
         if !self.cache.contains_key(&blk) {
             if blk >= self.blocks { return Err("block number out of range"); }
+            if self.stay { self.need = blk; return Err("not read yet"); }
             let mut b = vec![0u8; self.bs];
             self.rd(blk, &mut b)?;
             self.cache.insert(blk, b);
@@ -365,15 +373,75 @@ impl Fs {
     }
     fn get_mut(&mut self, blk: u32) -> R<&mut Vec<u8>> {
         self.get(blk)?;
+        self.touch(blk);
         self.dirty.insert(blk);
         Ok(self.cache.get_mut(&blk).unwrap())
     }
     fn set_new(&mut self, blk: u32) -> &mut Vec<u8> {
+        self.touch(blk);
         self.dirty.insert(blk);
         let bs = self.bs;
         let e = self.cache.entry(blk).or_insert_with(|| vec![0u8; bs]);
         e.fill(0);
         e
+    }
+
+    fn touch(&mut self, b: u32) { if self.out > 0 { self.stale.insert(b); } }
+
+    /// What of the metadata of `ino` is not in memory yet, up to 256 blocks:
+    /// the inode, the way to its data and, of a directory, that too and the
+    /// inodes of all that is in it. They are read without this file system and
+    /// handed in with `have`; then there may be more. Empty: all is there.
+    pub fn missing(&mut self, ino: u32) -> Vec<u32> {
+        const MOST: usize = 256;
+        let mut want: Vec<u32> = Vec::new();
+        let away = |s: &Self, b: u32| b < s.blocks && !s.cache.contains_key(&b);
+        let Ok((b, _)) = self.inode_loc(ino) else { return want };
+        if away(self, b) { want.push(b); return self.go_out(want); }
+        let Ok(i) = self.read_inode(ino) else { return want };
+        if Self::is_inline(&i) { return want; }
+        let dir = i.mode() & S_IFMT == S_IFDIR;
+        if i.mode() & S_IFMT == S_IFLNK && !is_ext(&i) && i.size() < 60 || !dir && i.size() > 1 << 20 { return want; }
+        for l in 0..i.size().div_ceil(self.bs as u64).min(1 << 20) as u32 {
+            match self.way(&i, l) { Ok(p) => if p != 0 { if dir && away(self, p) { want.push(p); } }, Err(b) => { if away(self, b) { want.push(b); } break; } }
+            if want.len() >= MOST { break; }
+        }
+        if !want.is_empty() || !dir { return self.go_out(want); }
+        let Ok(list) = self.read_dir(ino) else { return want };
+        let mut at: Vec<u32> = list.iter().filter_map(|e| self.inode_loc(e.1).ok()).map(|l| l.0).collect();
+        at.sort_unstable();
+        at.dedup();
+        for b in at {
+            if want.len() >= MOST { break; }
+            if !away(self, b) { continue; }
+            // (what lies between two of them is inodes too: it costs nothing more)
+            if let Some(&l) = want.last() { if b - l <= 8 && self.gd.iter().any(|g| g.it <= l && b < g.it + (self.ipg as usize * self.isz).div_ceil(self.bs) as u32) { for k in l + 1..b { if away(self, k) { want.push(k); } } } }
+            want.push(b);
+        }
+        if want.is_empty() {
+            for (_, n, ft) in &list {
+                if *ft != FT_SYMLINK || want.len() >= MOST { continue; }
+                let Ok(i) = self.read_inode(*n) else { continue };
+                if i.size() < 60 || Self::is_inline(&i) || !is_ext(&i) && self.data_blocks(&i) == 0 { continue; }
+                let b = match self.way(&i, 0) { Ok(b) | Err(b) => b };
+                if b != 0 && away(self, b) { want.push(b); }
+            }
+        }
+        self.go_out(want)
+    }
+    fn go_out(&mut self, want: Vec<u32>) -> Vec<u32> { if !want.is_empty() { self.out += 1; } want }
+    /// They come back: (block, what is in it). Nothing: they could not be read.
+    pub fn have(&mut self, got: Vec<(u32, Vec<u8>)>) {
+        for (b, d) in got { if !self.stale.contains(&b) { self.cache.entry(b).or_insert(d); } }
+        self.out -= 1;
+        if self.out == 0 { self.stale.clear(); }
+    }
+    /// `bmap` that does not read: the block it would need first.
+    fn way(&mut self, i: &Inode, l: u32) -> Result<u32, u32> {
+        self.stay = true;
+        let r = self.bmap(i, l);
+        self.stay = false;
+        match r { Ok(b) => Ok(b), Err(_) => Err(core::mem::replace(&mut self.need, u32::MAX)) }
     }
 
     /// Drop clean cached blocks when the cache grows large.
@@ -443,7 +511,7 @@ impl Fs {
             first_ino: if rev >= 1 { le32(&sb, 84) } else { 11 }, sb, sb_dirty: false,
             csum: all_csum || ro & RO_GDT_CSUM != 0,
             seed: all_csum.then(|| if incompat & INCOMPAT_CSUM_SEED != 0 { 0 } else { crc32c(!0, &uuid) }), touched: BTreeSet::new(), torn, filetype: incompat & INCOMPAT_FILETYPE != 0, uuid,
-            cache: BTreeMap::new(), dirty: BTreeSet::new(), home: BTreeMap::new(), moved: BTreeSet::new(), moving: false, tail: None, settle_now: false, last_commit: 0, pending_free: Vec::new(), half: None, begun: 0, done: 0, failed: 0, journal: None, last_dir_group: 0, label,
+            cache: BTreeMap::new(), out: 0, stale: BTreeSet::new(), stay: false, need: u32::MAX, dirty: BTreeSet::new(), home: BTreeMap::new(), moved: BTreeSet::new(), moving: false, tail: None, settle_now: false, last_commit: 0, pending_free: Vec::new(), half: None, begun: 0, done: 0, failed: 0, journal: None, last_dir_group: 0, label,
             ro: read_only, desc, extents: incompat & INCOMPAT_EXTENTS != 0, last_read: (0, 0),
         };
         if fs.seed.is_some() && incompat & INCOMPAT_CSUM_SEED != 0 { fs.seed = Some(le32(&fs.sb, 0x270)); }
@@ -1116,7 +1184,7 @@ impl Fs {
             self.gd_dirty = true;
             self.free_blocks -= n as u64;
             // a block reused for data must not be rewritten from a stale cached copy
-            for b in b..b + n { if !self.dirty.contains(&b) { self.cache.remove(&b); } }
+            for b in b..b + n { self.touch(b); if !self.dirty.contains(&b) { self.cache.remove(&b); } }
             return Ok((b, n));
         }
         Err("no space left on the filesystem")
@@ -1338,7 +1406,11 @@ impl Fs {
         let i = self.read_inode(ino)?;
         let size = i.size() as usize;
         let bytes = if self.data_blocks(&i) == 0 && size < 60 && !is_ext(&i) && !Self::is_inline(&i) { i.raw[40..40 + size].to_vec() } else {
-            let mut d = self.read_file(ino)?; d.truncate(size); d
+            // (one that was read before: `missing`. It is data, and does not stay)
+            let b = if Self::is_inline(&i) || size > self.bs { 0 } else { self.bmap(&i, 0)? };
+            let mut d = if !self.dirty.contains(&b) && !self.home.contains_key(&b) && self.cache.contains_key(&b) { self.cache.remove(&b).unwrap_or_default() } else { self.read_file(ino)? };
+            d.truncate(size);
+            d
         };
         Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
@@ -2531,7 +2603,7 @@ pub fn mkfs(dev: usize, label: &str) -> R<()> {
     let mut fs = Fs {
         dev, bs, blocks, first_data: 0, bpg, ipg, isz, groups, gdt_blocks: gdtb, gd, gd_dirty: true,
         free_blocks: free_total, free_inodes: inodes, inodes, first_ino: 11, sb, sb_dirty: true, csum: true, seed: None, touched: BTreeSet::new(), torn: false, filetype: true, uuid,
-        cache: BTreeMap::new(), dirty: BTreeSet::new(), home: BTreeMap::new(), moved: BTreeSet::new(), moving: false, tail: None, settle_now: false, last_commit: 0, pending_free: Vec::new(), half: None, begun: 0, done: 0, failed: 0, journal: None, last_dir_group: 0, label: String::from(label),
+        cache: BTreeMap::new(), out: 0, stale: BTreeSet::new(), stay: false, need: u32::MAX, dirty: BTreeSet::new(), home: BTreeMap::new(), moved: BTreeSet::new(), moving: false, tail: None, settle_now: false, last_commit: 0, pending_free: Vec::new(), half: None, begun: 0, done: 0, failed: 0, journal: None, last_dir_group: 0, label: String::from(label),
         ro: false, desc: 32, extents: true, last_read: (0, 0),
     };
     // reserved inodes 1..=11 are in use

@@ -205,7 +205,7 @@ pub fn waiting<R>(f: impl FnOnce() -> R) -> R {
 /// kernel's reserve, down to half of it.
 pub fn user_frame(zeroed: bool) -> Option<u64> {
     let f = pmm::alloc().or_else(|| { crate::fs::diskroot::reclaim(); pmm::alloc() })
-        .or_else(|| { super::swap::make_room(512, CAN_WAIT.load(Ordering::Relaxed)); pmm::alloc() }).or_else(|| {
+        .or_else(|| super::swap::frame(CAN_WAIT.load(Ordering::Relaxed))).or_else(|| {
         OUT_OF_MEMORY.store(true, Ordering::Relaxed);
         if CAN_WAIT.load(Ordering::Relaxed) { None } else { pmm::alloc_half().or_else(|| { REFUSED.store(true, Ordering::Relaxed); None }) }
     })?;
@@ -511,6 +511,9 @@ impl AddressSpace {
         let flags = prot_flags(m.prot);
         if let Some(pte) = walk(self.pml4, page, false, false) {
             if *pte & (P | SWP) == SWP {
+                // (a fault of the program itself holds nothing: swap::bring)
+                let c = crate::arch::smp::this();
+                if c.lazy && crate::arch::smp::may_leave() { c.wants = true; return false; }
                 let Some(f) = user_frame(false) else { return false };
                 // (making room for it can have moved nothing here: it was away already)
                 let e = pte.get();
@@ -798,7 +801,7 @@ impl AddressSpace {
             if let Some(e) = walk(self.pml4, a, false, false).filter(|e| **e & (P | SWP) == SWP && which(e.get())) {
                 if n == max { return Ok(Some(a)); }
                 let f = pmm::alloc().or_else(|| { crate::fs::diskroot::reclaim(); pmm::alloc() })
-                    .or_else(|| { super::swap::make_room(512, true); pmm::alloc() }).ok_or(())?;
+                    .or_else(|| super::swap::frame(true)).ok_or(())?;
                 if !super::swap::read(e.get(), f) { pmm::free(f); return Err(()); }
                 super::swap::free(e.get());
                 // as the program may use it now: a page that is there gets no

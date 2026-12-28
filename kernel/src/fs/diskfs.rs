@@ -33,6 +33,11 @@ pub trait DiskFs: Send {
     /// request, byte of the device, length). What is missing reads as zeros.
     /// None: only `read_pages` can read them.
     fn where_is(&mut self, _ino: u32, _idx: u64, _n: usize) -> Option<Vec<(usize, u64, usize)>> { None }
+    /// Metadata of `ino` (and of what is in it) that has to be read first:
+    /// (byte of the device, length) each. It is handed in with `have`, whatever
+    /// happened. Empty: nothing, or this file system does not tell.
+    fn missing(&mut self, _ino: u32) -> Vec<(u64, usize)> { Vec::new() }
+    fn have(&mut self, _got: Vec<(u64, Vec<u8>)>) {}
     fn alloc_inode(&mut self, mode: u16, parent: u32) -> R<u32>;
     fn free_inode(&mut self, ino: u32) -> R<()>;
     fn set_meta(&mut self, ino: u32, mode: u16, uid: u32, gid: u32, mtime: u64, links: u16) -> R<()>;
@@ -89,6 +94,8 @@ impl DiskFs for ext2::Fs {
     fn read_file(&mut self, ino: u32) -> R<Vec<u8>> { self.read_file(ino) }
     fn read_pages(&mut self, ino: u32, idx: u64, buf: &mut [u8]) -> R<()> { self.read_pages(ino, idx, buf) }
     fn where_is(&mut self, ino: u32, idx: u64, n: usize) -> Option<Vec<(usize, u64, usize)>> { self.place(ino, idx, n) }
+    fn missing(&mut self, ino: u32) -> Vec<(u64, usize)> { let bs = self.bs; ext2::Fs::missing(self, ino).into_iter().map(|b| (b as u64 * bs as u64, bs)).collect() }
+    fn have(&mut self, got: Vec<(u64, Vec<u8>)>) { let bs = self.bs as u64; ext2::Fs::have(self, got.into_iter().map(|(at, d)| ((at / bs) as u32, d)).collect()) }
     fn alloc_inode(&mut self, mode: u16, parent: u32) -> R<u32> { self.alloc_inode(mode, parent) }
     fn free_inode(&mut self, ino: u32) -> R<()> { self.free_inode(ino) }
     fn set_meta(&mut self, ino: u32, mode: u16, uid: u32, gid: u32, mtime: u64, links: u16) -> R<()> { self.set_meta(ino, mode, uid, gid, mtime, links) }

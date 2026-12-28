@@ -100,6 +100,18 @@ impl Runq {
             (whole, smp::near(i, home), !smp::small(i), smp::cpu(i).tickless_since.load(Relaxed))
         })
     }
+    /// The first processor has the interrupts of nearly all devices, and what
+    /// runs there keeps them waiting while it is in the kernel. A program that
+    /// has worked there for a while goes to another one with nothing to do.
+    pub(super) fn leave_first(&mut self, p: &Process, now: u64) -> bool {
+        if !self.lanes[0].run.as_ref().is_some_and(|r| r.level == 0 && !r.kthread && now.saturating_sub(r.since) >= 4 * MS) { return false; }
+        let Some(i) = self.idle(p, 0, now).filter(|i| *i != 0 && smp::small(*i) == smp::small(0)) else { return false };
+        // (half of a core is worse than what it has)
+        if (1..smp::count()).any(|j| j != i && smp::same_core(i, j) && self.lanes[j].run.is_some()) { return false; }
+        self.rehome(p, i);
+        self.sent = (p.pid, now);
+        true
+    }
     /// `p` can run now and could not before: where?
     pub(super) fn arrive(&mut self, p: &Process, now: u64) {
         let (me, lv, w) = (smp::id(), level(p), weight(p));
@@ -190,12 +202,13 @@ impl Runq {
     /// The next ordinary task for processor `me`, and whether another one has to
     /// give it away. `back`: gave up its turn (sched_yield).
     fn find(&self, me: usize, back: Option<u32>, procs: &Procs) -> Option<(u32, bool)> {
+        let now = pit::uptime_ns();
         let of = || self.ready.iter().filter_map(|pid| procs.get(pid)).filter(|p| allowed(p, me));
         if let Some(p) = of().filter(|p| home(p) == Some(me)).min_by_key(|p| (Some(p.pid) == back, p.vrun.load(Relaxed))) { return Some((p.pid, false)); }
         // the longest queue has something to spare. (Also one that another
         // processor was called for: this one is awake, and the other may take
         // its time to become so)
-        of().max_by_key(|p| (home(p).map_or(0, |h| self.lanes[h].all()), core::cmp::Reverse(p.vrun.load(Relaxed)))).map(|p| (p.pid, true))
+        of().filter(|p| me != 0 || p.pid != self.sent.0 || now > self.sent.1 + LOST).max_by_key(|p| (home(p).map_or(0, |h| self.lanes[h].all()), core::cmp::Reverse(p.vrun.load(Relaxed)))).map(|p| (p.pid, true))
     }
     pub(super) fn any(&self, me: usize, procs: &Procs) -> bool { self.find(me, None, procs).is_some() }
     pub(super) fn pick(&mut self, me: usize, back: Option<u32>, procs: &Procs) -> Option<u32> {

@@ -187,13 +187,26 @@ impl DiskEntry {
 
 /// A disk: what never changes, and the rest under a lock of its own, so that a
 /// slow one holds up nobody who works with another.
-pub struct Slot { ss: AtomicUsize, pub sectors: u64, pub ro: bool, pub e: Mutex<DiskEntry> }
+pub struct Slot { ss: AtomicUsize, pub sectors: u64, pub ro: bool, pub e: Mutex<DiskEntry>, away: AtomicBool }
 static DISKS: Mutex<Vec<Arc<Slot>>> = Mutex::new(Vec::new());
 impl Slot { pub fn ss(&self) -> usize { self.ss.load(Ordering::Relaxed) } }
 pub fn disk(d: usize) -> Arc<Slot> { DISKS.lock()[d].clone() }
 pub fn disks() -> Vec<Arc<Slot>> { DISKS.lock().clone() }
 /// Is some disk being read or written at this moment?
 pub fn at_work() -> bool { BLKS.is_locked() || DISKS.try_lock().is_none_or(|l| l.iter().any(|d| d.e.is_locked())) }
+/// Is this the middle of reading or writing one, so that none may be used now?
+/// (Another processor that reads without the kernel lock comes to an end.)
+pub fn in_use_here() -> bool {
+    let here = |d: &Arc<Slot>| {
+        // (whoever reads like that says so right after it got the lock)
+        for _ in 0..2000 { if d.away.load(Ordering::Acquire) || !d.e.is_locked() { return false; } core::hint::spin_loop(); }
+        true
+    };
+    BLKS.is_locked() || DISKS.try_lock().is_none_or(|l| l.iter().any(here))
+}
+/// A disk while it is read without the kernel lock.
+struct Away<'a> { of: &'a Slot, e: spin::MutexGuard<'a, DiskEntry> }
+impl Drop for Away<'_> { fn drop(&mut self) { self.of.away.store(false, Ordering::Release); } }
 pub static BLKS: Mutex<Vec<BlockDev>> = Mutex::new(Vec::new());
 
 /// Probe all controllers; returns the number of disks.
@@ -277,7 +290,7 @@ pub fn register_as(mut dev: Box<dyn Disk>, naming: Naming) -> usize {
         None => {}
     }
     let (ss, ro) = (if fits { dev.sector_size() } else { 512 }, dev.read_only() || raid.is_some());
-    disks.push(Arc::new(Slot { ss: AtomicUsize::new(ss), sectors, ro, e: Mutex::new(DiskEntry { dev, name: name.clone(), major, minor_base, wrote: 1, safe: 0, flushing: None, lost: 0, line: VecDeque::new(), bytes: 0, want: 0 }) }));
+    disks.push(Arc::new(Slot { ss: AtomicUsize::new(ss), sectors, ro, e: Mutex::new(DiskEntry { dev, name: name.clone(), major, minor_base, wrote: 1, safe: 0, flushing: None, lost: 0, line: VecDeque::new(), bytes: 0, want: 0 }), away: AtomicBool::new(false) }));
     drop(disks);
     let b = add_blk(BlockDev { name, disk: idx, start: 0, count: sectors, part: 0, major, minor: minor_base, label: String::new(), uuid: String::new(), type_guid: String::new() });
     sysfs::disk(idx);
@@ -631,14 +644,15 @@ pub fn read_unlocked(b: usize, runs: &[(usize, u64, usize)], before: &mut dyn Fn
         before();
         // (for each piece anew: somebody with the kernel lock may wait for it)
         let hold = || loop {
-            if let Some(e) = d.e.try_lock() { break e; }
+            if let Some(e) = d.e.try_lock() { d.away.store(crate::arch::smp::this().bkl_depth == 0, Ordering::Release); break Away { of: &d, e }; }
             crate::arch::smp::serve();
             core::hint::spin_loop();
         };
         for &(at, off, len) in runs {
             let mut done = 0;
             while done < len {
-                let mut e = hold();
+                let mut held = hold();
+                let e = &mut *held.e;
                 let n = (len - done).min(e.dev.max_xfer().max(i.ss));
                 let lba = i.start + (off + done as u64) / ss;
                 if e.waits(lba, n as u64 / ss).is_some() { return false; }

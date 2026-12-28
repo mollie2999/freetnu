@@ -199,6 +199,50 @@ pub fn load(node: &Node) {
     }
 }
 
+/// `load` for those who hold nothing: what it needs of the disk is read while
+/// the other processors use the kernel.
+pub fn bring(node: &Arc<Node>) {
+    let look = || { let g = node.inner.lock(); (g.loaded || g.disk == 0 || !g.on_disk, g.vol, g.disk, matches!(g.kind, Kind::Dir(_)), g.disk_size) };
+    let (there, vol, ino, is_dir, size) = look();
+    if there || !crate::arch::smp::may_leave() { return; }
+    let Some(d) = disk(vol) else { return };
+    // (a large file has its pages brought one by one: shm::bring)
+    if !is_dir && size >= PAGED_MIN { return load(node); }
+    let dev = d.fs.lock().dev();
+    for _ in 0..4096 {
+        let mut want = d.fs.lock().missing(ino);
+        if want.is_empty() { break; }
+        want.sort_unstable();
+        let mut runs: Vec<(usize, u64, usize)> = Vec::new();
+        let mut len = 0;
+        for w in &want {
+            match runs.last_mut() { Some(r) if r.1 + r.2 as u64 == w.0 => r.2 += w.1, _ => runs.push((len, w.0, w.1)) }
+            len += w.1;
+        }
+        let mut buf = alloc::vec![0u8; len];
+        let ok = block::read_unlocked(dev, &runs, &mut || (), &mut |at, b| buf[at..at + b.len()].copy_from_slice(b));
+        let mut at = 0;
+        let got = if ok { want.iter().map(|w| { at += w.1; (w.0, buf[at - w.1..at].to_vec()) }).collect() } else { Vec::new() };
+        d.fs.lock().have(got);
+        if !ok || look().0 { break; }
+    }
+    if is_dir { return load(node); }
+    // a small file: all of it at once
+    let place = d.fs.lock().where_is(ino, 0, (size as usize).div_ceil(4096));
+    let Some(runs) = place else { return };
+    let mut data = alloc::vec![0u8; runs.iter().map(|r| r.0 + r.2).max().unwrap_or(0).max(size as usize)];
+    if !block::read_unlocked(dev, &runs, &mut || (), &mut |at, b| data[at..at + b.len()].copy_from_slice(b)) { return; }
+    data.truncate(size as usize);
+    let mut g = node.inner.lock();
+    // (whoever changed it or took it away had to load it, or its number is gone)
+    if g.loaded || g.disk != ino || g.disk_size != size { return; }
+    let Kind::File(f) = &mut g.kind else { return };
+    KEPT.fetch_add(data.len(), Ordering::Relaxed);
+    *f = data;
+    g.loaded = true;
+    g.dirty_from = CLEAN;
+}
+
 /// Read the extended attributes of a node's inode.
 pub fn load_xattrs(node: &Node) {
     let (vol, ino) = { let g = node.inner.lock(); if !g.xa_disk || g.disk == 0 { return; } (g.vol, g.disk) };
@@ -1085,8 +1129,12 @@ pub fn relieve() {
         if crate::mm::pmm::short() { reclaim(); }
         if !crate::mm::pmm::short() { return; }
     }
-    // (no page of the program is in use by the kernel here)
-    crate::mm::swap::make_room(1024, true);
+    // (no page of the program is in use by the kernel here.) One write at a
+    // time, the others go in between
+    for _ in 0..16 {
+        if crate::mm::swap::make_room(crate::mm::swap::BATCH, true) < crate::mm::swap::BATCH / 4 || !crate::mm::pmm::short() { break; }
+        crate::arch::smp::breathe();
+    }
 }
 
 /// Where a file lies on its device, page by page, for swap. It is on the disk

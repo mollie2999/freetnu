@@ -1,0 +1,16 @@
+# Pages coming back from a slow swap partition while something else wants to go on
+# mkfile/qemu-img create -f raw build/test/swap.img 2G
+# QEMU-ARGS -smp 4 -cpu max -m 1024 -drive file=build/test/progs/progs.img,format=raw,if=ide,index=1,snapshot=on -drive file=build/test/swap.img,format=raw,if=none,id=s,throttling.iops-total=200 -device virtio-blk-pci,drive=s
+WAIT login:
+SEND root\n
+WAIT assword
+SEND freetnu\n
+WAIT #
+SEND mkdir -p /mnt/d; mount /dev/sda /mnt/d; cp /mnt/d/latency /mnt/d/swap /tmp; cd /tmp; mkswap /dev/vda && swapon /dev/vda; free -m; echo M"NT"\n
+WAIT MNT
+SEND ./swap fill 420 2 > /tmp/f & sleep 12; ./latency -L clock; echo A"ONE"\n
+WAIT AONE
+SEND wait; cat /tmp/f /proc/swaps; dmesg | grep -c -e lockup -e 'cannot read'; dmesg | grep -i -e memory -e swap | tail -5; free -m; echo B"ONE"\n
+WAIT BONE
+SEND poweroff\n
+SLEEP 3

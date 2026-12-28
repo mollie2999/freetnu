@@ -1165,6 +1165,7 @@ pub fn needs_resched() -> bool {
     if mine > 0 { return now >= c.cut.load(Ordering::Relaxed); }
     // (it was one, and has had more than such tasks may have)
     if q.running(me).is_some_and(|r| r.0 > 0) && q.waits(me) || now >= c.cut.load(Ordering::Relaxed) { return true; }
+    if me == 0 && q.leave_first(p, now) { return true; }
     q.pull(me, &procs, now) && now >= c.cut.load(Ordering::Relaxed)
 }
 
@@ -1438,6 +1439,7 @@ pub fn handle_fault(addr: u64, write: bool) -> bool {
 pub fn bring(addr: u64) {
     let Some(space) = PROCS.lock().get(&current_pid()).and_then(|p| p.space.clone()) else { return };
     let Some(m) = space.find_vma(addr) else { return };
+    if crate::mm::swap::bring(&space, &m, addr & !0xfff) { return; }
     let page = (addr & !0xfff) - m.start;
     match &m.backing {
         crate::mm::paging::Backing::Shm { obj, offset, .. } => { obj.bring((offset + page) / 4096, true); }

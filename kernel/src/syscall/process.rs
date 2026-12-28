@@ -945,11 +945,16 @@ fn sys_waitid(tf: &mut TrapFrame, idtype: u32, id: u32, info: u64, options: u32,
     }
 }
 
-/// The contents of a file to execute.
-fn program(at: &At) -> Result<elf::Prog, i64> {
+/// The contents of a file to execute. `calm`: the caller holds nothing.
+fn program(at: &At, calm: bool) -> Result<elf::Prog, i64> {
     let node = at.node()?;
     let (uid, gid) = creds();
     if node.is_dir() || at.flags() & mount::NOEXEC != 0 || !vfs::access(&node, uid, gid, 1) { return Err(EACCES); }
+    if calm {
+        crate::fs::diskroot::bring(&node);
+        let o = match &node.inner.lock().kind { vfs::Kind::Shm(o) => Some(o.clone()), _ => None };
+        if let Some(o) = o { o.bring(0, true); }
+    }
     elf::Prog::of(&node, &at.path)
 }
 
@@ -985,7 +990,7 @@ fn sys_execve(tf: &mut TrapFrame, dirfd: i64, p: u64, argv: u64, envp: u64, flag
     let prog;
     let mut depth = 0;
     loop {
-        let file = match program(&at) { Ok(d) => d, Err(e) => return e };
+        let file = match program(&at, true) { Ok(d) => d, Err(e) => return e };
         let data = &file.head;
         if data.starts_with(b"#!") {
             if depth >= 4 { return -40; }
@@ -1033,7 +1038,7 @@ fn sys_execve(tf: &mut TrapFrame, dirfd: i64, p: u64, argv: u64, envp: u64, flag
         let ((vr, vrg), (ve, veg)) = (cred::view_ids(ruid, rgid), cred::view_ids(uid, gid));
         elf::Creds { uid: vr, euid: ve, gid: vrg, egid: veg, secure: uid != ruid || gid != rgid || caps.is_some() && uid != 0 }
     };
-    let img = match elf::load(&space, &prog, &args, &env, &virt, &cr, &|ip| resolve_at(AT_FDCWD, ip, true).and_then(|a| program(&a))) { Ok(i) => i, Err(e) => return e };
+    let img = match elf::load(&space, &prog, &args, &env, &virt, &cr, &|ip| resolve_at(AT_FDCWD, ip, true).and_then(|a| program(&a, false))) { Ok(i) => i, Err(e) => return e };
     drop(prog);
     let name = String::from(virt.rsplit('/').next().unwrap_or(&virt));
     // /proc/self/exe is the file itself, symlinks resolved, as on Linux

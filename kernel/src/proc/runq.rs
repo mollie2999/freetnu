@@ -36,6 +36,8 @@ pub struct Runq {
     /// by processor: whose deadline its timer is set for (alarm.rs), as (the
     /// latest moment, the task, the deadline)
     until: Vec<BTreeSet<(u64, u32, u64)>>,
+    /// the task that left the first processor last, and when (fair.rs)
+    pub(super) sent: (u32, u64),
     /// by processor: who waits for it (fair.rs)
     pub(super) lanes: Vec<Lane>,
     pub(super) waited: Waited,
@@ -51,7 +53,7 @@ pub struct Runq {
 }
 
 /// Taken after PROCS.
-pub static RUNQ: Mutex<Runq> = Mutex::new(Runq { on: Vec::new(), ready: Vec::new(), first: Vec::new(), waiters: Vec::new(), timed: Vec::new(), asleep: Vec::new(), until: Vec::new(), lanes: Vec::new(), waited: Waited::new(), events: 0, ticks: 0, full: 0, swept: 0, late: 0, last_late: String::new(), missed: 0 });
+pub static RUNQ: Mutex<Runq> = Mutex::new(Runq { on: Vec::new(), ready: Vec::new(), first: Vec::new(), waiters: Vec::new(), timed: Vec::new(), asleep: Vec::new(), until: Vec::new(), lanes: Vec::new(), waited: Waited::new(), sent: (0, 0), events: 0, ticks: 0, full: 0, swept: 0, late: 0, last_late: String::new(), missed: 0 });
 static MARKS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 static DIRTY: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
 static FULL: AtomicBool = AtomicBool::new(false);

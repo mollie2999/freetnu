@@ -244,7 +244,7 @@ fn stat_at(dirfd: i64, p: u64, flags: u64) -> Result<Stat, i64> {
         if dirfd != AT_FDCWD { return Ok(stat_file(&get_fd_path(dirfd as u64)?)); }
         return Ok(stat_node(&*resolve_at(AT_FDCWD, ".", true)?.node()?));
     }
-    let at = resolve_at(dirfd, &s, flags & AT_SYMLINK_NOFOLLOW == 0)?;
+    let at = vfs::patient(|| resolve_at(dirfd, &s, flags & AT_SYMLINK_NOFOLLOW == 0))?;
     if let Some(f) = &at.file { return Ok(stat_file(f)); }
     Ok(stat_node(&*at.node()?))
 }
@@ -353,7 +353,7 @@ pub fn open_how(tf: &mut TrapFrame, dirfd: i64, p: u64, flags: u32, mode: u32, h
     // nothing is created or cut off, and the descriptor has no access mode
     let flags = if flags & O_PATH != 0 { flags & (O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) } else { flags };
     let follow = flags & O_NOFOLLOW == 0;
-    let mut at = match super::path::upath_how(dirfd, p, follow, how) { Ok(x) => x, Err(e) => return e };
+    let mut at = match vfs::patient(|| super::path::upath_how(dirfd, p, follow, how)) { Ok(x) => x, Err(e) => return e };
     let (uid, gid) = creds();
     if let Some(f) = at.file.take() {
         // a pipe can be opened anew by its name in /proc; sockets and the like cannot
@@ -413,6 +413,8 @@ pub fn open_how(tf: &mut TrapFrame, dirfd: i64, p: u64, flags: u32, mode: u32, h
             if g.vol != 0 && !g.on_disk && matches!(&g.kind, Kind::Shm(o) if o.is_paged()) { g.kind = Kind::File(Vec::new()); g.dirty_from = crate::fs::vfs::CLEAN; g.mark(0); }
             if let Kind::Shm(o) = &g.kind { o.truncate(0); g.mtime = crate::time::now(); g.mark(0); }
         }
+        // (it may be read, and nothing is held: the others go on until it is there)
+        if !created { crate::fs::diskroot::bring(&node); }
         vfs::ensure(&node);
     }
     let fifo = if let Kind::Fifo(p) = &node.inner.lock().kind { Some(p.clone()) } else { None };
@@ -532,6 +534,7 @@ pub(super) fn sys_pread(tf: &mut TrapFrame, fd: u64, buf: u64, len: u64, off: i6
 /// comes first, while the other processors use the kernel. Nothing is held.
 fn bring(f: &FileRef, off: Option<u64>, len: u64) {
     let (n, off) = { let g = f.lock(); let FileKind::Node(n) = &g.kind else { return }; (n.clone(), off.unwrap_or(g.offset)) };
+    crate::fs::diskroot::bring(&n);
     let o = match &n.inner.lock().kind { Kind::Shm(o) => o.clone(), _ => return };
     let (mut at, end) = (off / 4096, off.saturating_add(len.min(PIECE)).div_ceil(4096));
     while let Some(i) = o.missing(at, end) {
@@ -1302,6 +1305,7 @@ fn pty_ioctl(tf: &mut TrapFrame, i: u16, master: bool, req: u32, arg: u64) -> i6
 fn sys_getdents(fd: u64, buf: u64, len: u64, is64: bool) -> i64 {
     let f = match get_fd(fd) { Ok(f) => f, Err(e) => return e };
     let Some(node) = file::node_of(&f) else { return ENOTDIR };
+    crate::fs::diskroot::bring(&node);
     vfs::ensure_dir(&node);
     // (looking at the buffer touches each page of it)
     let out = match uslice_mut(buf, (len as u32 as usize).min(1 << 20)) { Ok(s) => s, Err(e) => return e };
@@ -1387,7 +1391,7 @@ fn sys_getcwd(buf: u64, size: u64) -> i64 {
     match put_bytes(buf, &v) { Ok(()) => v.len() as i64, Err(e) => e }
 }
 
-fn sys_chdir(p: u64) -> i64 { match upath_at(AT_FDCWD, p, true) { Ok(at) => set_cwd(at), Err(e) => e } }
+fn sys_chdir(p: u64) -> i64 { match vfs::patient(|| upath_at(AT_FDCWD, p, true)) { Ok(at) => set_cwd(at), Err(e) => e } }
 
 fn sys_fchdir(fd: u64) -> i64 { match get_fd_path(fd).and_then(|f| at_fd(&f)) { Ok(at) => set_cwd(at), Err(e) => e } }
 
@@ -1469,7 +1473,7 @@ fn sys_readlinkat(dirfd: i64, p: u64, buf: u64, len: u64) -> i64 {
     let empty = matches!(ustr(p), Ok(s) if s.is_empty());
     let n = if empty {
         match get_fd_path(dirfd as u64) { Ok(f) => match &f.lock().kind { FileKind::Node(n) => n.clone(), _ => return ENOENT }, Err(e) => return e }
-    } else { match upath_at(dirfd, p, false).and_then(|a| a.node()) { Ok(n) => n, Err(e) => return e } };
+    } else { match vfs::patient(|| upath_at(dirfd, p, false)).and_then(|a| a.node()) { Ok(n) => n, Err(e) => return e } };
     let t = match &n.inner.lock().kind { Kind::Symlink(t) => t.clone(), _ => return if empty { ENOENT } else { EINVAL } };
     // only links of /proc/PID can be empty: not for the caller, or a task of the
     // kernel, which runs no file
@@ -1708,7 +1712,7 @@ fn sys_faccessat(dirfd: i64, p: u64, mode: u32, flags: u64) -> i64 {
         vfs::access_as(n, uid, gid, want, over)
     };
     let s = match ustr(p) { Ok(s) if s.is_empty() => return ENOENT, Ok(s) => s, Err(e) => return e };
-    let at = match super::path::resolve_by(dirfd, &s, flags & AT_SYMLINK_NOFOLLOW == 0, &|n| may(n, 1)) { Ok(x) => x, Err(e) => return e };
+    let at = match vfs::patient(|| super::path::resolve_by(dirfd, &s, flags & AT_SYMLINK_NOFOLLOW == 0, &|n| may(n, 1))) { Ok(x) => x, Err(e) => return e };
     if at.file.is_some() { return 0; }
     let n = match at.node() { Ok(n) => n, Err(e) => return e };
     if mode == 0 { return 0; }
