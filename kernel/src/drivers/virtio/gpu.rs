@@ -252,7 +252,12 @@ extern "C" fn flusher(f: usize) {
 pub fn export_symbols() {
     crate::kmod::export("freetnu_gfx_virtio", release as *const () as u64);
     crate::kmod::export("freetnu_gfx_flusher", flusher as *const () as u64);
+    // (what its buffers cost, and whom)
+    crate::kmod::export("freetnu_gfx_program", crate::compat::payers::program as *const () as u64);
+    crate::kmod::export("freetnu_gfx_charge", charge as *const () as u64);
 }
+
+extern "C" fn charge(program: u64, n: i64) -> core::ffi::c_int { crate::compat::payers::charge(program, n) as core::ffi::c_int }
 
 /// The driver has failed, or nothing will run any more: the device without
 /// it, showing what the console draws on. A reset gives a virtio-vga that

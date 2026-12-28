@@ -13,6 +13,8 @@
  *   silent   it takes commands and never answers
  *   noirq    it answers and does not say so
  *   late     fenced commands are answered after two seconds
+ *   slow     ... after eight, all others at once: a host with much to draw
+ *   lost     one picture is never answered, and nothing else is wrong
  *   error    every command failed
  *   nomem    ... for want of memory
  *   type     answers of an unknown type
@@ -56,9 +58,9 @@
 #define TYPE_VGPU_TEST "virtio-gpu-test-device"
 OBJECT_DECLARE_SIMPLE_TYPE(VgpuTest, VGPU_TEST)
 
-enum { F_NONE, F_SILENT, F_NOIRQ, F_LATE, F_ERROR, F_NOMEM, F_TYPE, F_SHORT, F_LONG, F_FENCE, F_ID, F_TWICE, F_INDEX, F_BROKEN,
+enum { F_NONE, F_SILENT, F_NOIRQ, F_LATE, F_SLOW, F_LOST, F_ERROR, F_NOMEM, F_TYPE, F_SHORT, F_LONG, F_FENCE, F_ID, F_TWICE, F_INDEX, F_BROKEN,
        F_CONFIG, F_DISPLAY, F_EDID, F_CAPSET, F_STORM };
-static const char *const names[] = { "none", "silent", "noirq", "late", "error", "nomem", "type", "short", "long", "fence", "id", "twice",
+static const char *const names[] = { "none", "silent", "noirq", "late", "slow", "lost", "error", "nomem", "type", "short", "long", "fence", "id", "twice",
        "index", "broken", "config", "display", "edid", "capset", "storm" };
 
 #define CONTEXTS 65536
@@ -127,10 +129,18 @@ static bool nonsense(VgpuTest *t, struct virtio_gpu_ctrl_command *cmd)
 
     switch (t->fault) {
     case F_SILENT: cmd->finished = true; return true;
-    case F_LATE:
+    case F_LATE: case F_SLOW:
         if (!(cmd->cmd_hdr.flags & VIRTIO_GPU_FLAG_FENCE)) { return false; }
-        if (!timer_pending(t->timer)) { timer_mod(t->timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 2000); }
+        if (!timer_pending(t->timer)) { timer_mod(t->timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + (t->fault == F_SLOW ? 8000 : 2000)); }
         return true;
+    case F_LOST: {
+        struct virtio_gpu_resource_flush q;
+        /* (FreeTNU's simple driver, which has the device first, has number 1) */
+        if (type != VIRTIO_GPU_CMD_RESOURCE_FLUSH || iov_to_buf(cmd->elem.out_sg, cmd->elem.out_num, 0, &q, sizeof q) != sizeof q || q.resource_id == 1) { return false; }
+        t->fault = F_NONE;
+        cmd->finished = true;
+        return true;
+    }
     case F_BROKEN: cmd->finished = true; virtio_error(vdev, "vgpu: broken on request"); return true;
     case F_NOIRQ: tell = false; break;
     case F_ERROR: r.type = VIRTIO_GPU_RESP_ERR_UNSPEC; break;

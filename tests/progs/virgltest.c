@@ -6,11 +6,16 @@
  *
  *   virgltest           all checks
  *   virgltest limits    one program cannot take all memory
+ *   virgltest long      commands that take longer than the driver waits for a
+ *                       silent host disturb nobody (the test makes the host slow)
+ *   virgltest dead      waits until the display is given up, with buffers: their
+ *                       memory comes back, and there are no new ones
  *   virgltest hold N    a picture, a pointer and a context for N seconds;
  *                       says what became of them (a host that is reset);
  *                       `hold N 3d`: the pointer's picture is one the host's
  *                       3D has, as a desktop with OpenGL makes it
- *   virgltest wait      waits for the next change of the screen's size
+ *   virgltest wait      waits for the next change of the screen's size and
+ *                       shows a picture of the new one
  *
  * Exit status 0 and "virgltest: all N checks passed" when everything holds. */
 #define _GNU_SOURCE
@@ -252,10 +257,11 @@ static int submit(int f, void *cmd, uint32_t size, uint32_t *bos, uint32_t n, ui
 }
 static int ready(int f, int ms) { struct pollfd q = { f, POLLIN, 0 }; return poll(&q, 1, ms) == 1 && (q.revents & POLLIN); }
 
+static uint8_t caps[65536];
+static struct drm_virtgpu_get_caps best(void) { return (struct drm_virtgpu_get_caps){ .cap_set_id = capsets & 4 ? 2 : 1, .cap_set_ver = capsets & 4 ? 2 : 1, .addr = (uintptr_t)caps, .size = sizeof caps }; }
 static void commands(void)
 {
-    static uint8_t caps[65536];
-    struct drm_virtgpu_get_caps g = { .cap_set_id = capsets & 4 ? 2 : 1, .cap_set_ver = capsets & 4 ? 2 : 1, .addr = (uintptr_t)caps, .size = sizeof caps };
+    struct drm_virtgpu_get_caps g = best();
     check(x(DRM_IOCTL_VIRTGPU_GET_CAPS, &g) == 0, "what the host's 3D can do");
     int any = 0; for (unsigned i = 0; i < sizeof caps; i++) any |= caps[i];
     check(any, "it can do something");
@@ -345,18 +351,26 @@ static void commands(void)
 /* ---- memory ---- */
 static void limits(void)
 {
+    enum { CARDS = 4 };
     long pages = sysconf(_SC_PHYS_PAGES), mib = pages / 256, got = 0;
-    uint32_t h[8192]; int n = 0;
-    while (n < 8192) { struct drm_mode_create_dumb c = { .width = 1024, .height = 1024, .bpp = 32 }; if (x(DRM_IOCTL_MODE_CREATE_DUMB, &c)) break; h[n++] = c.handle; got += 4; }
-    printf("%ld MiB of %ld as pictures, then: %s\n", got, mib, strerror(errno));
+    uint32_t h[8192]; int n = 0, full = 0, card[CARDS] = { fd };
+    /* (what it may have is no more for one that opens the card often) */
+    for (int i = 1; i < CARDS; i++) check((card[i] = open("/dev/dri/card0", O_RDWR | O_CLOEXEC)) >= 0, "the card once more");
+    while (n < 8192 && full < CARDS) { struct drm_mode_create_dumb c = { .width = 1024, .height = 1024, .bpp = 32 }; if (xi(card[full], DRM_IOCTL_MODE_CREATE_DUMB, &c)) { full++; continue; } h[n++] = full << 24 | c.handle; got += 4; }
+    printf("%ld MiB of %ld as pictures through %d descriptors, then: %s\n", got, mib, CARDS, strerror(errno));
     check(errno == ENOMEM || errno == ENOSPC, "then it is refused");
-    check(got <= mib * 5 / 8, "at most about half of the memory");
+    check(got >= mib / 4 && got <= mib * 5 / 8, "at most about half of the memory");
     /* the machine still has some for others */
     pid_t p = fork();
     if (!p) { char *m = malloc(64 << 20); if (m) memset(m, 1, 64 << 20); _exit(m ? 0 : 1); }
     int st = -1; waitpid(p, &st, 0);
     check(st == 0, "another program gets 64 MiB");
-    for (int i = 0; i < n; i++) drop(h[i]);
+    p = fork();
+    if (!p) { fd = open("/dev/dri/card0", O_RDWR); int k = 0; struct drm_mode_create_dumb c = { .width = 1024, .height = 1024, .bpp = 32 }; while (k < 8 && !x(DRM_IOCTL_MODE_CREATE_DUMB, &c)) k++; _exit(k == 8 ? 0 : 1); }
+    st = -1; waitpid(p, &st, 0);
+    check(st == 0, "and 32 MiB of pictures");
+    for (int i = 0; i < n; i++) { struct drm_gem_close c = { .handle = h[i] & 0xffffff }; xi(card[h[i] >> 24], DRM_IOCTL_GEM_CLOSE, &c); }
+    for (int i = 1; i < CARDS; i++) close(card[i]);
     struct drm_mode_create_dumb c = { .width = 1024, .height = 1024, .bpp = 32 };
     int again = 0; while (again < 10 && x(DRM_IOCTL_MODE_CREATE_DUMB, &c)) { usleep(100000); again++; }
     check(again < 10, "given back, there is room again");
@@ -367,6 +381,84 @@ static void limits(void)
     sleep(1);
     for (n = 0; n < 32; n++) if (x(DRM_IOCTL_MODE_CREATE_DUMB, &c)) break;
     check(n == 32, "what it had is free");
+}
+
+/* a command and its fence, the seconds it took to be sent in `t` */
+static int fenced(int f, double *t)
+{
+    uint32_t nop[16] = { 0 };
+    int out = -1; double from = now();
+    int r = submit(f, nop, sizeof nop, NULL, 0, VIRTGPU_EXECBUF_FENCE_FD_OUT, &out);
+    if (t && now() - from > *t) *t = now() - from;
+    return r ? -1 : out;
+}
+
+static void long_work(void)
+{
+    struct screen s = screen();
+    struct pic a = picture(s.mode.hdisplay, s.mode.vdisplay);
+    if (failed || !check(has3d, "a host with 3D")) return;
+    check(show(&s, &a) == 0, "the picture on the screen");
+    int r = open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC), f = -1;
+    printf("holding\n"); fflush(stdout);
+    for (double end = now() + 30; now() < end; usleep(100000)) { f = fenced(r, NULL); if (f < 0 || !ready(f, 500)) break; close(f); f = -1; }
+    if (!check(f >= 0, "a command that takes long")) return;
+    /* nothing else is asked of the host meanwhile */
+    sleep(5);
+    uint32_t nop[16] = { 0 };
+    check(submit(r, nop, sizeof nop, NULL, 0, 0, NULL) == 0, "nobody lost a context for it");
+    check(ready(f, 10000), "it is done in the end");
+    close(f);
+    /* one that sends more of them than the host has room for */
+    pid_t p = fork();
+    if (!p) {
+        int o = open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC), last = -1;
+        for (int i = 0; i < 300; i++) { if (last >= 0) close(last); if ((last = fenced(o, NULL)) < 0) _exit(1); }
+        _exit(ready(last, 20000) ? 0 : 2);
+    }
+    sleep(1);
+    double worst = 0; int bad = 0, n = 0;
+    for (double end = now() + 5; now() < end; n++, usleep(20000)) {
+        double t = now();
+        bad += flip(&s, &a) != 0 || submit(r, nop, sizeof nop, NULL, 0, 0, NULL) != 0;
+        if (now() - t > worst) worst = now() - t;
+    }
+    printf("%d pictures beside it, the longest took %.2f s\n", n, worst);
+    check(!bad && worst < 1, "the screen and other programs go on");
+    worst = 0; f = fenced(r, &worst);
+    check(f >= 0 && worst < 1, "there is room for the long work of others");
+    int st = -1; waitpid(p, &st, 0);
+    check(st == 0, "all 300 are done in the end");
+    check(f >= 0 && ready(f, 20000), "and the other one");
+    close(f); close(r);
+}
+
+static long mem_free(void)
+{
+    char l[128]; long kib = 0; FILE *f = fopen("/proc/meminfo", "r");
+    while (f && fgets(l, sizeof l, f)) if (sscanf(l, "MemFree: %ld", &kib) == 1) break;
+    if (f) fclose(f);
+    return kib / 1024;
+}
+static void dead(void)
+{
+    struct drm_mode_create_dumb c;
+    uint32_t h[64]; int n = 0, r = 0;
+    for (; n < 64; n++) { c = (struct drm_mode_create_dumb){ .width = 1024, .height = 1024, .bpp = 32 }; if (!check(x(DRM_IOCTL_MODE_CREATE_DUMB, &c) == 0, "a buffer")) return; h[n] = c.handle; }
+    printf("holding\n"); fflush(stdout);
+    for (double end = now() + 90; now() < end; usleep(300000)) {
+        c = (struct drm_mode_create_dumb){ .width = 64, .height = 64, .bpp = 32 };
+        if ((r = x(DRM_IOCTL_MODE_CREATE_DUMB, &c))) break;
+        drop(c.handle);
+    }
+    check(r && errno == EIO, "a display that was given up has no new buffers");
+    long before = mem_free();
+    for (int i = 0; i < n; i++) drop(h[i]);
+    sleep(2);
+    long after = mem_free();
+    printf("%ld MiB free, then %ld\n", before, after);
+    /* (of 256; the kernel keeps 32 for the next that needs large pieces) */
+    check(after - before > 200, "the memory of closed ones comes back");
 }
 
 /* 64x64 of one colour in a buffer of the 3D */
@@ -396,8 +488,10 @@ static void hold(int seconds, int in3d)
     int r = has3d ? open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC) : -1, lost = 0;
     if (has3d) check(submit(r, nop, sizeof nop, NULL, 0, 0, NULL) == 0, "a context");
     printf("holding\n"); fflush(stdout);
-    int flips = 0, bad = 0;
+    int flips = 0, bad = 0, asked = 0;
     for (double end = now() + seconds; now() < end;) {
+        /* (a host that fails now is asked again by the next program) */
+        if (has3d && !asked && now() > end - seconds / 2.0) { struct drm_virtgpu_get_caps g = best(); x(DRM_IOCTL_VIRTGPU_GET_CAPS, &g); asked = 1; }
         if (flip(&s, &a)) bad++; else flips++;
         if (has3d && !lost && submit(r, nop, sizeof nop, NULL, 0, 0, NULL)) { lost = errno; printf("the context is gone: %s\n", strerror(lost)); fflush(stdout); }
         usleep(50000);
@@ -414,7 +508,14 @@ static void wait_size(void)
     printf("screen: %dx%d, waiting\n", w, h); fflush(stdout);
     for (double end = now() + 30; now() < end; usleep(100000)) {
         s = screen();
-        if (s.crtc && (s.mode.hdisplay != w || s.mode.vdisplay != h)) { printf("screen: %dx%d now\n", s.mode.hdisplay, s.mode.vdisplay); check(1, ""); return; }
+        if (s.crtc && (s.mode.hdisplay != w || s.mode.vdisplay != h)) {
+            printf("screen: %dx%d now\n", s.mode.hdisplay, s.mode.vdisplay); fflush(stdout);
+            struct pic a = picture(s.mode.hdisplay, s.mode.vdisplay);
+            fill(&a, 0x008080);
+            check(show(&s, &a) == 0, "a picture of that size");
+            sleep(3);
+            return;
+        }
     }
     check(0, "the size of the screen changes");
 }
@@ -436,6 +537,8 @@ int main(int argc, char **argv)
     no(DRM_IOCTL_VIRTGPU_GETPARAM, &g, EFAULT, "a bad address for one");
     check((access("/dev/dri/renderD128", F_OK) == 0) == (has3d == 1), "a render node exists only with 3D");
     if (!strcmp(what, "limits")) limits();
+    else if (!strcmp(what, "long")) long_work();
+    else if (!strcmp(what, "dead")) dead();
     else if (!strcmp(what, "hold")) hold(argc > 2 ? atoi(argv[2]) : 10, argc > 3);
     else if (!strcmp(what, "wait")) wait_size();
     /* (`buffers` asks for things after which a host takes nothing more from this context) */
