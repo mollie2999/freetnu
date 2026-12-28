@@ -746,7 +746,7 @@ static void swapped(const char *dir, const char *name, const char *to) {
     YES(rename(a, b)); YES(symlink(to, a));
 }
 #define W D "/w"
-static int confined;
+static int confined, with_ro;
 static void user_names(void) {
     char b[128], c[128]; struct stat st; struct statfs sf; int d, f, g; void *m;
     prctl(PR_SET_DUMPABLE, 1);
@@ -798,12 +798,14 @@ static void user_names(void) {
     NO(mprotect(m, 4096, PROT_READ | PROT_EXEC), EACCES);
     IS(!fstatfs(f, &sf) && sf.f_flags & 8);
     munmap(m, 4096); close(f);
-    YES(f = open(D "/r/f", O_RDONLY));
-    swapped(W "/r", "f", W "/other");
-    NO(fchmod(f, 0600), EROFS);
-    sprintf(b, "/proc/self/fd/%d", f);
-    NO(open(b, O_RDWR), EROFS);
-    close(f);
+    if (with_ro) {
+        YES(f = open(D "/r/f", O_RDONLY));
+        swapped(W "/r", "f", W "/other");
+        NO(fchmod(f, 0600), EROFS);
+        sprintf(b, "/proc/self/fd/%d", f);
+        NO(open(b, O_RDWR), EROFS);
+        close(f);
+    }
     // a working directory is the directory and not its name
     NO(open(D "/c/pub/f", O_RDONLY), EACCES);
     YES(mkdir(W "/a", 0755)); put(W "/a/own", "own", 0644);
@@ -895,8 +897,10 @@ static void names_in(void (*f)(void)) {
     for (int i = 0; i < 11; i++) { sprintf(b, D "%s", dirs[i]); mkdir(b, 0755); }
     YES(mount("none", D "/m", "tmpfs", MS_NODEV | MS_NOSUID, "mode=755"));
     YES(mount("none", D "/x", "tmpfs", MS_NODEV | MS_NOEXEC, "mode=755"));
-    YES(mount(W "/r", D "/r", 0, MS_BIND, 0));
-    YES(mount(0, D "/r", 0, MS_REMOUNT | MS_BIND | MS_RDONLY, 0));
+    if (with_ro) {
+        YES(mount(W "/r", D "/r", 0, MS_BIND, 0));
+        YES(mount(0, D "/r", 0, MS_REMOUNT | MS_BIND | MS_RDONLY, 0));
+    }
     mkdir(D "/m/d", 0755); mkdir(D "/x/d", 0755);
     YES(mknod(D "/m/d/zero", S_IFCHR | 0666, 0x105)); chmod(D "/m/d/zero", 0666);
     copy(D "/m/d/su", 04755); copy(D "/x/d/prog", 0755);
@@ -926,12 +930,15 @@ static void names_in(void (*f)(void)) {
     NO(umount(D "/m"), EBUSY);
     chdir("/");
     close(s);
-    YES(umount(D "/m")); YES(umount(D "/x")); YES(umount(D "/r"));
+    YES(umount(D "/m")); YES(umount(D "/x")); if (with_ro) YES(umount(D "/r"));
     system("rm -rf " D);
 }
 static void names_apart(void) { if (unshare(CLONE_NEWNS)) exit(1); names_in(user_names_apart); }
 static void names(void) {
-    names_in(user_names);
+    // (without and with a read-only bind mount: one of those anywhere can make
+    // the kernel look at paths more closely, which hides what is wrong else)
+    for (with_ro = 0; with_ro < 2; with_ro++) names_in(user_names);
+    with_ro = 1;
     // and in a mount namespace, where another walk finds the way
     as(0, names_apart);
 }
