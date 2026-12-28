@@ -34,6 +34,8 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
+mod grow;
+
 pub type R<T> = Result<T, &'static str>;
 
 pub const ROOT_INO: u32 = 2;

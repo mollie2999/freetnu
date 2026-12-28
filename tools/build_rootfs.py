@@ -564,6 +564,7 @@ def main():
     for n in ["ping", "ping6", "netstat", "host", "nslookup", "nc", "httpget"]: hardlink(f"{STAGE}/sbin/netutils", f"{STAGE}/bin/{n}")
     install("tpkg", f"{STAGE}/usr/bin/tpkg")
     install("tnusnap", f"{STAGE}/usr/sbin/tnusnap")
+    install("tnudisk", f"{STAGE}/usr/sbin/tnudisk")
     install("wifi", f"{STAGE}/usr/bin/wifi")
     install("bluetooth", f"{STAGE}/usr/bin/bluetooth")
     install("rfkill", f"{STAGE}/usr/sbin/rfkill")

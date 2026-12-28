@@ -22,11 +22,12 @@ use engine::{Out, Report};
 tnu::entry!(main);
 
 const USAGE: &str = "Usage: sysinstall                              text menus
-       sysinstall --list [--tsv]               the disks and what is on them
+       sysinstall --list [--tsv [--places]]    the disks and what is on them
        sysinstall --config FILE [--check] [--progress]
 
   --config FILE   install with the settings in FILE (key=value lines, see
                   docs/install.md); FILE must belong to root, mode 600
+  --places        also the places beside another system: free space, partitions
   --check         only check FILE: nothing is written, FILE is kept
   --progress      `@progress PERCENT MESSAGE` lines for other programs
 
@@ -43,12 +44,13 @@ fn main() -> i32 {
     let args: Vec<String> = tnu::env::args().into_iter().skip(1).collect();
     if args.iter().any(|a| a == "-h" || a == "--help") { print!("{}", USAGE); return 0; }
     if args.iter().any(|a| a == "--auto") { return auto(&args); }
-    let (mut list, mut tsv, mut check, mut progress, mut file) = (false, false, false, false, None);
+    let (mut list, mut tsv, mut places, mut check, mut progress, mut file) = (false, false, false, false, false, None);
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--list" => list = true,
             "--tsv" => tsv = true,
+            "--places" => places = true,
             "--check" => check = true,
             "--progress" => progress = true,
             "--config" => match it.next() { Some(f) => file = Some(f.clone()), None => return usage("--config needs a file") },
@@ -56,9 +58,10 @@ fn main() -> i32 {
         }
     }
     if list && (file.is_some() || check || progress) { return usage("--list goes with --tsv only"); }
+    if places && !tsv { return usage("--places goes with --list --tsv"); }
     if tsv && !list || file.is_none() && (check || progress) { return usage("--check and --progress go with --config, --tsv with --list"); }
     if sys::geteuid() != 0 { eprintln!("sysinstall: must be run as root (try: sudo sysinstall)"); return 1; }
-    if list { disks::list(tsv, setup::State::current().profile == "desktop"); return 0; }
+    if list { disks::list(tsv, setup::State::current().profile == "desktop", places); return 0; }
     if let Some(f) = file { return from_file(&f, check, progress); }
     if !tnu::io::is_tty(0) || !tnu::io::is_tty(1) { return usage("the menus need a terminal"); }
     ui::run()

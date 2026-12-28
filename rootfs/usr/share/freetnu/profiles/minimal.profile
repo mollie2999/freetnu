@@ -4,8 +4,9 @@ description=Text console, package manager, Wi-Fi and the installer; everything e
 variant_id=minimal
 variant=Minimal
 # curl gives tpkg its HTTPS transport; the firmware packages let Wi-Fi
-# and Ethernet cards work out of the box
-packages=curl ca-certificates-bundle ncurses-terminfo-base iwx-firmware wifi-firmware bsd-firmware
+# and Ethernet cards work out of the box. The file system tools make room on
+# a disk that has another system on it
+packages=curl ca-certificates-bundle ncurses-terminfo-base iwx-firmware wifi-firmware bsd-firmware e2fsprogs e2fsprogs-extra ntfs-3g-progs
 sysctl=kernel.profile=balanced
 order=30
 size=95

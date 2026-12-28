@@ -37,12 +37,15 @@ fn live(p: &str) -> String { fs::read_to_string(p).unwrap_or_default() }
 fn lines<'a>(v: impl Iterator<Item = &'a str>) -> String { v.map(|l| format!("{}\n", l)).collect() }
 
 /// Build the overlay in `root`; returns the fingerprint of the new SSH host key.
-pub fn build(c: &Config, t: &Target, root: &str, config_file: Option<&str>) -> Result<Option<String>, String> {
+/// `parts`: how /etc/fstab names the root and the EFI partition. `local`: the
+/// clock of the computer shows local time, because Windows is there too.
+pub fn build(c: &Config, t: &Target, root: &str, config_file: Option<&str>, parts: (&str, &str), local: bool) -> Result<Option<String>, String> {
     if fs::exists(root) { fs::remove_all(root).map_err(|e| format!("{}: {}", root, sys::strerror(e)))?; }
     let mut o = Out { root, gone: Vec::new() };
     o.dir("", 0o755)?;
     o.dir("/etc/bootd", 0o755)?;
-    base(c, &mut o)?;
+    base(c, &mut o, parts)?;
+    if local { o.put("/etc/adjtime", "0.0 0 0.0\n0\nLOCAL\n", 0o644)?; }
     accounts(c, &o)?;
     language(c, &o)?;
     network(c, &mut o)?;
@@ -54,10 +57,12 @@ pub fn build(c: &Config, t: &Target, root: &str, config_file: Option<&str>) -> R
     Ok(key)
 }
 
-fn base(c: &Config, o: &mut Out) -> Result<(), String> {
+fn base(c: &Config, o: &mut Out, (root, esp): (&str, &str)) -> Result<(), String> {
     o.put("/etc/hostname", &format!("{}\n", c.hostname), 0o644)?;
     tnu::time::set_zone(o.root, &c.timezone).map_err(|e| format!("time zone {}: {}", c.timezone, sys::strerror(e)))?;
-    o.put("/etc/fstab", "# / is an ext4 filesystem on the FreeTNU partition (mounted by the kernel\n# from root= on the boot command line; changes are committed every few seconds).\n# <device>              <mount>  <type>\nPARTLABEL=FreeTNU       /        ext3    defaults  0 1\nPARTLABEL=ESP           /boot/efi vfat   noauto    0 2\n", 0o644)?;
+    o.dir("/boot", 0o755)?;
+    o.dir("/boot/efi", 0o755)?;
+    o.put("/etc/fstab", &format!("# / is an ext4 filesystem on the FreeTNU partition (mounted by the kernel\n# from root= on the boot command line; changes are committed every few seconds).\n# <device>  <mount>  <type>\n{}  /  ext4  defaults  0 1\n{}  /boot/efi  vfat  noauto  0 2\n", root, esp), 0o644)?;
     for p in tnu::setup::INSTALLED_FORMS {
         let f = format!("/{}", p);
         let t = live(&f);

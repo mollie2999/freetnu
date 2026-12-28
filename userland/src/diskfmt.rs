@@ -276,8 +276,13 @@ fn layout(f: &mut Fat, items: &mut Vec<(String, FatNode)>, me: u32, parent: u32)
 /// The boot sector goes last, after a flush: until every file is there, no
 /// firmware takes the partition for something to boot from.
 pub fn write_fat32(fd: i32, part_off: u64, part_lba: u64, sectors: u64, ss: u64, label: &str, mut root: FatNode, now: u64) -> Result<(), String> {
-    let spc = (4096 / ss).max(1);
+    // clusters as everywhere: small ones on a small partition (FAT32 needs
+    // 65525 of them), large ones where the table would get long
+    let bytes = sectors * ss;
+    let cluster = match bytes >> 20 { 0..=259 => 512, 260..=8191 => 4096, 8192..=16383 => 8192, 16384..=32767 => 16384, _ => 32768 };
+    let spc = (cluster / ss).max(1);
     let reserved: u64 = 32;
+    if sectors < 65600 * spc || bytes > 2 << 40 { return Err(String::from("FAT32 needs 33 MiB at least, and holds 2 TiB at the most")); }
     let mut fatsz: u64 = 1;
     let mut clusters = 0;
     for _ in 0..8 {

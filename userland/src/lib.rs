@@ -32,6 +32,9 @@ pub mod bootd;
 pub mod setup;
 pub mod regex;
 pub mod posix;
+pub mod parts;
+pub mod disks;
+pub mod systems;
 pub mod roff;
 pub mod man;
 /// Firewall rule syntax, shared with the kernel's packet filter.

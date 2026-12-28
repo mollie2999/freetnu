@@ -1079,6 +1079,13 @@ fn sys_ioctl(tf: &mut TrapFrame, fd: u64, req: u32, arg: u64) -> i64 {
             if let Some(c) = files.lock().cloexec.get_mut(fd as usize) { *c = req == 0x5451; }
             return 0;
         }
+        0x4008_6610 => { // EXT4_IOC_RESIZE_FS: the file system this file is on
+            if !is_root() { return EPERM; }
+            let to = match get::<u64>(arg) { Ok(v) => v, Err(e) => return e };
+            let Some(n) = file::node_of(&f) else { return ENOTTY };
+            let vol = n.inner.lock().vol;
+            return crate::fs::diskroot::grow(vol, to);
+        }
         _ => {}
     }
     let sock = if let FileKind::Socket(s) = &f.lock().kind { Some(s.clone()) } else { None };
@@ -1197,6 +1204,21 @@ fn sys_ioctl(tf: &mut TrapFrame, fd: u64, req: u32, arg: u64) -> i64 {
                 0x5309 => return crate::drivers::block::cd::eject(b), // CDROMEJECT
                 0x1261 => { crate::drivers::block::flush(b); Ok(()) } // BLKFLSBUF
                 0x125F => { if !is_root() { return -1; } return crate::drivers::block::rescan(b); } // BLKRRPART
+                0x1269 => { // BLKPG: struct { op, flags, datalen, *{ start, length, number } }
+                    if !is_root() { return -13; }
+                    let (op, data) = match get::<i32>(arg).and_then(|o| Ok((o, get::<u64>(arg + 16)?))) { Ok(v) => v, Err(e) => return e };
+                    let ([start, len], num) = match get::<[i64; 2]>(data).and_then(|r| Ok((r, get::<i32>(data + 16)?))) { Ok(v) => v, Err(e) => return e };
+                    if start < 0 || len < 0 || num <= 0 { return EINVAL; }
+                    return crate::drivers::block::partition(b, op, num as u32, start as u64, len as u64);
+                }
+                0x4010_4601 => { // FreeTNU: an empty ext4 file system with this name (16 bytes)
+                    if !is_root() { return EPERM; }
+                    let name = match get::<[u8; 16]>(arg) { Ok(v) => v, Err(e) => return e };
+                    if crate::drivers::block::read_only(b) { return -30; }
+                    if crate::drivers::block::claimed(b) { return -16; }
+                    let name = String::from_utf8_lossy(&name[..name.iter().position(|&c| c == 0).unwrap_or(16)]).into_owned();
+                    return match crate::fs::ext2::mkfs(b, &name) { Ok(()) => 0, Err(e) => { crate::klog!("{}: mkfs: {}", crate::drivers::block::name(b), e); if e.contains("smaller") { -28 } else { -5 } } };
+                }
                 _ => return ENOTTY,
             };
             match r { Ok(()) => 0, Err(e) => e }

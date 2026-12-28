@@ -5,7 +5,7 @@ use tnu::prelude::*;
 use tnu::setup::{self, Kind, Pkgs, State};
 use tnu::tui::{Check, Tui};
 use tnu::{fs, net, process, sys, util};
-use crate::config::{self, Config};
+use crate::config::{self, Config, Place};
 use crate::engine::{self, Out, Report};
 use crate::system::{self, SSH};
 use crate::{disks, locale, overlay};
@@ -76,7 +76,7 @@ impl Ui {
     fn pages(&self) -> Vec<Page> {
         use Page::*;
         let mut v = vec![Welcome, Profile, Language, Keyboard, Disk];
-        if !self.c.preview() { if config::PC { v.push(Boot); } v.push(Encrypt); }
+        if !self.c.preview() { if config::PC && !self.c.beside() { v.push(Boot); } v.push(Encrypt); }
         v.extend([Network, Hostname, Zone, User, Root]);
         match self.c.profile.as_str() { "server" => v.extend([Ssh, Roles]), "desktop" => { v.push(Apps); if self.graphics_rows().len() > 1 { v.push(Graphics); } } _ => v.push(Ssh) }
         if config::has_firewall() { v.push(Firewall); }
@@ -113,7 +113,7 @@ impl Ui {
             "server" => "This medium installs a server: accounts, network, remote access, the services you choose and a firewall.\n\n",
             _ => "This medium installs a small text system, a server or a desktop; what is not on the medium comes from the network.\n\n",
         };
-        let text = format!("Welcome to FreeTNU {}!\n\n{}One disk is erased: it gets a boot partition and a root partition with a journaled file system (ext4). Nothing is written before you confirm the summary at the end.", self.ver, what);
+        let text = format!("Welcome to FreeTNU {}!\n\n{}It takes a whole disk, or comes beside Windows or another system: into free space, or into room that a partition makes. Nothing is written before you confirm the summary at the end.", self.ver, what);
         match self.msg("Welcome", &text, &["Install", "Shell", "Exit"]) {
             Some(0) => Next,
             Some(1) => {
@@ -179,7 +179,7 @@ impl Ui {
         let mut items: Vec<(String, String)> = ds.iter().map(|d| (d.dev.clone(), format!("{:>7}  {} {}{}", util::human_size(d.bytes), d.kind, d.model, if d.reason.is_some() { "  (not usable)" } else { "" }))).collect();
         items.push(pair("Look again", "after a disk was connected"));
         items.push(pair("No disk", "preview: write the configuration to /mnt/target only"));
-        let text = if ds.is_empty() { "No disk was found. FreeTNU can be installed on NVMe, SATA (AHCI), eMMC, SD, USB and VirtIO disks. If the disk of this computer is missing, set the SATA mode to AHCI in the firmware setup and switch off RAID, Intel RST and VMD." } else { "Disk to install on. Everything on it will be erased." };
+        let text = if ds.is_empty() { "No disk was found. FreeTNU can be installed on NVMe, SATA (AHCI), eMMC, SD, USB and VirtIO disks. If the disk of this computer is missing, set the SATA mode to AHCI in the firmware setup and switch off RAID, Intel RST and VMD." } else { "Disk to install on. What happens to the things on it is the next question." };
         // the first one that can be used, or the one that was chosen before
         let cur = if self.c.preview() { ds.len() + 1 } else { ds.iter().position(|d| d.dev == self.c.disk).or_else(|| ds.iter().position(|d| d.reason.is_none())).unwrap_or(0) };
         let Some(i) = self.t.menu("Disk", text, &items, cur) else { return Back };
@@ -195,14 +195,72 @@ impl Ui {
             }
             return Stay;
         }
+        self.c.disk = d.dev.clone();
+        // something that could stay?
+        if let Some(go) = self.place(d) { return go; }
+        self.c.place = Place::Disk;
         let on = if d.parts.is_empty() { String::from("Nothing was recognized on this disk; it seems to be empty.") } else {
             let more = d.parts.len().saturating_sub(8);
             format!("This is on it now:\n\n{}{}", d.parts.iter().take(8).map(|p| format!("  {}", p)).collect::<Vec<_>>().join("\n"), if more > 0 { format!("\n  and {} more", more) } else { String::new() })
         };
         let text = format!("{}  {}  {} {}{}\n\n{}\n\nAll of it will be lost when the installation starts. Use this disk?", d.dev, util::human_size(d.bytes), d.kind, d.model, if d.serial == "-" { String::new() } else { format!("\nSerial number {}", d.serial) }, on);
         if self.msg("Disk", &text, &["Use this disk", "Back"]) != Some(0) { return Stay; }
-        self.c.disk = d.dev.clone();
         Next
+    }
+
+    /// Beside what is on the disk, if that is possible; None: the whole disk.
+    fn place(&mut self, d: &disks::Disk) -> Option<Go> {
+        let x = tnu::disks::find(&d.dev).ok()?;
+        let Ok(Some(t)) = &x.table else { return None };
+        if x.parts.is_empty() { return None; }
+        if t.kind != tnu::parts::Kind::Gpt { return (self.msg("Disk", &format!("{} has an old partition table (MBR). FreeTNU can only take the whole disk: what is on it would be lost.", d.dev), &["Go on", "Back"]) != Some(0)).then_some(Stay); }
+        let need = engine::needed();
+        let mib = 1u64 << 20;
+        let free: Vec<(u64, u64)> = t.free().into_iter().map(|(a, n, _)| (a * d.ss, n * d.ss)).filter(|f| f.1 >= need).collect();
+        let mut items: Vec<(String, String)> = free.iter().map(|f| (format!("Use free space ({})", util::human_size(f.1)), String::from("everything on the disk stays"))).collect();
+        items.push(pair("Make room", "a partition gets smaller, what is on it stays"));
+        items.push(pair("Replace a partition", "what is on that partition is lost"));
+        items.push(pair("Use the whole disk", "EVERYTHING on it is lost"));
+        let on = x.parts.iter().take(8).map(|p| format!("  {} {} {} {}", p.dev.trim_start_matches("/dev/"), util::human_size(p.bytes), p.fs, if p.name.is_empty() { p.what } else { &p.name })).collect::<Vec<_>>().join("\n");
+        let cur = match &self.c.place { Place::Free(Some(m)) => free.iter().position(|f| f.0 / mib == *m).unwrap_or(0), Place::Shrink(..) => free.len(), Place::Part(_) => free.len() + 1, _ => 0 };
+        self.t.background(FOOT);
+        let Some(i) = self.t.menu("Where on the disk", &format!("{}  {} {}, with:\n{}", d.dev, util::human_size(d.bytes), d.model, on), &items, cur) else { return Some(Stay) };
+        if i == free.len() + 2 { return None; }
+        if let Some(f) = free.get(i) { self.c.place = Place::Free(Some(f.0 / mib)); return Some(Next); }
+        // the EFI partition and the small ones of the firmware are not worth a question
+        let (cut, big): (bool, Vec<&tnu::disks::Part>) = (i == free.len(), x.parts.iter().filter(|p| p.bytes >= need && !p.what.starts_with("EFI")).collect());
+        if big.is_empty() { self.say("Disk", &format!("No partition is large enough: FreeTNU needs {}.", util::human_size(need))); return Some(Stay); }
+        let items: Vec<(String, String)> = big.iter().map(|p| (p.dev.clone(), format!("{:>6} {:<8} {}", util::human_size(p.bytes), p.fs, if p.name.is_empty() { p.what } else { &p.name }))).collect();
+        self.t.background(FOOT);
+        let k = self.t.menu(if cut { "Make room" } else { "Replace a partition" }, if cut { "Which partition gives some of its space?" } else { "Which partition goes? Everything on it will be lost." }, &items, 0);
+        let Some(p) = k.map(|k| big[k]) else { return Some(Stay) };
+        if let Some(b) = p.busy() { self.say("Disk", &format!("{}. It cannot be changed now.", b)); return Some(Stay); }
+        if !cut { self.c.place = Place::Part(p.dev.clone()); return Some(Next); }
+        self.t.background("Looking at what is on it...");
+        let least = tnu::disks::least(p);
+        self.t.background(FOOT);
+        let most = match least { Ok(m) => p.bytes.saturating_sub(m) / mib * mib, Err(e) => { let mut e = e; if let Some(c) = e.get(..1) { let u = c.to_ascii_uppercase(); e.replace_range(..1, &u); } self.say("Make room", &format!("{}.", e.trim_end_matches('.'))); return Some(Stay); } };
+        if most < need { self.say("Make room", &format!("{} can give {}, and FreeTNU needs {}. Delete or move something first.", p.dev, util::human_size(most), util::human_size(need))); return Some(Stay); }
+        // half of what is free there, unless that is too little
+        let mut v = format!("{}G", (most / 2).max(need).div_ceil(1 << 30).min(most >> 30).max(1));
+        let mut text = format!("{} can give up to {}. How much does FreeTNU get (at least {})?", p.dev, util::human_size(most), util::human_size(need));
+        loop {
+            self.t.background(FOOT);
+            let Some(a) = self.t.input("Make room", &text, &v, false) else { return Some(Stay) };
+            v = a;
+            match tnu::disks::size(&v, most) { Ok(n) if (need..=most).contains(&n) => { self.c.place = Place::Shrink(p.dev.clone(), n); return Some(Next); } Ok(_) => text = format!("It has to be from {} to {}:", util::human_size(need), util::human_size(most)), Err(e) => text = format!("{}.", e) }
+        }
+    }
+
+    /// What happens to the disk, for the summary and the last question.
+    fn fate(&self) -> (String, String) {
+        let d = &self.c.disk;
+        match &self.c.place {
+            Place::Disk => (format!("{}, WILL BE ERASED", d), format!("{} is erased now and FreeTNU is installed on it. This cannot be undone.", d)),
+            Place::Free(_) => (format!("{}, in the free space", d), format!("FreeTNU is installed into the free space of {}. The partitions that are there stay as they are.", d)),
+            Place::Part(p) => (format!("{} WILL BE ERASED", p), format!("{} and everything on it is erased now, and FreeTNU is installed in its place. This cannot be undone. The other partitions stay as they are.", p)),
+            Place::Shrink(p, n) => (format!("{} from {}", util::human_size(*n), p), format!("{} gets {} smaller now; what is on it is moved together and stays. This can take long. Have a copy of important files, connect the charger, and do not switch the computer off.", p, util::human_size(*n))),
+        }
     }
 
     fn boot(&mut self) -> Go {
@@ -552,8 +610,8 @@ impl Ui {
         let names = |k: Kind, ids: &[String]| -> String { let v: Vec<String> = setup::items(k).into_iter().filter(|i| ids.contains(&i.id)).map(|i| i.id).collect(); if v.is_empty() { String::from("none") } else { v.join(", ") } };
         let mut v: Vec<(Option<Page>, &str, String)> = vec![
             (None, "Install now", String::new()),
-            (Some(Page::Disk), "Disk", if c.preview() { String::from("preview in /mnt/target") } else { format!("{}, WILL BE ERASED", c.disk) }),
-            (Some(if c.preview() || !config::PC { Page::Summary } else { Page::Boot }), "Boot", String::from(if c.bios { "UEFI and BIOS" } else { "UEFI" })),
+            (Some(Page::Disk), "Disk", if c.preview() { String::from("preview in /mnt/target") } else { self.fate().0 }),
+            (Some(if c.preview() || !config::PC || c.beside() { Page::Summary } else { Page::Boot }), "Boot", String::from(if c.beside() { "beside the other systems" } else if c.bios { "UEFI and BIOS" } else { "UEFI" })),
             (Some(if c.preview() { Page::Summary } else { Page::Encrypt }), "Encryption", String::from(if c.passphrase.is_empty() { "none" } else { "LUKS2, with a passphrase" })),
             (Some(Page::Profile), "System", t.want.profile.clone()),
             (Some(Page::Language), "Language", c.lang.clone()),
@@ -580,7 +638,7 @@ impl Ui {
         self.t.keys.flush();
         let Some(i) = self.t.menu("Summary", "Everything is ready. \"Install now\" asks once more; select another line to change it.", &items, 0) else { return Back };
         if let Some(p) = v[i].0 { return To(p); }
-        if !self.c.preview() && self.msg("Last question", &format!("{} is erased now and FreeTNU is installed on it. This cannot be undone.", self.c.disk), &["Back", "Erase and install"]) != Some(1) { return Stay; }
+        if !self.c.preview() && self.msg("Last question", &self.fate().1, &["Back", if matches!(self.c.place, Place::Disk | Place::Part(_)) { "Erase and install" } else { "Install" }]) != Some(1) { return Stay; }
         self.install()
     }
 
@@ -608,6 +666,8 @@ impl Ui {
     fn result(&self, d: &engine::Done) -> String {
         let c = &self.c;
         let mut s = String::from("Remove the installation medium when the computer restarts.\n");
+        if !d.others.is_empty() { s.push_str(&format!("\nThe first menu after switching on also starts: {}.\n", d.others.join(", "))); }
+        if let Some(t) = &d.start { s.push_str(&format!("\n{}.\n", t)); }
         let ip = if c.fixed_ip { c.net_addr.split('/').next().map(String::from) } else { engine::addresses().into_iter().next().map(|(_, a)| a) };
         s.push_str(&match &ip { Some(a) => format!("\nAddress      {}{}", a, if c.fixed_ip { "" } else { " now (DHCP; may change)" }), None => String::from("\nAddress      not known yet: ifconfig shows it") });
         let host = ip.unwrap_or_else(|| String::from("ADDRESS"));

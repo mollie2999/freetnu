@@ -1,4 +1,4 @@
-//! The disks of this computer, what is on them, and which of them can be erased.
+//! The disks of this computer, what is on them, and which of them can be used.
 use tnu::prelude::*;
 use tnu::{diskfmt, fs, setup, sys, util};
 
@@ -20,33 +20,6 @@ pub const MIN: u64 = 2 << 30;
 pub const MIN_DESKTOP: u64 = 8 << 30;
 /// The volume name of the ISO (tools/mkiso.sh).
 const LIVE_LABEL: &[u8] = b"FREETNU_LIVE";
-
-/// The file system at the start of a device, from its signature.
-fn signature(fd: i32) -> &'static str {
-    let at = |off: u64, n: usize| -> Vec<u8> {
-        // whole sectors: some drives have 4096 byte ones
-        let a = off & !4095;
-        let len = ((off + n as u64 - a) as usize).div_ceil(4096) * 4096;
-        diskfmt::pread(fd, a, len).map(|d| d[(off - a) as usize..(off - a) as usize + n].to_vec()).unwrap_or_default()
-    };
-    let is = |off: u64, sig: &[u8]| at(off, sig.len()) == sig;
-    if is(3, b"NTFS    ") { return "NTFS"; }
-    if is(3, b"EXFAT   ") { return "exFAT"; }
-    if is(82, b"FAT32") { return "FAT32"; }
-    if is(54, b"FAT1") { return "FAT"; }
-    if is(0, b"LUKS\xba\xbe") { return "encrypted (LUKS)"; }
-    if is(3, b"-FVE-FS-") { return "encrypted (BitLocker)"; }
-    if is(0, b"XFSB") { return "XFS"; }
-    if is(32, b"NXSB") { return "APFS"; }
-    if is(512, b"LABELONE") { return "LVM"; }
-    if is(4086, b"SWAPSPACE2") { return "swap"; }
-    if is(0x10040, b"_BHRfS_M") { return "Btrfs"; }
-    if is(0x8001, b"CD001") { return "ISO 9660"; }
-    if is(0, b"FTNUROOT") { return "FreeTNU 0.2"; }
-    let sb = at(1024, 100);
-    if sb.len() == 100 && sb[56..58] == [0x53, 0xEF] { return if sb[96] & 0x40 != 0 { "ext4" } else if sb[92] & 4 != 0 { "ext3" } else { "ext2" }; }
-    ""
-}
 
 /// What a tab separated line or a comma separated list can hold.
 fn plain(s: &str) -> String { s.chars().map(|c| if c == ',' || c == '\t' || c.is_control() { ' ' } else { c }).collect::<String>().trim().to_string() }
@@ -79,14 +52,14 @@ pub fn all(desktop: bool) -> Vec<Disk> {
             let mut ro = 0i32;
             readonly = sys::ioctl(fd, 0x125E, &mut ro as *mut i32 as u64) >= 0 && ro != 0; // BLKROGET
             medium = diskfmt::pread(fd, 32768, 4096).is_ok_and(|s| &s[1..6] == b"CD001" && s[40..72].starts_with(LIVE_LABEL));
-            let whole = signature(fd);
+            let whole = tnu::disks::signature(fd);
             if medium { parts.push(String::from("FreeTNU live medium")); }
             else if !whole.is_empty() && !rows.iter().any(|p| p[3] == "part" && of(f[0], &format!("/dev/{}", p[0]))) { parts.push(format!("whole disk {}", whole)); }
             sys::close(fd);
         }
         for p in rows.iter().filter(|p| p[3] == "part" && !medium && of(f[0], &format!("/dev/{}", p[0]))) {
             let d = format!("/dev/{}", p[0]);
-            let fsys = open(&d).map(|fd| { let s = signature(fd); sys::close(fd); s }).unwrap_or("");
+            let fsys = open(&d).map(|fd| { let s = tnu::disks::signature(fd); sys::close(fd); s }).unwrap_or("");
             let label = plain(p[4]);
             let mut t = String::from(p[0]);
             for x in [label.as_str(), fsys] { if !x.is_empty() { t.push(' '); t.push_str(x); } }
@@ -113,9 +86,27 @@ pub fn find(dev: &str, desktop: bool) -> Result<Disk, String> {
     match &d.reason { Some(r) => Err(format!("{}: {}", dev, r)), None => Ok(d) }
 }
 
-pub fn list(tsv: bool, desktop: bool) {
+/// With `places`: after each disk the places beside what is on it, for other
+/// installers; the same columns, and in the tenth one the value of `place`.
+pub fn list(tsv: bool, desktop: bool, places: bool) {
+    let need = crate::engine::needed();
     for d in all(desktop) {
-        if tsv { println!("{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}", d.dev, d.bytes, d.ss, d.kind, d.model, if d.reason.is_none() { "yes" } else { "no" }, d.reason.as_deref().unwrap_or(""), d.parts.join(","), d.serial); continue; }
+        if tsv {
+            let row = |bytes: u64, what: &str, reason: Option<&str>, on: &str, place: &str| println!("{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}", d.dev, bytes, d.ss, d.kind, what, if reason.is_none() { "yes" } else { "no" }, reason.unwrap_or(""), on, d.serial, place);
+            row(d.bytes, &d.model, d.reason.as_deref(), &d.parts.join(","), "");
+            if !places { continue; }
+            let Ok(x) = tnu::disks::find(&d.dev) else { continue };
+            let Ok(Some(t)) = &x.table else { continue };
+            if t.kind != tnu::parts::Kind::Gpt || x.is_live() || x.read_only { continue; }
+            if !x.parts.is_empty() { for f in t.free().into_iter().filter(|f| f.1 * d.ss >= need) { row(f.1 * d.ss, "free space", None, "", &format!("free:{}", f.0 * d.ss >> 20)); } }
+            for p in x.parts.iter().filter(|p| p.bytes >= need && !p.what.starts_with("EFI")) {
+                let name = plain(&format!("{} {} {}", p.dev.trim_start_matches("/dev/"), if p.name.is_empty() { p.what } else { &p.name }, p.fs));
+                if let Some(b) = p.busy() { row(p.bytes, &name, Some(&plain(&b)), "", &p.dev); continue; }
+                match tnu::disks::least(p) { Ok(m) if p.bytes.saturating_sub(m) >= need => row((p.bytes - m) >> 20 << 20, &name, None, "", &format!("shrink:{}", p.dev)), _ => {} }
+                row(p.bytes, &name, None, "", &p.dev);
+            }
+            continue;
+        }
         println!("{}\t{}\t{}\t{}{}", d.dev, util::human_size(d.bytes), d.kind, d.model, d.reason.as_ref().map(|r| format!("  ({})", r)).unwrap_or_default());
         for p in &d.parts { println!("\t{}", p); }
     }

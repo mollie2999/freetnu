@@ -361,25 +361,79 @@ fn guid_str(g: &[u8]) -> String {
         g[8], g[9], g[10], g[11], g[12], g[13], g[14], g[15])
 }
 
-/// (Re)read the partition table of disk `d` (BLKRRPART).
-pub fn scan_partitions(d: usize) {
-    // drop the old partition nodes
-    {
+/// Is this very partition in use (mounted, swap, below another device)?
+fn held(b: usize) -> bool { crate::fs::volume::in_use(b) || crate::mm::swap::uses_all(b) || dm::holds(b) }
+
+/// The partitions of disk `d` become `new`. One that is as it was stays the
+/// same device: programs keep it open and file systems on it go on. One that
+/// is in use may only get longer; anything else is EBUSY and changes nothing,
+/// unless the disk is another one (`gone`).
+fn set_partitions(d: usize, new: Vec<BlockDev>, gone: bool) -> i64 {
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock();
+    let old: Vec<(usize, u32, u64, u64)> = BLKS.lock().iter().enumerate().filter(|(_, b)| b.disk == d && b.part != 0 && b.count != 0).map(|(i, b)| (i, b.part, b.start, b.count)).collect();
+    let stays = |o: &(usize, u32, u64, u64)| new.iter().find(|n| n.part == o.1 && n.start == o.2 && !gone);
+    if !gone && old.iter().any(|o| stays(o).is_none_or(|n| n.count < o.3) && held(o.0)) { return -16; }
+    for o in &old {
+        let n = stays(o);
         let mut blks = BLKS.lock();
-        for b in blks.iter_mut().filter(|b| b.disk == d && b.part != 0 && b.count != 0) {
-            let _ = crate::fs::vfs::unlink(&format!("/dev/{}", b.name), false);
-            b.count = 0;
+        let b = &mut blks[o.0];
+        match n {
+            Some(n) => { b.count = n.count; b.label = n.label.clone(); b.uuid = n.uuid.clone(); b.type_guid = n.type_guid.clone(); }
+            None => { b.count = 0; let path = format!("/dev/{}", b.name); drop(blks); let _ = crate::fs::vfs::unlink(&path, false); }
         }
     }
+    for n in new { if gone || !old.iter().any(|o| o.1 == n.part && o.2 == n.start) { add_blk(n); } }
+    sysfs::disk(d);
+    0
+}
+
+/// One partition comes, goes or gets another length without a look at the
+/// table on the disk (BLKPG): for programs that write the table themselves.
+/// `start` and `len` are in bytes.
+pub fn partition(b: usize, op: i32, num: u32, start: u64, len: u64) -> i64 {
+    let Some((d, name, major, minor_base)) = ({ let blks = BLKS.lock(); blks.get(b).filter(|x| x.part == 0 && x.major != 11 && x.count != 0).map(|x| (x.disk, x.name.clone(), x.major, x.minor)) }) else { return -22 };
+    if dm::is(b) { return -22; }
+    let (ss, total) = { let k = disk(d); (k.ss() as u64, k.sectors) };
+    let copy = |x: &BlockDev| BlockDev { name: x.name.clone(), disk: x.disk, start: x.start, count: x.count, part: x.part, major: x.major, minor: x.minor, label: x.label.clone(), uuid: x.uuid.clone(), type_guid: x.type_guid.clone() };
+    let mut all: Vec<BlockDev> = BLKS.lock().iter().filter(|x| x.disk == d && x.part != 0 && x.count != 0).map(copy).collect();
+    let at = all.iter().position(|x| x.part == num);
+    if op != 2 && (start % ss != 0 || len % ss != 0 || len == 0 || (start / ss).checked_add(len / ss).is_none_or(|e| e > total)) { return -22; }
+    let (start, len) = (start / ss, len / ss);
+    let free = |all: &[BlockDev]| all.iter().all(|x| x.part == num || start >= x.start + x.count || x.start >= start + len);
+    match (op, at) {
+        (1, None) => {
+            if num == 0 || num > max_parts(major) { return -22; }
+            if start == 0 || !free(&all) { return -16; }
+            let sep = if name.ends_with(|c: char| c.is_ascii_digit()) { "p" } else { "" };
+            all.push(BlockDev { name: format!("{}{}{}", name, sep, num), disk: d, start, count: len, part: num, major, minor: minor_base + num, label: String::new(), uuid: String::new(), type_guid: String::new() });
+        }
+        (1, Some(_)) => return -16,
+        (2, Some(i)) => { all.remove(i); }
+        (3, Some(i)) => { if all[i].start != start { return -22; } if !free(&all) { return -16; } all[i].count = len; }
+        (2 | 3, None) => return -6,
+        _ => return -22,
+    }
+    set_partitions(d, all, false)
+}
+
+fn max_parts(major: u32) -> u32 { if matches!(major, 179 | 259) { 63 } else { 15 } }
+
+/// Read the partition table of a disk that has just come, or that has another
+/// medium in it.
+pub fn scan_partitions(d: usize) { read_partitions(d, true); }
+
+/// Read the partition table of disk `d`; `gone`: what was known of it is over.
+fn read_partitions(d: usize, gone: bool) -> i64 {
     let (dname, major, minor_base, ss, total) = {
         let d = disk(d);
         let e = d.e.lock();
         (e.name.clone(), e.major, e.minor_base, d.ss(), d.sectors)
     };
-    if total < 2 || ss < 512 { sysfs::disk(d); return; }
+    if total < 2 || ss < 512 { return set_partitions(d, Vec::new(), gone); }
     let sep = if dname.as_bytes().last().map_or(false, |c| c.is_ascii_digit()) { "p" } else { "" };
     let mut sec = vec![0u8; ss];
-    if !disk_read(d, 0, &mut sec) { sysfs::disk(d); return; }
+    if !disk_read(d, 0, &mut sec) { return if gone { set_partitions(d, Vec::new(), true) } else { -5 }; }
     let mut parts: Vec<(u64, u64, String, String, String)> = Vec::new();
     let mbr_ok = sec[510] == 0x55 && sec[511] == 0xAA;
     let gpt = mbr_ok && (0..4).any(|i| sec[446 + i * 16 + 4] == 0xEE);
@@ -429,18 +483,18 @@ pub fn scan_partitions(d: usize) {
         }
     }
     while parts.last().map_or(false, |p| p.1 == 0) { parts.pop(); }
-    let mut found = 0;
+    let mut new = Vec::new();
     for (i, (start, cnt, label, uuid, ty)) in parts.into_iter().enumerate() {
         if cnt == 0 || start >= total { continue; }
         let cnt = cnt.min(total - start);
         let num = i as u32 + 1;
-        let max_parts = if matches!(major, 179 | 259) { 63 } else { 15 };
-        if num > max_parts { break; }
-        add_blk(BlockDev { name: format!("{}{}{}", dname, sep, num), disk: d, start, count: cnt, part: num, major, minor: minor_base + num, label, uuid, type_guid: ty });
-        found += 1;
+        if num > max_parts(major) { break; }
+        new.push(BlockDev { name: format!("{}{}{}", dname, sep, num), disk: d, start, count: cnt, part: num, major, minor: minor_base + num, label, uuid, type_guid: ty });
     }
-    sysfs::disk(d);
-    if found > 0 { crate::klog!("{}: {} partition(s) ({})", dname, found, if gpt { "GPT" } else { "MBR" }); }
+    let found = new.len();
+    let r = set_partitions(d, new, gone);
+    if found > 0 && r == 0 { crate::klog!("{}: {} partition(s) ({})", dname, found, if gpt { "GPT" } else { "MBR" }); }
+    r
 }
 
 fn disk_read(d: usize, lba: u64, buf: &mut [u8]) -> bool {
@@ -702,8 +756,7 @@ pub fn rdev(b: usize) -> u64 {
 pub fn rescan(b: usize) -> i64 {
     if dm::is(b) { return -22; } // (as Linux: kpartx is for these)
     let Some(d) = BLKS.lock().get(b).filter(|x| x.part == 0 && x.major != 11).map(|x| x.disk) else { return -22 };
-    scan_partitions(d);
-    0
+    read_partitions(d, false)
 }
 
 /// Find a partition by "PARTLABEL=x", "PARTUUID=x" or "/dev/name".

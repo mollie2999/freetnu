@@ -8,10 +8,24 @@ use crate::locale;
 /// An ordinary PC, which may have a BIOS? The others start with UEFI only.
 pub const PC: bool = cfg!(target_arch = "x86_64");
 
+/// Where on the disk.
+#[derive(Clone, PartialEq)]
+pub enum Place {
+    /// all of it: a new partition table
+    Disk,
+    /// what is free: the piece that begins at this MiB, or the longest one
+    Free(Option<u64>),
+    /// this partition goes, and FreeTNU comes there
+    Part(String),
+    /// this partition gets shorter by so many bytes
+    Shrink(String, u64),
+}
+
 #[derive(Clone)]
 pub struct Config {
     /// a device, or `preview`: only the configuration, written to /mnt/target
     pub disk: String,
+    pub place: Place,
     pub bios: bool,
     /// the passphrase of an encrypted root partition; empty: not encrypted
     pub passphrase: String,
@@ -62,7 +76,7 @@ pub fn has_firewall() -> bool { tnu::process::find_in_path("tnufw").is_some() }
 impl Config {
     pub fn new() -> Config {
         Config {
-            disk: String::new(), bios: PC, passphrase: String::new(), keymap: sys::get_keymap(), xkb_layout: String::new(), xkb_variant: String::new(), xkb_options: String::new(),
+            disk: String::new(), place: Place::Disk, bios: PC, passphrase: String::new(), keymap: sys::get_keymap(), xkb_layout: String::new(), xkb_variant: String::new(), xkb_options: String::new(),
             lang: String::from("en_US.UTF-8"), timezone: String::from("UTC"), hostname: String::from("freetnu"),
             user: String::new(), fullname: String::new(), user_password: String::new(), no_password: false, admin: true, root_password: String::new(), autologin: false,
             profile: String::from("keep"), roles: None, apps: Vec::new(),
@@ -71,10 +85,24 @@ impl Config {
         }
     }
     pub fn preview(&self) -> bool { self.disk == "preview" }
+    /// Does something of what is on the disk stay?
+    pub fn beside(&self) -> bool { self.place != Place::Disk }
 }
 
 fn yes_no(k: &str, v: &str) -> Result<bool, String> { match v { "yes" => Ok(true), "no" => Ok(false), _ => Err(format!("{}={}: must be yes or no", k, v)) } }
 fn list(v: &str) -> Vec<String> { v.split(',').filter(|s| !s.is_empty()).map(String::from).collect() }
+
+/// `disk`, `free`, `free:MIB`, `/dev/sda3` (this partition goes) or
+/// `shrink:/dev/sda3:80G` (it gives 80 GiB to FreeTNU).
+pub fn place(v: &str) -> Result<Place, String> {
+    let bad = || format!("place={}: must be disk, free, a partition, or shrink:PARTITION:SIZE", v);
+    if let Some(r) = v.strip_prefix("shrink:") {
+        let (p, n) = r.rsplit_once(':').ok_or_else(bad)?;
+        if !p.starts_with("/dev/") || n.contains('%') { return Err(bad()); }
+        return Ok(Place::Shrink(String::from(p), tnu::disks::size(n, 0).map_err(|e| format!("place: {}", e))?));
+    }
+    match v { "disk" => Ok(Place::Disk), "free" => Ok(Place::Free(None)), _ if v.starts_with("/dev/") => Ok(Place::Part(String::from(v))), _ => v.strip_prefix("free:").and_then(|n| n.parse().ok()).map(|n| Place::Free(Some(n))).ok_or_else(bad) }
+}
 
 /// The value is everything after the first `=`, unchanged: passwords contain
 /// spaces, quotes and `#`. Values that may be secret are never repeated in a message.
@@ -92,6 +120,7 @@ pub fn parse(text: &str) -> Result<Config, String> {
         if v.is_empty() && !may_be_empty { return Err(bad(format!("{} is empty", k))); }
         match k {
             "disk" => c.disk = s,
+            "place" => c.place = place(v).map_err(bad)?,
             "boot" => c.bios = match v { "both" => PC, "uefi" => false, _ => return Err(bad(format!("boot={}: must be both or uefi", v))) },
             "encrypt_password" => c.passphrase = s,
             "keymap" => c.keymap = s,
@@ -128,6 +157,7 @@ pub fn parse(text: &str) -> Result<Config, String> {
     }
     if c.disk.is_empty() { return Err(String::from("disk= is missing")); }
     if c.user.is_empty() { return Err(String::from("user= is missing")); }
+    if c.preview() && c.beside() { return Err(String::from("place= needs a disk")); }
     Ok(c)
 }
 

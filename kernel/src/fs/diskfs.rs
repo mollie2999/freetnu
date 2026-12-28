@@ -65,6 +65,8 @@ pub trait DiskFs: Send {
     fn idle(&mut self) -> R<()> { Ok(()) }
     /// A little of the work that can wait; is there more?
     fn tend(&mut self) -> R<bool> { Ok(false) }
+    /// Use that many blocks of a device that got longer.
+    fn grow(&mut self, _blocks: u64) -> R<()> { Err("this file system cannot change its size while it is in use") }
     /// The last use of it: everything in its place.
     fn settle(&mut self) -> R<()> { Ok(()) }
     /// Bytes of metadata waiting for that.
@@ -104,6 +106,7 @@ impl DiskFs for ext2::Fs {
     fn begin(&mut self) -> R<()> { self.begin() }
     fn step(&mut self, number: u64) -> Option<R<()>> { self.step(number) }
     fn finish(&mut self) -> R<()> { self.finish() }
+    fn grow(&mut self, blocks: u64) -> R<()> { ext2::Fs::grow(self, blocks) }
     fn last(&self) -> (u64, bool) { self.last() }
     fn idle(&mut self) -> R<()> { self.idle() }
     fn tend(&mut self) -> R<bool> { self.tend() }

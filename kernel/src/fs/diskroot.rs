@@ -1102,6 +1102,17 @@ pub fn extents(node: &Arc<Node>) -> Result<(usize, Vec<crate::mm::swap::Extent>)
     Ok((fs.dev(), l))
 }
 
+/// The device of a mounted file system got longer: use it (EXT4_IOC_RESIZE_FS).
+pub fn grow(vol: u16, blocks: u64) -> i64 {
+    let Some(d) = disk(vol) else { return -25 };
+    let _sync = d.sync.lock();
+    let r = d.fs.lock().grow(blocks);
+    match r {
+        Ok(()) => 0,
+        Err(e) => { crate::klog!("{}: cannot grow: {}", block::name(d.dev), e); if e.contains("read-only") { -30 } else if e.contains("only grow") { -22 } else if e.contains("cannot change") { -95 } else { -5 } }
+    }
+}
+
 /// Is a file system mounted from `dev`?
 pub fn on_device(dev: usize) -> bool { DISKS.lock().iter().any(|d| d.fs.lock().dev() == dev) }
 
