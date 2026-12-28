@@ -264,7 +264,8 @@ if not VERSION:
     try:
         _tag = subprocess.run(["git", "describe", "--tags", "--abbrev=0"], capture_output=True, text=True,
                               cwd=os.path.dirname(os.path.abspath(__file__))).stdout.strip()
-        if re.fullmatch(r"v?\d+\.\d+\.\d+", _tag): VERSION = _tag.lstrip("v")
+        # (v0.7.0-2: 0.7.0, built once more before it came out)
+        if _m := re.fullmatch(r"v?(\d+\.\d+\.\d+)(-\d+)?", _tag): VERSION = _m[1]
         if not BUILD_ID:
             _rev = subprocess.run(["git", "rev-parse", "--short", "HEAD"], capture_output=True, text=True,
                                   cwd=os.path.dirname(os.path.abspath(__file__))).stdout.strip()
@@ -469,8 +470,8 @@ def install_limine():
     dst = f"{STAGE}/usr/share/limine"
     os.makedirs(dst, exist_ok=True)
     for f in ["BOOTX64.EFI", "BOOTIA32.EFI", "limine-bios.sys"] if PC else ["BOOTAA64.EFI"]:
-        # (the newer one for UEFI, see the Makefile)
-        for d in [os.path.join(lim, "new")] * f.endswith(".EFI") + [lim]:
+        # (the newer one for UEFI, see the Makefile; it does not start our kernel for ARM)
+        for d in [os.path.join(lim, "new")] * (PC and f.endswith(".EFI")) + [lim]:
             if os.path.exists(os.path.join(d, f)):
                 shutil.copy(os.path.join(d, f), os.path.join(dst, f))
                 break

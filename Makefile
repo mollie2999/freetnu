@@ -10,6 +10,7 @@ ISO       := build/freetnu.iso
 LIMINE_TAG := v9.6.7-binary
 # for UEFI, and on the ISO: it finds its drive on more computers (Fast Boot, drives that take no large
 # reads, Ventoy without UEFI). An installed system that starts by UEFI needs nothing of the other.
+# On ARM the other one stays: the new one asks for revision 6 of its protocol there.
 LIMINE_NEW := v12.12.0
 LIMINE_SUM := 112c67884dcd7c9d3c2305fa039776915ac1bd7d3eb971cb3e744ebb9218ad30
 KERNEL    := kernel/target/x86_64-unknown-none/release/freetnu

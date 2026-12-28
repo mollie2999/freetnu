@@ -162,12 +162,12 @@ def handbook():
 
 def main():
     rel = release()
-    v = rel["tag_name"].lstrip("v")
+    v = re.sub(r"^v|-\d+$", "", rel["tag_name"]) # (v0.7.0-2 is 0.7.0)
     if os.path.exists(OUT): shutil.rmtree(OUT)
     shutil.copytree(os.path.join(ROOT, "site"), OUT)
     os.makedirs(f"{OUT}/img")
     shutil.copy(os.path.join(ROOT, "docs/screenshots/kde-installer.png"), f"{OUT}/img/")
-    facts = {"VERSION": v, "DL": f"{REPO}/releases/download/v{v}", "REPO": REPO, "SITE": SITE, "FOOTER": FOOTER, "PACKAGES": packages(), "PAGES": str(manual()), "CHAPTERS": str(handbook()),
+    facts = {"VERSION": v, "DL": f"{REPO}/releases/download/{rel['tag_name']}", "REPO": REPO, "SITE": SITE, "FOOTER": FOOTER, "PACKAGES": packages(), "PAGES": str(manual()), "CHAPTERS": str(handbook()),
              "SIZE_KDE": size(rel, "x86_64-kde-desktop"), "SIZE_SERVER": size(rel, "x86_64-server"), "SIZE_MINIMAL": size(rel, "x86_64-minimal")}
     p = f"{OUT}/index.html"
     t = re.sub(r"@([A-Z_]+)@", lambda m: facts[m[1]], open(p, encoding="utf-8").read())

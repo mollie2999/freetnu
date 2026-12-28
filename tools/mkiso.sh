@@ -10,7 +10,8 @@ ISO_ROOT="$BUILD/iso_root"
 ARCH="${FREETNU_ARCH:-x86_64}"
 case "$ARCH" in
     x86_64) S=""; KERNEL="$ROOT/kernel/target/x86_64-unknown-none/release/freetnu" ;;
-    aarch64) S="-aarch64"; KERNEL="$ROOT/kernel/target/aarch64-unknown-none-softfloat/release/freetnu" ;;
+    # (from its version 12 on Limine takes no kernel for ARM that speaks revision 3 of its protocol, as ours does)
+    aarch64) S="-aarch64"; LIMINE="$ROOT/third_party/limine"; KERNEL="$ROOT/kernel/target/aarch64-unknown-none-softfloat/release/freetnu" ;;
     *) echo "mkiso: FREETNU_ARCH=$ARCH?"; exit 1 ;;
 esac
 INITRD="$BUILD/initrd$S.tar"
