@@ -34,6 +34,7 @@ DRIVERS = {
     "iwlwifi": ("Intel Wi-Fi 7 BE200/BE201/BE202/BE211 (802.11be)", "iwlwifi-firmware", "intel"),
     "ath":     ("Atheros AR5210/AR5211/AR5212/AR5413/AR5416/AR9xxx (802.11a/b/g/n)", "", "atheros"),
     "athn":    ("Atheros AR9xxx 802.11n (AR5008/AR9280/AR9285/AR9287/AR9271/AR7010)", "athn-firmware (USB)", "atheros"),
+    "ath9k":   ("Atheros AR9300/AR9462/AR9485/AR9565/AR9580 and older (802.11n, from Linux)", "", "atheros"),
     "ath10k":  ("Qualcomm Atheros QCA988x/QCA6174/QCA9377/QCA99x0 (802.11ac, FreeBSD LinuxKPI)", "ath10k-firmware", "qualcomm"),
     "ath11k":  ("Qualcomm QCA6390/WCN6855/QCN9074 (802.11ax, FreeBSD LinuxKPI)", "ath11k-firmware", "qualcomm"),
     "ath12k":  ("Qualcomm WCN7850/QCN9274 (802.11be, FreeBSD LinuxKPI)", "ath12k-firmware", "qualcomm"),
@@ -71,6 +72,19 @@ DRIVERS = {
     "wi":      ("Lucent Hermes / Intersil Prism2/2.5/3 / Symbol Spectrum24", "", "hermes"),
 }
 
+# known elsewhere, and no driver of ours (Linux's are GPL only, or there is only the maker's): so that
+# `wifi hw` names the card and says that, instead of nothing
+NONE = {
+    "rtl8192se": ("Realtek RTL8191SE/RTL8192SE (802.11n)", "realtek", [("pci", 0x10ec, p, n) for p, n in ((0x8171, "Realtek RTL8191SEvA"), (0x8172, "Realtek RTL8191SEvB"), (0x8173, "Realtek RTL8192SE"), (0x8174, "Realtek RTL8192SE"), (0x8192, "Realtek RTL8192E/SE"))]),
+    "rtl8192de": ("Realtek RTL8192DE/RTL8192DU (802.11n)", "realtek", [("pci", 0x10ec, 0x8193, "Realtek RTL8192DE"), ("pci", 0x10ec, 0x002b, "Realtek RTL8188DE"), ("usb", 0x0bda, 0x8193, "Realtek RTL8192DU"), ("usb", 0x0bda, 0x8194, "Realtek RTL8192DU"), ("usb", 0x0bda, 0x8111, "Realtek RTL8192DU"), ("usb", 0x0bda, 0x0193, "Realtek RTL8192DE"), ("usb", 0x2001, 0x330c, "D-Link RTL8192DU")]),
+    "rtl8187se": ("Realtek RTL8187SE (802.11g)", "realtek", [("pci", 0x10ec, 0x8199, "Realtek RTL8187SE")]),
+    "rtl8723au": ("Realtek RTL8723AU (802.11n)", "realtek", [("usb", 0x0bda, p, "Realtek RTL8723AU") for p in (0x8724, 0x1724, 0x0724)]),
+    "mwifiex":   ("Marvell/NXP 88W8766/8797/8801/8897/8997 (802.11ac)", "marvell", [("pci", 0x11ab, 0x2b30, "Marvell 88W8766"), ("pci", 0x11ab, 0x2b38, "Marvell 88W8897"), ("pci", 0x1b4b, 0x2b42, "Marvell 88W8997")]
+                  + [("usb", 0x1286, p, n) for p, n in ((0x2041, "Marvell 88W8766U"), (0x2042, "Marvell 88W8766U"), (0x2043, "Marvell 88W8797U"), (0x2044, "Marvell 88W8797U"), (0x2045, "Marvell 88W8897U"), (0x2046, "Marvell 88W8897U"), (0x2049, "Marvell 88W8801U"), (0x204a, "Marvell 88W8801U"), (0x204d, "Marvell 88W8997U"), (0x204e, "Marvell 88W8997U"))]),
+    "mwl8k":     ("Marvell 88W8363/88W8366/88W8764 (802.11n)", "marvell", [("pci", 0x11ab, p, "Marvell TOPDOG") for p in (0x2a2b, 0x2a30, 0x2a40, 0x2a41, 0x2a42, 0x2a43)]),
+    "wl":        ("Broadcom BCM43xx (802.11n and ac) that only the driver of Broadcom itself knows", "broadcom", [("pci", 0x14e4, p, "Broadcom " + n) for p, n in ((0x4315, "BCM4312"), (0x4322, "BCM4322"), (0x4328, "BCM4321"), (0x4329, "BCM4321"), (0x432a, "BCM4321"), (0x432b, "BCM4322"), (0x432c, "BCM4322"), (0x4331, "BCM4331"), (0x4350, "BCM43222"), (0x4351, "BCM43222"), (0x4358, "BCM43227"), (0x4359, "BCM43228"), (0x4360, "BCM4360"), (0x4365, "BCM43142"), (0x43a0, "BCM4360"), (0x43a9, "BCM43217"), (0x43aa, "BCM43131"), (0x43b1, "BCM4352"))]),
+    "wil6210":   ("Wilocity/Qualcomm 60 GHz (802.11ad)", "qualcomm", [("pci", 0x1ae9, 0x0302, "Wilocity Marlon"), ("pci", 0x1ae9, 0x0310, "Wilocity wil6210"), ("pci", 0x17cb, 0x1201, "Qualcomm wil6436")]),
+}
 LINUX = [
     ("pci", 0x10ec, 0x8812, "rtw88", "rtw8812ae"),
     ("pci", 0x10ec, 0x8821, "rtw88", "rtw8821ae"),
@@ -85,7 +99,6 @@ LINUX = [
     ("pci", 0x14e4, 0xa8d8, "brcmsmac", "Broadcom BCM43224"),
     ("pci", 0x14e4, 0x4354, "bwfm", "Broadcom BCM4354"),
     ("pci", 0x14e4, 0x4355, "bwfm", "Broadcom BCM4355"),
-    ("pci", 0x14e4, 0x4365, "bwfm", "Broadcom BCM4365"),
     ("pci", 0x14e4, 0x43c3, "bwfm", "Broadcom BCM4366"),
     ("pci", 0x14e4, 0x43c4, "bwfm", "Broadcom BCM4366"),
     ("pci", 0x14e4, 0x43c5, "bwfm", "Broadcom BCM4366"),
@@ -283,6 +296,23 @@ def more(entries):
         v, p = (int(x, 16) for x in f[1].split(":")); e = entries[f[0], v, p]
         if not e[f[2]]: e[f[2]].add("linux")
         if not e.get("@desc"): e["@desc"] = name(v, p)
+    # the tables of our own copies of OpenBSD's drivers
+    for bus in ("pci", "usb"):
+        ids = dict(re.findall(r"#define\s+(%s_(?:VENDOR|PRODUCT)_\w+)\s+(0x[0-9a-fA-F]+)" % bus.upper(), read(f"{ROOT}/kernel/compat/bsd/dev/{bus}/{bus}devs.h")))
+        ids = {k.split("_", 1)[1]: int(x, 16) for k, x in ids.items()}
+        for fn in sorted(os.listdir(f"{ROOT}/kernel/compat/bsd/dev/{bus}")):
+            src = read(f"{ROOT}/kernel/compat/bsd/dev/{bus}/{fn}")
+            if fn == "if_ath_pci.c": src += read(f"{ROOT}/kernel/compat/bsd/dev/ic/ar5xxx.c")
+            if not (fn.startswith("if_") and fn.endswith(".c") and "net80211/ieee80211_var.h" in src): continue
+            drv = "ural" if fn == "if_ral.c" else driver_of(fn)
+            ids.update({k: int(x, 16) for k, x in re.findall(r"#define\s+%s_(PRODUCT_\w+)\s+(0x[0-9a-fA-F]+)" % bus.upper(), src)})
+            found = [(ids.get("VENDOR_" + v), ids.get(f"PRODUCT_{v}_{q}")) for v, q in re.findall(r"\(\s*(\w+)\s*,\s*(\w+)", src)]
+            found += [(ids.get("VENDOR_" + v), ids.get("PRODUCT_" + q)) for _, v, q in PAIR.findall(src)]
+            found += [(ids.get("VENDOR_" + v), int(q, 16)) for v, q in re.findall(r"%s_VENDOR_(\w+)\s*,\s*(0x[0-9a-fA-F]{4})\b" % bus.upper(), src)]
+            for v, q in found:
+                if v is None or q is None: continue
+                entries[bus, v, q][drv].add("openbsd")
+                if not entries[bus, v, q].get("@desc"): entries[bus, v, q]["@desc"] = name(v, q)
     # { its numbers, those of a card with the same chip that a driver of OpenBSD knows }
     for bus, path in (("usb", "usb.c"), ("pci", "pci_machdep.c")):
         for m in re.finditer(r"\{\s*0x(\w{4}), 0x(\w{4}), 0x(\w{4}), 0x(\w{4})\s*\}", read(f"{ROOT}/kernel/compat/bsd/freetnu/{path}")):
@@ -305,6 +335,12 @@ def main():
     # numbers that our copies of OpenBSD's drivers know besides its own (dev/pci/if_iwm.c, if_iwx.c)
     for drv, products in {"iwm": (0x24f5, 0x24f6, 0x271b, 0x271c, 0x30dc), "iwx": (0x2729, 0x4d40, 0xa840)}.items():
         for p in products: entries[("pci", 0x8086, p)][drv].add("openbsd")
+    # bwi only silences the first; the second is a BCM43142 nearly everywhere (if_bwfm_pci.c)
+    for p, drv in ((0x4331, "bwi"), (0x4365, "bwfm")): entries["pci", 0x14e4, p].pop(drv, None); entries["pci", 0x14e4, p].pop("@desc", None)
+    for n, (what, fam, cards) in NONE.items():
+        DRIVERS[n] = (what, "", fam)
+        for bus, v, p, desc in cards:
+            entries[bus, v, p][n].add("linux"); entries[bus, v, p]["@desc"] = entries[bus, v, p].get("@desc") or desc
     names = sorted(DRIVERS)
     idx = {n: i for i, n in enumerate(names)}
     rows = []
@@ -313,6 +349,11 @@ def main():
         for drv, oses in sorted((k, x) for k, x in m.items() if not k.startswith("@")):
             if drv not in idx: continue
             rows.append((bus, v, p, drv, sorted(oses), desc))
+    # what runs on FreeTNU: OpenBSD's drivers know their own cards, an image those of its table
+    mod = read(f"{ROOT}/kernel/src/drivers/wlan/mod.rs")
+    ported = set(re.findall(r'"(\w+)"', re.search(r"PORTED: .*?= &\[(.*?)\];", mod, re.S)[1]))
+    images = {tuple(l.split()[:3]) for l in open(f"{ROOT}/build/kmods/modules.wlan") if len(l.split()) >= 3}
+    ours = lambda r: r[3] in ported and "openbsd" in r[4] or (r[0], f"{r[1]:04x}:{r[2]:04x}", r[3]) in images
     os.makedirs(f"{ROOT}/kernel/src/drivers/wlan", exist_ok=True)
     with open(f"{ROOT}/kernel/src/drivers/wlan/ids.rs", "w") as o:
         o.write("// @generated by tools/gen_wlandevs.py from the OpenBSD, NetBSD and FreeBSD\n")
@@ -330,9 +371,11 @@ def main():
     os.makedirs(f"{ROOT}/rootfs/usr/share/misc", exist_ok=True)
     with open(f"{ROOT}/rootfs/usr/share/misc/wlandevs", "w") as o:
         o.write("# FreeTNU wireless device database (generated by tools/gen_wlandevs.py)\n")
-        o.write("# bus vendor:device driver systems description\n")
-        for bus, v, p, drv, oses, desc in rows:
-            o.write(f"{bus}\t{v:04x}:{p:04x}\t{drv}\t{','.join(oses) or 'linux'}\t{desc}\n")
+        o.write("# bus vendor:device driver systems description, and `no` if FreeTNU cannot run it\n")
+        for r in rows:
+            bus, v, p, drv, oses, desc = r
+            o.write(f"{bus}\t{v:04x}:{p:04x}\t{drv}\t{','.join(oses) or 'linux'}\t{desc}\t{'' if ours(r) else 'no'}".rstrip("\t") + "\n")
+    print(sum(1 for r in rows if ours(r)), "of them", "run on FreeTNU")
     per = defaultdict(int)
     for r in rows: per[r[3]] += 1
     print(f"{len(rows)} device entries, {len(per)} drivers:", " ".join(f"{k}={per[k]}" for k in sorted(per)))

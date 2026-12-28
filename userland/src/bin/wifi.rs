@@ -740,8 +740,9 @@ fn hw(lookup: Option<&str>) -> i32 {
     if let Some(id) = lookup {
         let id = id.to_ascii_lowercase();
         let hits: Vec<&str> = db.lines().filter(|l| !l.starts_with('#') && l.split('\t').nth(1) == Some(id.as_str())).collect();
-        if hits.is_empty() { println!("{}: not supported by any FreeBSD/OpenBSD/NetBSD driver", id); return 1; }
-        for h in hits { let f: Vec<&str> = h.split('\t').collect(); println!("{} {}  driver {} ({})  {}", f[0], f[1], f[2], f[3], f.get(4).unwrap_or(&"")); }
+        if hits.is_empty() { println!("{}: not known", id); return 1; }
+        for h in &hits { let f: Vec<&str> = h.split('\t').collect(); println!("{} {}  driver {} ({})  {}", f[0], f[1], f[2], f[3], f.get(4).unwrap_or(&"")); }
+        if !hits.iter().any(|h| h.split('\t').nth(5) != Some("no")) { println!("FreeTNU has no driver for it yet"); return 1; }
         return 0;
     }
     let total = db.lines().filter(|l| !l.starts_with('#')).count();
@@ -754,7 +755,7 @@ fn hw(lookup: Option<&str>) -> i32 {
         println!("\x1b[1m{}\x1b[0m", f[7]);
         println!("  {} {} at {}", f[0], f[1], f[2]);
         println!("  driver: {} ({})   firmware: {}", f[3], f[4], f[6]);
-        println!("  status: {}", if f[5] == "native" { "\x1b[32msupported natively\x1b[0m" } else { "\x1b[33mrecognized; native driver port pending\x1b[0m (use a supported USB adapter or the wlansim test radio meanwhile)" });
+        println!("  status: {}", if f[5] == "native" { "\x1b[32msupported natively\x1b[0m" } else { "\x1b[33mknown, but FreeTNU has no driver for it yet\x1b[0m (a USB adapter helps meanwhile: `wifi hw ID` says whether one is supported)" });
     }
     for i in net::interfaces() {
         if net::text_ioctl(SIOCGWLAN, &i, &[]).map(|t| t.contains("state:")).unwrap_or(false) { any = true; println!("\x1b[1m{}\x1b[0m: active wireless interface", i); }

@@ -3,8 +3,8 @@
 //! FreeBSD's LinuxKPI iwlwifi/rtw88/rtw89/mt76/ath1xk ports), so any WiFi
 //! chip one of the BSDs supports is identified at boot with the BSD driver
 //! that runs it and the firmware it needs. Drivers that have been ported to
-//! FreeTNU attach through `drivers::net`; the rest are reported in
-//! /proc/wlandevs (see `wifi hw`) with their porting status.
+//! FreeTNU attach through `drivers::net`; cards that none of ours runs are
+//! said to be known and without a driver (/proc/wlandevs, `wifi hw`).
 pub mod ids;
 
 use alloc::string::String;
@@ -22,7 +22,14 @@ pub const PORTED: &[&str] = &["acx", "an", "ath", "athn", "atu", "atw", "bwfm", 
 /// what they expect of Linux (compat/bsd/linuxwlan). Each is an image that is
 /// loaded where there is a card for it.
 pub const FROM_LINUX: &[&str] = &["rtw88", "rtw89", "ath9k", "ath10k", "mt76", "iwlwifi", "brcmsmac", "wlsimlx"];
-fn has_driver(name: &str) -> bool { PORTED.contains(&name) || FROM_LINUX.contains(&name) }
+
+/// Does this driver of ours run this very card? The database also has the cards
+/// that a driver of the same name knows elsewhere: OpenBSD's know those of
+/// OpenBSD, an image those in its table (which can be read once there are files).
+fn runs(e: &(usize, u8), table: &[u8], bus: &str, v: u16, d: u16) -> bool {
+    let name = ids::DRIVERS[e.0].0;
+    PORTED.contains(&name) && e.1 & 2 != 0 || FROM_LINUX.contains(&name) && (table.is_empty() || image_for(table, bus, v, d).as_deref() == Some(name))
+}
 
 pub struct Seen { pub bus: &'static str, pub vendor: u16, pub device: u16, pub location: String, pub driver: usize, pub oses: u8 }
 
@@ -55,11 +62,11 @@ fn report(bus: &'static str, v: u16, d: u16, loc: String) -> bool {
     let pick = m.iter().find(|(i, _)| if first != "" { is(*i, first) } else { !matches!(ids::DRIVERS[*i].0, "iwlwifi" | "rtw88" | "rtw89" | "mt76" | "ath10k" | "ath11k" | "ath12k") }).unwrap_or(&m[0]);
     let (name, desc, fw, _) = ids::DRIVERS[pick.0];
     let others: Vec<&str> = m.iter().filter(|x| x.0 != pick.0).map(|x| ids::DRIVERS[x.0].0).collect();
-    let ported = has_driver(name);
+    let ported = m.iter().any(|e| runs(e, &[], bus, v, d));
     crate::klog!("wlan: {} {:04x}:{:04x} at {}: {} — {}driver {}({}){}{}",
         bus, v, d, loc, desc, if pick.1 == 0 { "" } else { "BSD " }, name, oses(pick.1),
         if others.is_empty() { String::new() } else { alloc::format!(", also {}", others.join(", ")) },
-        if ported { String::new() } else { alloc::format!("; native port pending{}", if fw.is_empty() { String::new() } else { alloc::format!(", needs {}", fw) }) });
+        if ported { String::new() } else { String::from("; FreeTNU has no driver for it") });
     SEEN.lock().push(Seen { bus, vendor: v, device: d, location: loc, driver: pick.0, oses: pick.1 });
     true
 }
@@ -169,10 +176,15 @@ pub fn proc_text() -> String {
     use core::fmt::Write;
     let mut s = String::new();
     let _ = writeln!(s, "# bus id location driver systems status firmware description");
+    let table = tables();
     for e in SEEN.lock().iter() {
-        let (name, desc, fw, _) = ids::DRIVERS[e.driver];
+        // (the one that runs it, if there is one)
+        let m = lookup(if e.bus == "usb" { ids::USB } else { ids::PCI }, e.vendor, e.device);
+        let good = |i: usize| m.iter().any(|x| x.0 == i && runs(x, &table, e.bus, e.vendor, e.device));
+        let i = if good(e.driver) { e.driver } else { m.iter().map(|x| x.0).find(|i| good(*i)).unwrap_or(e.driver) };
+        let (name, desc, fw, _) = ids::DRIVERS[i];
         let _ = writeln!(s, "{}\t{:04x}:{:04x}\t{}\t{}\t{}\t{}\t{}\t{}", e.bus, e.vendor, e.device, e.location, name, oses(e.oses),
-            if has_driver(name) { "native" } else { "recognized" }, if fw.is_empty() { "-" } else { fw }, desc);
+            if good(i) { "native" } else { "recognized" }, if fw.is_empty() { "-" } else { fw }, desc);
     }
     s
 }
