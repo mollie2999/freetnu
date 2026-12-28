@@ -5,7 +5,7 @@
  * would. There are the registers with their windows, who owns the chip (host or firmware), the rings of WFDMA with MSI
  * or INTx, the loading of the firmware, its commands and events, descriptors of what is sent and received, scans,
  * keys, sessions of aggregates.
- *   device=      0x7961 (the default), 0x7902, or of the newer kind 0x7925 and 0x7927
+ *   device=      0x7961 (the default), 0x0608, 0x7902, or of the newer kind 0x7925 and 0x7927
  *   gen=         how the access point sends its data: 5, 6 (the default) or 7 for Wi-Fi 5, 6 or 7
  *   netdev=      where both access points lead (-netdev user,id=n -device testmtk,netdev=n)
  *   ssid= pass=  the network on channel 36, WPA2 ("FreeTNU-MTK", "freetnu-wifi"); the open one on channel 6: SSID-Open
@@ -554,6 +554,7 @@ static void mtk_realize(PCIDevice *dev, Error **errp)
     Mtk *s = TESTMTK(dev);
     s->reg = g_malloc0(BAR); s->fw_own = true; R(s, C3(s) ? 0xf0140 : 0x40140) = 0x11;
     pci_set_word(dev->config + PCI_DEVICE_ID, s->id);
+    if (s->id == 0x0608) { s->id = 0x7961; }   /* the MT7921K: another number on the bus, the same chip */
     dev->config[PCI_INTERRUPT_PIN] = 1;
     memory_region_init_io(&s->bar, OBJECT(s), &mtk_ops, s, "testmtk", BAR);
     pci_register_bar(dev, 0, PCI_BASE_ADDRESS_MEM_TYPE_64 | PCI_BASE_ADDRESS_MEM_PREFETCH, &s->bar);
