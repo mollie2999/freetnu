@@ -95,8 +95,8 @@ fn p_act(n: u32) -> String { format!("{}/ActiveConnection/{}", NM, n) }
 fn p_ip4(n: u32) -> String { format!("{}/IP4Config/{}", NM, n) }
 fn p_ip6(n: u32) -> String { format!("{}/IP6Config/{}", NM, n) }
 /// The IPv6 addresses of an interface, and the gateway its default route has.
-fn ip6(name: &str) -> (Vec<(std::net::Ipv6Addr, u32)>, Option<std::net::Ipv6Addr>) {
-    let a = |h: &str| u128::from_str_radix(h, 16).ok().map(std::net::Ipv6Addr::from);
+fn ip6(name: &str) -> (Vec<(core::net::Ipv6Addr, u32)>, Option<core::net::Ipv6Addr>) {
+    let a = |h: &str| u128::from_str_radix(h, 16).ok().map(core::net::Ipv6Addr::from);
     let addrs = fs::read_to_string("/proc/net/if_inet6").unwrap_or_default().lines().filter_map(|l| {
         let w: Vec<&str> = l.split_whitespace().collect();
         if w.len() < 6 || w[5] != name { return None; }
