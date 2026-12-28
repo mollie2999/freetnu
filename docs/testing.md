@@ -43,7 +43,8 @@ Bluetooth has a simulated controller, `tests/qemu/devices/dev-testbt.c`, built
 into QEMU the same way. The radio behind it and the devices around it (a mouse,
 a keyboard that wants a code, headphones, a phone) are `tests/qemu/btsim.py`;
 `python3 tests/qemu/bluetooth.py build/freetnu.iso` pairs with all of them and
-checks the loading of Intel's and Realtek's firmware.
+checks how the chips of Intel, Realtek, MediaTek, Qualcomm, Atheros and Broadcom
+are given their firmware; the side of the chip is `tests/qemu/btchips.py`.
 
 `... bluetooth.py build/freetnu.iso voice voice1` does it with a headset that
 has a microphone: PipeWire (from the network) plays a tone into it while it

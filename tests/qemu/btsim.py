@@ -522,7 +522,9 @@ class LeMouse(Le):
 # ------------------------------------------------------------------ the controller
 class Sim:
     addr = bd("00:1A:7D:DA:71:13")
-    def __init__(self, port, intel=None, quiet=False, tlv=False, realtek=None):
+    def __init__(self, port, intel=None, quiet=False, tlv=False, realtek=None, key=0, chip=None):
+        self.key, self.chip = key, chip
+        if chip: chip.sim = self
         self.tlv, self.realtek = tlv, realtek; self.port, self.quiet, self.log, self.lock = port, quiet, [], threading.RLock()
         self.mouse, self.headphones, self.keyboard, self.lemouse, self.phone, self.headset, self.droid = self.all = [c(self) for c in (Mouse, Headphones, Keyboard, LeMouse, Phone, Headset, Droid)]; self.deaf, self.small = 0, False
         self.links, self.s, self.scan, self.sk, self.wait = {}, None, 0, None, None
@@ -549,6 +551,10 @@ class Sim:
                 while (t := f.read(1)):
                     if t == b"\1": h = f.read(3); d = f.read(h[2]); self.cmd(h[0] | h[1] << 8, d)
                     elif t == b"\2": h = f.read(4); hf, n = struct.unpack("<HH", h); self.acl(hf & 0xFFF, hf >> 12 & 3, f.read(n))
+                    elif t == b"\x10" and (h := f.read(8)): # a request of the maker's own
+                        r = self.chip.request(h, f.read(h[6] | h[7] << 8) if h[0] < 128 else b"") if self.chip else None
+                        if h[0] & 128: self.out(b"\x10" + struct.pack("<H", 0xFFFF if r is None else len(r)) + (r or b""))
+                    elif t == b"\x11": h = f.read(2); self.chip.bulk(f.read(h[0] | h[1] << 8))
                     elif t == b"\3":
                         h = f.read(3); hf, n = struct.unpack("<HB", h); d = f.read(n); r = self.headset
                         if r.sco == hf & 0xFFF: r.hear(d)
@@ -595,10 +601,12 @@ class Sim:
     def cmd(self, op, d):
         if op == 0x0C03: # the controller starts anew: nobody is connected any more
             for r in [r for r in self.all if r.h is not None]: self.links.pop(r.h, None); r.down()
-        if self.boot or op == 0xFC05: return self.boot_cmd(op, d)
+        if self.chip and self.chip.cmd(op, d): return
+        if not self.chip and (self.boot or op == 0xFC05): return self.boot_cmd(op, d)
         A = d[:6]; r = self.at(A) if len(d) >= 6 else None; H = struct.unpack("<H", d[:2])[0] if len(d) >= 2 else 0; L = self.links.get(H)
         if op == 0x1001 and self.realtek: self.done(op, bytes([0, 10, 0x0B, 0, 10, 0x5D, 0, 0x61, 0x87])) # an RTL8761BU as it comes from the ROM
         elif op == 0xFC6D: self.done(op, b"\0\1")
+        elif op == 0xFC61: self.done(op, bytes([0, self.key, 0]))
         elif op == 0xFC20:
             i = self.sent_fw = getattr(self, "sent_fw", -1) + 1; self.fw += d[1:]; self.done(op, bytes([0, d[0]]))
             if d[0] & 127 != (i if i < 128 else (i - 1) % 127 + 1): self.say("FAIL: piece", i, "is numbered", d[0] & 127)

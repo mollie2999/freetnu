@@ -8,6 +8,13 @@
  * bulk endpoint, as from Intel's boot loader. Voice packets (3) go through
  * interface 1, whose settings have isochronous endpoints of several sizes;
  * alts=N leaves only the first N of them.
+ *
+ * For chips that are given a firmware: a request of the maker's goes out as
+ * 0x10, its 8 bytes, what is told; a question is answered by 0x10, a length of
+ * two bytes (0xffff: refused) and the answer. After request 0x40/1 the bulk
+ * endpoint takes a file (0x11, two bytes of length, the piece) until 0x12
+ * comes. 0x13, a release and a product number: the device goes and comes back
+ * with these. class=255 is what Broadcom's say, release=N the bcdDevice.
  */
 #include "qemu/osdep.h"
 #include "qapi/error.h"
@@ -27,7 +34,11 @@ struct TestBt {
     USBDevice dev;
     CharFrontend cs;
     uint16_t vid, pid;
-    uint8_t alts;
+    uint8_t alts, class;
+    uint16_t release;
+    bool file;               /* the bulk endpoint takes a firmware */
+    USBPacket *asked;        /* a question that waits for its answer */
+    USBDescIface ifs[8];
     USBDesc desc;
     USBDescDevice device;
     USBDescConfig conf;
@@ -66,7 +77,31 @@ static void bt_read(void *o, const uint8_t *d, int n)
     for (;;) {
         uint8_t *b = s->in->data;
         guint len = s->in->len, need, kind;
-        if (len < 5) { return; }
+        if (len && b[0] == 0x12) { s->file = false; g_byte_array_remove_range(s->in, 0, 1); continue; }
+        if (len < 5 && !(len >= 3 && b[0] == 0x10)) { return; }
+        if (b[0] == 0x10) {
+            guint n = b[1] | b[2] << 8, have = n == 0xffff ? 0 : n;
+            if (len < 3 + have) { return; }
+            USBPacket *p = s->asked;
+            if (p) {
+                s->asked = NULL;
+                memcpy(s->dev.data_buf, b + 3, MIN(have, sizeof(s->dev.data_buf)));
+                p->actual_length = have;
+                p->status = n == 0xffff ? USB_RET_STALL : USB_RET_SUCCESS;
+                g_byte_array_remove_range(s->in, 0, 3 + have);
+                usb_generic_async_ctrl_complete(&s->dev, p);
+            } else { g_byte_array_remove_range(s->in, 0, 3 + have); }
+            continue;
+        }
+        if (b[0] == 0x13) {
+            s->desc.id.bcdDevice = b[1] | b[2] << 8;
+            s->desc.id.idProduct = b[3] | b[4] << 8;
+            s->file = false;
+            usb_device_detach(&s->dev);
+            g_byte_array_set_size(s->in, 0);
+            usb_device_attach(&s->dev, NULL);
+            return;
+        }
         kind = (b[0] & 0x7f) == 4 ? 0 : b[0] == 3 ? 2 : 1;
         need = 1 + (kind == 0 ? 2 + b[2] : kind == 2 ? 3 + b[3] : 4 + (b[3] | b[4] << 8));
         if (len < need) { return; }
@@ -87,8 +122,18 @@ static void bt_control(USBDevice *dev, USBPacket *p, int request, int value, int
 {
     if (usb_desc_handle_control(dev, p, request, value, index, length, data) >= 0) { return; }
     if (request == ((USB_DIR_OUT | USB_TYPE_CLASS | USB_RECIP_DEVICE) << 8)) { to_host(TESTBT(dev), 1, data, length); return; }
+    TestBt *s = TESTBT(dev);
+    if ((request >> 8 & 0x60) == USB_TYPE_VENDOR) {
+        uint8_t b[8] = { request >> 8, request, value, value >> 8, index, index >> 8, length, length >> 8 };
+        to_host(s, 0x10, b, 8);
+        if (request & USB_DIR_IN << 8) { s->asked = p; p->status = USB_RET_ASYNC; return; }
+        qemu_chr_fe_write_all(&s->cs, data, length);
+        if (request == 0x4001) { s->file = true; }
+        return;
+    }
     p->status = USB_RET_STALL;
 }
+static void bt_cancel(USBDevice *dev, USBPacket *p) { if (TESTBT(dev)->asked == p) { TESTBT(dev)->asked = NULL; } }
 
 static void bt_data(USBDevice *dev, USBPacket *p)
 {
@@ -97,6 +142,12 @@ static void bt_data(USBDevice *dev, USBPacket *p)
         guint8 b[4096];
         size_t n = MIN(p->iov.size, sizeof(b));
         usb_packet_copy(p, b, n);
+        if (p->ep->nr == 2 && s->file) {
+            uint8_t l[2] = { n, n >> 8 };
+            to_host(s, 0x11, l, 2);
+            qemu_chr_fe_write_all(&s->cs, b, n);
+            return;
+        }
         if (p->ep->nr == 3) {
             g_byte_array_append(s->voice, b, n);
             while (s->voice->len >= 3 && s->voice->len >= 3 + s->voice->data[2]) {
@@ -140,10 +191,13 @@ static void bt_setting(USBDevice *dev, int interface, int was, int now)
 static void bt_realize(USBDevice *dev, Error **errp)
 {
     TestBt *s = TESTBT(dev);
-    s->desc = (USBDesc) { .id = { .idVendor = s->vid, .idProduct = s->pid, .bcdDevice = 1, .iManufacturer = 1, .iProduct = 2 }, .full = &s->device, .high = &s->device, .str = strings };
+    s->desc = (USBDesc) { .id = { .idVendor = s->vid, .idProduct = s->pid, .bcdDevice = s->release, .iManufacturer = 1, .iProduct = 2 }, .full = &s->device, .high = &s->device, .str = strings };
     s->conf = device.confs[0];
     s->conf.nif = MIN(1 + s->alts, ARRAY_SIZE(ifaces));
+    for (int i = 0; i < ARRAY_SIZE(ifaces); i++) { s->ifs[i] = ifaces[i]; s->ifs[i].bInterfaceClass = s->class; }
+    s->conf.ifs = s->ifs;
     s->device = device;
+    if (s->class != 0xe0) { s->device.bDeviceClass = s->class; }
     s->device.confs = &s->conf;
     dev->usb_desc = &s->desc;
     usb_desc_init(dev);
@@ -156,13 +210,14 @@ static void bt_realize(USBDevice *dev, Error **errp)
     qemu_chr_fe_set_handlers(&s->cs, bt_can_read, bt_read, NULL, NULL, s, NULL, true);
 }
 
-static const Property bt_props[] = { DEFINE_PROP_CHR("chardev", TestBt, cs), DEFINE_PROP_UINT16("vid", TestBt, vid, 0x46f4), DEFINE_PROP_UINT16("pid", TestBt, pid, 0x0ca4), DEFINE_PROP_UINT8("alts", TestBt, alts, 7) };
+static const Property bt_props[] = { DEFINE_PROP_CHR("chardev", TestBt, cs), DEFINE_PROP_UINT16("vid", TestBt, vid, 0x46f4), DEFINE_PROP_UINT16("pid", TestBt, pid, 0x0ca4), DEFINE_PROP_UINT8("alts", TestBt, alts, 7),
+    DEFINE_PROP_UINT8("class", TestBt, class, 0xe0), DEFINE_PROP_UINT16("release", TestBt, release, 1) };
 
 static void bt_class_init(ObjectClass *klass, const void *data)
 {
     USBDeviceClass *uc = USB_DEVICE_CLASS(klass);
     uc->product_desc = "Test Bluetooth"; uc->realize = bt_realize;
-    uc->handle_attach = usb_desc_attach; uc->handle_control = bt_control; uc->handle_data = bt_data; uc->set_interface = bt_setting;
+    uc->handle_attach = usb_desc_attach; uc->handle_control = bt_control; uc->handle_data = bt_data; uc->set_interface = bt_setting; uc->cancel_packet = bt_cancel;
     device_class_set_props(DEVICE_CLASS(klass), bt_props);
 }
 static const TypeInfo bt_info = { .name = TYPE_TESTBT, .parent = TYPE_USB_DEVICE, .instance_size = sizeof(TestBt), .class_init = bt_class_init };

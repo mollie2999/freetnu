@@ -1,5 +1,5 @@
 .\" FreeTNU manual page. BSD 2-Clause license, see LICENSE in the source tree.
-.Dd December 27, 2026
+.Dd December 28, 2026
 .Dt TNU-BTD 8
 .Os
 .Sh NAME
@@ -44,7 +44,16 @@ Not there: LC3 in calls, titles on the display of a car or a headset, setting th
 Most controllers in laptops need the package
 .Li bt-firmware ,
 which the desktop edition has.
-Intel's work from the Wireless-AC 8260 to the AX211 and BE200, those built into the processors with Wi-Fi 7 do not; Realtek's work; MediaTek's and Qualcomm's do not yet.
+It has the firmware of Intel's from the Wireless 7260 to the BE211 on USB, of Realtek's, of MediaTek's (MT7668, MT7921, MT7922, MT7925, MT7902; that of the MT7663 is in
+.Li wifi-firmware ) ,
+of Qualcomm's (QCA6174, QCA9377, WCN6855, WCN7850) and of Atheros' (AR3011, AR3012).
+Broadcom's work without; the patch for theirs may not be passed on, but one that you have
+.Pq the file is called like Pa BCM20702A1-0a5c-21e8.hcd
+is loaded from
+.Pa /lib/firmware/brcm .
+A controller that works without what it lacks is used as it is, and the kernel's log says what is missing.
+Of several controllers the first that works is used.
+Not there: controllers on PCI Express (Intel's in some computers with Lunar Lake and later) or on a serial line, as in tablets.
 .Bl -tag -width Ds
 .It Fl -selftest
 Check the cryptography against the values in the Bluetooth specification.
@@ -55,7 +64,7 @@ Check the cryptography against the values in the Bluetooth specification.
 The paired devices and their keys, for root only.
 .It Pa /usr/share/wireplumber/wireplumber.conf.d/50-tnu-bluetooth.conf
 Tells WirePlumber where the voice of headsets comes from.
-.It Pa /lib/firmware/intel , /lib/firmware/rtl_bt
+.It Pa /lib/firmware/intel , rtl_bt , mediatek , qca , ar3k , brcm
 Firmware.
 .It Pa /run/tnu-btd.sock
 Where

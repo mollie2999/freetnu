@@ -55,15 +55,41 @@ impl Hci {
         if r[0] != 0 { return Err(format!("command {:04x}: error {:02x}", op, r[0])); }
         Ok(r)
     }
+    /// One command, and exactly this event after it
+    pub fn expect(&mut self, op: u16, p: &[u8], want: &[u8], ms: u64) -> Result<(), String> {
+        self.usb.command(op, p)?;
+        let e = self.wait(ms, |e| (e[0] == want[0]).then(|| e.to_vec())).ok_or_else(|| format!("command {:04x}: no answer", op))?;
+        if e != want { return Err(format!("command {:04x}: an unexpected answer", op)); }
+        Ok(())
+    }
     pub fn wait_vendor(&mut self, sub: u8, ms: u64) -> Option<Vec<u8>> {
         let is = |e: &[u8]| (e[0] == 0xFF && e.len() >= 3 && e[2] == sub).then(|| e.to_vec());
         if let Some(i) = self.later.iter().position(|p| matches!(p, Pkt::Event(e) if is(e).is_some())) { if let Some(Pkt::Event(e)) = self.later.remove(i) { return Some(e); } }
         self.wait(ms, is)
     }
 
-    /// Reset, load firmware if the chip needs it, ask what it can do.
+    /// The firmware, if the chip needs one
+    fn firmware(&mut self) -> Result<String, String> {
+        let (v, p) = (self.usb.vid, self.usb.pid);
+        if v == 0x8087 && p != 0x07DA { crate::intel::setup(self) } // (07da: a CSR chip under Intel's name)
+        else if crate::mediatek::is(v, p) { crate::mediatek::setup(self) }
+        else if crate::qualcomm::is(v, p) { crate::qualcomm::setup(self) }
+        else if crate::qualcomm::is_ar3012(v, p) && crate::qualcomm::ar3012(self)? { self.usb.gone = true; Err(String::from("Atheros AR3012: has its firmware and comes back with it")) }
+        else if self.usb.broadcom { crate::broadcom::setup(self) }
+        else { crate::realtek::setup(self) }
+    }
+    /// Reset, load firmware if the chip needs it, ask what it can do. A chip
+    /// that works without what it did not get is taken as it is.
     pub fn setup(&mut self, name: &str) -> Result<String, String> {
-        let what = if self.usb.vid == 0x8087 { crate::intel::setup(self)? } else { crate::realtek::setup(self)? };
+        let fw = self.firmware();
+        if self.usb.gone { return Err(fw.err().unwrap_or(String::from("the controller is gone"))); }
+        match (self.start(name), fw) {
+            (Ok(()), Ok(w)) => Ok(w),
+            (Ok(()), Err(e)) => Ok(format!("works from its ROM ({})", e)),
+            (Err(_), Err(e)) | (Err(e), Ok(_)) => Err(e),
+        }
+    }
+    fn start(&mut self, name: &str) -> Result<(), String> {
         self.sync(0x0C03, &[], 5000)?;
         let v = self.sync(0x1001, &[], 2000)?;
         (self.version, self.manufacturer) = (v[1], u16::from_le_bytes([v[5], v[6]]));
@@ -74,7 +100,7 @@ impl Hci {
         let b = self.sync(0x1005, &[], 2000)?;
         self.sco = b[3] as usize;
         // transparent voice over eSCO; chips of other makers often say so and garble it
-        self.wide = f[3] & 8 != 0 && f[4] & 0x80 != 0 && matches!(self.manufacturer, 2 | 70 | 93);
+        self.wide = f[3] & 8 != 0 && f[4] & 0x80 != 0 && (matches!(self.manufacturer, 70 | 93) || self.manufacturer == 2 && !matches!(self.usb.pid, 0x07DC | 0x0A2A));
         self.acl = (u16::from_le_bytes([b[4], b[5]]) as usize, u16::from_le_bytes([b[1], b[2]]) as usize);
         self.sync(0x0C01, &[0xFF, 0xFF, 0xFB, 0xFF, 0x07, 0xF8, 0xBF, 0x3D], 2000)?;
         if f[7] & 0x08 != 0 { let _ = self.sync(0x0C56, &[1], 2000); } // simple pairing
@@ -92,7 +118,7 @@ impl Hci {
             let (size, n) = (u16::from_le_bytes([b[1], b[2]]) as usize, b[3] as usize);
             if n > 0 && size > 0 { self.lepool = Some((n, size)); }
         }
-        Ok(what)
+        Ok(())
     }
 }
 

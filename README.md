@@ -114,7 +114,7 @@ run on it, from `bash` and `curl` to KDE Plasma 6 and Firefox.
 | **Filesystems** | ext3/ext4 root (JBD2 journal, extents, htree directories, page cache for large files, xattrs and POSIX ACLs). FAT12/16/32 and exFAT volumes read-write with long names; ext2/ext3/ext4 and NTFS volumes (USB disks, other partitions) read-write. Btrfs (subvolumes, zlib, LZO and zstd, checksums, all RAID levels, with a disk missing too) and XFS (versions 4 and 5) read-only. Swap on partitions and files. |
 | **USB** | xHCI (USB 2/3, MSI-X), and the older EHCI, OHCI and UHCI; hubs at any depth, HID keyboards and mice, mass storage, hot-plug. Serial adapters and modems (FTDI, Prolific, CP210x, CH340, boards with CDC ACM…) as `/dev/ttyUSB0` and `/dev/ttyACM0`. Every other device is reachable from user space through usbfs (`/dev/bus/usb`, libusb): fingerprint readers (libfprint/fprintd), `lsusb`, pyusb… |
 | **USB audio** | Headsets, microphones, speakers and converters (USB audio class 1 and 2), each as a sound card of its own, with their volume buttons. Tested with a simulated device, not with real ones yet. |
-| **Bluetooth** | Keyboards, mice, headphones with their buttons, headsets with a microphone, files to and from a phone (classic and Low Energy, secure pairing, A2DP music and HFP speech at 16 kHz through PipeWire), from KDE or with `bluetooth`. A stack of our own in Rust, `tnu-btd`. Tested with simulated devices, not with real ones yet. |
+| **Bluetooth** | Keyboards, mice, headphones with their buttons, headsets with a microphone, files to and from a phone (classic and Low Energy, secure pairing, A2DP music and HFP speech at 16 kHz through PipeWire), from KDE or with `bluetooth`. A stack of our own in Rust, `tnu-btd`. Controllers on USB of Intel (Wireless 7260 to BE211), Realtek, MediaTek, Qualcomm, Atheros and Broadcom, and dongles. Tested with simulated controllers and devices, not with real ones yet. |
 | **Sound** | Intel HD Audio codecs: speakers, headphones, line and microphone jacks. The microphones in the lid of Intel laptops (Cannon Lake to Raptor Lake), which are behind the audio DSP: the kernel loads the Sound Open Firmware (package `sof-firmware`, in kde-desktop) and takes their sound. The DSP part is tested against a simulated one, not on a real laptop yet. |
 | **Printers and scanners** | With the package `printing`: IPP over USB and on the network (AirPrint, IPP Everywhere) without drivers, older ones with CUPS's, scanners with SANE. They set themselves up. Tested with simulated printers, not with real ones yet. |
 | **Webcams** | USB cameras (UVC 1.0 to 1.5: YUYV, NV12, MJPEG, H.264, infrared) as `/dev/video*` with the V4L2 interface. Tested with a simulated camera and Firefox, not with a real one yet. |
@@ -295,7 +295,8 @@ are still simpler than Linux's:
   have no driver that we may use. WPA3 needs a driver that protects management
   frames (see [docs/wifi.md](docs/wifi.md)); it was tested with a simulated radio only.
 - **Not supported yet:** the microphones of AMD laptops, sound over SoundWire, the MIPI
-  cameras of the newest Intel laptops, the PCI Express side of Thunderbolt docks, and
+  cameras of the newest Intel laptops, Bluetooth controllers on PCI Express (some
+  laptops with Lunar Lake and later) or on a serial line, the PCI Express side of Thunderbolt docks, and
   LTE modems that are not a network adapter by themselves.
 - **Containers.** Podman runs, pulls and builds containers, for the administrator
   and for ordinary users, with limits of memory, processors, processes and disk
