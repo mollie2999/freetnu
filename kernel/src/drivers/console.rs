@@ -264,9 +264,10 @@ pub fn adopt(addr: u64, width: usize, height: usize, pitch: usize) {
         c.cursor_drawn = false;
         if !hidden && on_screen { c.redraw(); c.fb.flush(true); }
     }
-    let phys = crate::mm::paging::translate(crate::mm::paging::kernel_pml4(), addr).unwrap_or(0);
+    let at = |v: u64| crate::compat::bsd::freetnu_vtophys(v as *const u8);
+    let phys = at(addr);
     // (/dev/fb0 is one contiguous piece; a scattered framebuffer has none)
-    let end = crate::mm::paging::translate(crate::mm::paging::kernel_pml4(), addr + (pitch * height) as u64 - 1).unwrap_or(0);
+    let end = at(addr + (pitch * height) as u64 - 1);
     *FBINFO.lock() = if phys != 0 && end == phys + (pitch * height) as u64 - 1 {
         Some(FbInfo { phys, virt: addr, width, height, pitch, bpp: 32, rshift: 16, gshift: 8, bshift: 0 })
     } else { None };

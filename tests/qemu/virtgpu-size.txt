@@ -1,0 +1,17 @@
+# The window of the virtual machine is resized while a program looks (virgltest wait): the driver tells it, the
+# first mode is the new size, and the program shows a picture of it. (The text console stays as large as it was.)
+# tests/qemu/virtgpu.sh size does both parts; by hand:
+#   python3 tools/qemu_script.py build/freetnu.iso tests/qemu/virtgpu-size.txt --qemu-args "-smp 4 -cpu max -vga none -device virtio-vga -vnc 127.0.0.1:490
+#     -drive file=build/test/progs/progs.img,format=raw,if=ide,index=1" &
+#   once it says "waiting": tests/qemu/vncsize.py 6390 1440 900      (prints 1440x900)
+WAIT login:
+SEND root\n
+WAIT assword
+SEND freetnu\n
+WAIT #
+SEND mkdir -p /mnt/p; mount /dev/sda /mnt/p; (/mnt/p/uevent 40 &); /mnt/p/virgltest wait && echo SIZE"-OK"; sleep 1; echo mode=$(head -1 /sys/class/drm/card0-Virtual-1/modes)\n
+WAIT waiting
+WAIT SIZE-OK
+WAIT mode=1440x900
+SEND poweroff\n
+SLEEP 4

@@ -69,6 +69,8 @@ fn ops() -> Option<&'static Ops> { unsafe { OPS.load(Ordering::Acquire).as_ref()
 /// Does a driver image drive the display (rather than the firmware
 /// framebuffer of drivers/drm.rs)?
 pub fn active() -> bool { CARD.lock().is_some() }
+/// ... and does it calculate too (3D)?
+pub fn renders() -> bool { CARD.lock().as_ref().is_some_and(|c| c.render) }
 
 // ------------------------------------------------------------ errors
 
@@ -438,6 +440,21 @@ extern "C" fn card_up(bus: c_int, dev: c_int, func: c_int, driver: *const c_char
     gfxsysfs::add_card(&parent, 0, if render != 0 { Some(128) } else { None });
     if let Some(d) = pci { crate::drivers::gpu::bind(crate::drivers::gpu::static_name(&name), &d); }
     *CARD.lock() = Some(Card { pci, render: render != 0, driver: name });
+}
+
+/// The driver failed after it had attached: its card goes, programs get the
+/// simple one on the firmware framebuffer (drivers/drm.rs) again. Nothing
+/// calls the image any more: whatever it had locked stays locked.
+pub fn card_down() {
+    let Some(c) = CARD.lock().take() else { return };
+    OPS.store(core::ptr::null_mut(), Ordering::Release);
+    let parent = match c.pci { Some(d) => Parent::Pci(d), None => Parent::Platform("simple-framebuffer.0") };
+    gfxsysfs::remove_card(&parent, 0, if c.render { Some(128) } else { None });
+    let _ = vfs::unlink("/dev/dri/renderD128", false);
+    let mode = vfs::lookup("/dev/dri/card0", true).map_or(0o660, |n| n.inner.lock().mode & 0o777);
+    let _ = vfs::unlink("/dev/dri/card0", false);
+    let _ = vfs::create("/dev/dri/card0", Kind::Dev(Device::Dri), mode, 0, 27);
+    crate::drivers::drm::register_sysfs();
 }
 
 #[repr(C)]

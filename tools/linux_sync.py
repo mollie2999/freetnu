@@ -2,15 +2,16 @@
 """The graphics drivers taken from Linux: copy them, prove the copy.
 
 OpenBSD's DRM code (tools/drm_sync.py) has no driver for Intel's Xe graphics
-and none for NVIDIA's. Those two, xe and nouveau, come from Linux, where they
-have the MIT licence, and live in kernel/compat/bsd/fromlinux. They run on
-OpenBSD's port of the same DRM version.
+and none for NVIDIA's or for the card of a virtual machine that has 3D. Those,
+xe, nouveau and virtio, come from Linux, where they have the MIT licence, and
+live in kernel/compat/bsd/fromlinux. They run on OpenBSD's port of the same
+DRM version.
 
 A file is Linux's after a mechanical rewrite (REWRITE below: OpenBSD's names
 for a lock, a timer, a page) and with FreeTNU's changes inside `#ifdef __FreeTNU__`
 blocks: taking the blocks out gives the rewritten file back. Files whose
-licence is not MIT are never taken; what the drivers need of them is written
-again (fromlinux/SYNC lists those as `own`). The headers in fromlinux/include
+licence is not MIT (or BSD) are never taken; what the drivers need of them is
+written again (fromlinux/SYNC lists those as `own`). The headers in fromlinux/include
 are FreeTNU's, but for those SYNC names.
 
 usage: tools/linux_sync.py COMMAND [--src DIR]
@@ -41,9 +42,12 @@ def rewrite(text):
     return text
 
 def free(text):
-    """May the file be used under the MIT licence?"""
+    """May the file be used under the MIT licence, or a BSD one? (The headers
+    that describe virtio devices say in words that they are under the latter.)"""
     m = LICENCE.search(text)
-    if not m: return "Permission is hereby granted, free of charge" in text
+    if not m:
+        words = " ".join(text[:4000].replace("*", " ").split())
+        return "Permission is hereby granted, free of charge" in words or "Redistribution and use in source and binary forms, with or without modification, are permitted" in words
     return m.group(1).strip() in ("MIT", "GPL-2.0-only OR MIT", "GPL-2.0 OR MIT", "(GPL-2.0-only OR MIT)", "(GPL-2.0 OR MIT)")
 
 def origin(p):
@@ -76,7 +80,7 @@ def main():
                 blocks += n; print(f"{n:5} {p}")
             continue
         text = d.read(os.path.join(src, origin(p)))
-        if not free(text): print(f"{p}: not under the MIT licence"); bad += 1; continue
+        if not free(text): print(f"{p}: not under the MIT licence or a BSD one"); bad += 1; continue
         if a[0] == "pull":
             if not os.path.exists(here) or not d.patched(d.read(here)): d.write(here, rewrite(text))
         elif d.strip_freetnu(d.read(here)) != rewrite(text): print(f"{p}: is not Linux's file"); bad += 1

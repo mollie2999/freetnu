@@ -29,7 +29,9 @@ pub fn drawn(height: usize) -> Option<(usize, usize)> {
     }
     let end = BEHIND.swap(0, AcqRel) as usize;
     if end == 0 { return None; }
-    let first = FIRST.swap(u32::MAX, AcqRel) as usize;
+    // (none: another processor is in the middle of `painted`, and its first
+    // line went with the lines before)
+    let first = match FIRST.swap(u32::MAX, AcqRel) { u32::MAX => 0, f => f as usize };
     (first < end.min(height)).then(|| (first, end.min(height)))
 }
 

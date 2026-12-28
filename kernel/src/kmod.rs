@@ -668,17 +668,17 @@ pub fn give_up(what: &str, rip: u64) -> bool {
     let place = at.map(|i| format!("{}+{:#x}", images[i].name, rip - images[i].base)).unwrap_or_else(|| format!("{:#x}", rip));
     let wlan = images.last().map_or(false, |i| crate::drivers::wlan::FROM_LINUX.contains(&i.name.as_str()));
     let nvidia = images.last().map_or(false, |i| i.name.starts_with("nvidia"));
-    let whose = images.last().filter(|_| start && wlan).map(|i| (i.name.clone(), i.base, i.base + i.pages * PAGE));
+    let whose = images.last().filter(|_| start).map(|i| (i.name.clone(), i.base, i.base + i.pages * PAGE));
     if start { if let Some(i) = images.last_mut() { i.state = State::Failed(-5); } }
     drop(images);
     STARTING.store(0, Ordering::Relaxed);
     if start { LOADER.store(0, Ordering::Relaxed); }
     crate::klog!("\x1b[31mkmod: a driver failed: {} at {}\x1b[0m", what, place);
-    if start && !wlan { crate::drivers::gpu::give_up(nvidia); }
     if let Some((name, lo, hi)) = whose {
+        // (first: what it still has to do would find its card with somebody else)
         extern "C" { fn freetnu_config_forget(lo: u64, hi: u64); }
         unsafe { freetnu_config_forget(lo, hi); }
-        crate::drivers::wlan::give_up(&name);
+        if wlan { crate::drivers::wlan::give_up(&name); } else { crate::drivers::gpu::give_up(nvidia); }
     }
     true
 }
@@ -797,6 +797,7 @@ pub fn init() {
     crate::drivers::gpu::export_symbols();
     crate::drivers::pcipower::export_symbols();
     crate::compat::gfx::export_symbols();
+    crate::drivers::virtio::gpu::export_symbols();
     crate::compat::nvidia::export_symbols();
     let id = build_id();
     if id.is_empty() { crate::klog!("kmod: this kernel has no build id: driver images cannot be loaded"); }

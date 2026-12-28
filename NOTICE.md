@@ -36,6 +36,12 @@ FreeTNU's own code is under the BSD 2-Clause license (see `LICENSE`).
   (BSD 2-Clause and ISC, © 2014, 2017 Kevin Lo, © 2015-2016 Andriy Voskoboinyk) and
   OpenBSD's `rtwn` (ISC, © 2010 Damien Bergamini, © 2015 Stefan Sperling, © 2016
   Nathanial Sloss), whose table of initial values it uses.
+- **Graphics drivers written for Linux** (`kernel/compat/bsd/fromlinux`): `xe`
+  (© Intel Corporation), `nouveau` (© Red Hat Inc. and others) and `virtio` (virtio-gpu,
+  © 2015 Red Hat, Inc.) are Linux's files under the MIT licence, with their notices.
+  The headers of the virtio devices (`include/uapi/linux/virtio_*.h`) are under the
+  BSD 3-Clause licence, © IBM Corporation and others. `fromlinux/SYNC` lists all of
+  them and marks what is ours.
 - **iPhone hotspot** (`kernel/compat/bsd/freetnu/if_ipheth.c`): written for OpenBSD's
   interfaces after the protocol as FreeBSD's `if_ipheth.c` (BSD 2-Clause) and Linux's
   driver describe it. The file has the notices.

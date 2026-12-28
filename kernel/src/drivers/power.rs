@@ -231,7 +231,10 @@ pub fn attr_write(id: u16, data: &[u8]) -> i64 {
         },
         A_MEM_SLEEP => match v {
             "s2idle" => { MEM.store(1, Relaxed); data.len() as i64 }
-            "deep" if super::sleep::deep().is_ok() => { MEM.store(2, Relaxed); data.len() as i64 }
+            "deep" => match super::sleep::deep() {
+                Ok(()) => { MEM.store(2, Relaxed); data.len() as i64 }
+                Err(e) => { crate::klog!("PM: no suspend to RAM: {}", e); -22 }
+            },
             _ => -22,
         },
         A_ALARM => {

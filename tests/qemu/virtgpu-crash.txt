@@ -1,0 +1,26 @@
+# A graphics driver that fails as it starts: its card goes, programs get the
+# simple one on the firmware framebuffer, the text console stays. And what the
+# driver had begun ends with it: its watch once found that the host "does not
+# answer" and took the device from the simple driver, which then showed 9
+# pictures a second. tests/qemu/virtgpu.sh crash runs it with
+#   -device virtio-gpu-test-pci,id=vg,start=lost (or virtio-gpu-pci)
+#   and kmodcrash=virtio_gpu virtio_gpu.wait=2 on the kernel's command line
+# (or -vga std and gfx=bochs kmodcrash=bochs)
+WAIT login:
+SEND root\n
+WAIT assword
+SEND freetnu\n
+WAIT #
+SEND mkdir -p /mnt/p; mount /dev/sda /mnt/p; dmesg | grep "a driver failed"; readlink /sys/dev/char/226:0; ls /dev/dri; /mnt/p/kms; echo EN"DED"\n
+WAIT a driver failed
+WAIT platform/simple-framebuffer.0/drm/card0
+WAIT KMS-OK
+WAIT FB-OK
+WAIT ENDED
+SLEEP 6
+SEND /mnt/p/kms; dmesg | grep -q "is started again" || echo STILL"-OK"\n
+WAIT KMS-OK
+WAIT FB-OK
+WAIT STILL-OK
+SEND poweroff\n
+SLEEP 3

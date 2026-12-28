@@ -31,7 +31,7 @@ use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use spin::Mutex;
 
 const CRTC: u32 = 31;
@@ -122,6 +122,11 @@ struct Screen {
     stale: bool,
 }
 static SCREEN: Mutex<Screen> = Mutex::new(Screen { master: 0, shown: None, by: 0, owner_tgid: 0, active: false, mode: None, dpms: 0, last_flip: 0, stale: true });
+
+/// `Screen::by`, for the clock's interrupt.
+static BY: AtomicUsize = AtomicUsize::new(0);
+/// A virtual machine's host has the last picture (drivers/virtio/gpu.rs).
+pub fn answered() { crate::proc::tell(BY.load(Ordering::Relaxed) as u64); }
 
 /// Numbers of framebuffers and blobs are the same for all open files.
 static NEXT_ID: AtomicU32 = AtomicU32::new(1000);
@@ -363,6 +368,7 @@ fn paint(parts: Option<&[Rect]>) {
         }
         super::fb::painted(r.y0 as usize, r.y1 as usize);
     }
+    super::virtio::gpu::picture();
 }
 
 /// `r` lies within the framebuffer and the screen. False: no longer wanted.
@@ -449,6 +455,7 @@ impl Drop for Card {
             // greeter's KWin still runs, and stops it a few seconds later
             if s.by == key {
                 s.by = 0;
+                BY.store(0, Ordering::Relaxed);
                 s.shown = None;
                 s.active = false;
                 core::mem::replace(&mut s.owner_tgid, 0)
@@ -470,13 +477,18 @@ impl DevFile for Card {
     fn node(&self) -> Option<Arc<Node>> { Some(self.node.clone()) }
     fn stamp(&self) -> Option<u64> { Some(self.key() as u64) }
     fn poll(&self) -> u16 {
-        let now = uptime_us();
+        let now = super::virtio::gpu::shown(uptime_us());
         POLLOUT | if self.my.lock().events.iter().any(|e| e.0 <= now) { POLLIN } else { 0 }
     }
-    fn edge(&self) -> u64 { let now = uptime_us(); let m = self.my.lock(); m.past + m.events.iter().filter(|e| e.0 <= now).count() as u64 }
-    fn until(&self) -> u64 { self.my.lock().events.iter().map(|e| e.0.div_ceil(1000)).min().unwrap_or(0) }
-    fn read(&self, buf: &mut [u8]) -> i64 {
+    fn edge(&self) -> u64 { let now = super::virtio::gpu::shown(uptime_us()); let m = self.my.lock(); m.past + m.events.iter().filter(|e| e.0 <= now).count() as u64 }
+    /// (one that is due and waits for a virtual machine's host is told of by
+    /// `answered`; the time is for a host that is silent)
+    fn until(&self) -> u64 {
         let now = uptime_us();
+        self.my.lock().events.iter().map(|e| if e.0 < now { now + 2000 } else { e.0 }.div_ceil(1000)).min().unwrap_or(0)
+    }
+    fn read(&self, buf: &mut [u8]) -> i64 {
+        let now = super::virtio::gpu::shown(uptime_us());
         let mut out = Vec::new();
         {
             let mut m = self.my.lock();
@@ -535,6 +547,7 @@ impl Card {
             if s.shown.is_none() || s.by != self.key() { s.stale = true; }
             s.shown = Some((id, fb));
             s.by = self.key();
+            BY.store(s.by, Ordering::Relaxed);
             s.active = true;
             core::mem::replace(&mut s.owner_tgid, tgid) != tgid
         };

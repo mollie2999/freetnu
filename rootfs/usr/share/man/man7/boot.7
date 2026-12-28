@@ -257,6 +257,9 @@ Without it they go only to the buffer that
 shows once the units have started.
 .It Cm nocd
 Leave CD and DVD drives alone.
+.It Cm gfx=safe
+Load no graphics driver: the display stays as the firmware left it, and
+programs draw with the processor.
 .It Cm guard=off
 Stop with a page that says why when a driver fails.
 By default the kernel leaves the failing device out and goes on; which it
@@ -371,6 +374,14 @@ Make a kernel access to user memory outside a system call a kernel panic.
 By default it is logged and allowed.
 .It Cm snd.debug=1
 Log every request to the sound device in the kernel log.
+.It Cm virgl=0
+In a virtual machine whose host offers 3D
+.Pq virtio-gpu ,
+use only its display.
+.It Cm virtio_gpu.wait= Ns Ar seconds
+How long the host may leave the driver of that display without an answer
+before the device is started again.
+The default is 60.
 .It Cm wlansim
 Add a simulated wireless adapter.
 .It Cm vtd=keep
