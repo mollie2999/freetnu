@@ -10,6 +10,10 @@ tnu-update status           # version, server, keys, boot disk
 tnu-update history
 ```
 
+On a system that is made from FreeTNU, such as astraOS, `tnu-update` brings FreeTNU up to date below it and
+leaves alone what that system has made of it; the system itself has its own command (`astra-update`). See
+"Systems made from FreeTNU" in `man tnu-update`.
+
 `tnu-update` reads `/etc/tnu-update.conf`:
 
 ```
