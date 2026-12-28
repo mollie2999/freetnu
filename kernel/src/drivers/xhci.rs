@@ -826,7 +826,12 @@ impl Hc {
             if !slow || !self.nap(chan(at / 16), 20) { core::hint::spin_loop(); }
         };
         self.code = ev[2] >> 24;
-        if ev[2] >> 24 != 1 { crate::klog!("xhci: command {} failed (code {})", (t[3] >> 10) & 0x3F, ev[2] >> 24); return None; }
+        if self.code != 1 {
+            // (an endpoint that is to stop and has stopped by itself: nothing is wrong)
+            let k = (t[3] >> 10) & 0x3F;
+            if (k, self.code) != (15, 19) { crate::klog!("xhci: command {} failed (code {})", k, self.code); }
+            return None;
+        }
         Some(ev)
     }
 

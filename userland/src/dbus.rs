@@ -107,7 +107,13 @@ impl W {
     pub fn align(&mut self, n: usize) { while self.b.len() % n != 0 { self.b.push(0); } }
     pub fn y(&mut self, x: u8) { self.b.push(x); }
     pub fn u(&mut self, x: u32) { self.align(4); self.b.extend_from_slice(&x.to_le_bytes()); }
-    pub fn s(&mut self, x: &str) { self.u(x.len() as u32); self.b.extend_from_slice(x.as_bytes()); self.b.push(0); }
+    /// (the bus shows who sends a zero inside a text the door)
+    pub fn s(&mut self, x: &str) {
+        let n = x.bytes().filter(|b| *b != 0).count();
+        self.u(n as u32);
+        self.b.extend(x.bytes().filter(|b| *b != 0));
+        self.b.push(0);
+    }
     pub fn g(&mut self, x: &str) { self.b.push(x.len() as u8); self.b.extend_from_slice(x.as_bytes()); self.b.push(0); }
     pub fn put(&mut self, x: &Val) {
         match x {

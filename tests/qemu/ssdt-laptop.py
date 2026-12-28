@@ -3,7 +3,8 @@
 mains, lid and the WMI switches of an ASUS (charge limit, power profile,
 keyboard light), over the ports of devices/dev-testlaptop.c. For QEMU's
 -acpitable sig=SSDT,rev=2,data=FILE -device testlaptop,id=lap.
-usage: ssdt-laptop.py FILE"""
+usage: ssdt-laptop.py FILE [odd]    (odd: a battery whose names are bytes with
+a zero, a control character and a letter of no alphabet inside, as some have)"""
 import struct, sys
 
 def pkg(b):
@@ -15,6 +16,7 @@ def pkg(b):
     return bytes([0x80 | n & 15, n >> 4 & 255, n >> 12]) + b
 def num(v): return b"\x0c" + struct.pack("<I", v)
 def text(s): return b"\x0d" + s.encode() + b"\0"
+def data(b): return b"\x11" + pkg(b"\x0a" + bytes([len(b)]) + b)
 def name(n, v): return b"\x08" + n + v
 def device(n, b): return b"\x5b\x82" + pkg(n + b)
 def method(n, args, b): return b"\x14" + pkg(n + bytes([args]) + b)
@@ -37,8 +39,10 @@ regs = [b"XSTA", b"XRAT", b"XCHG", b"XVOL", b"XMNS", b"XLIM", b"XPRO", b"XLGT"]
 ports = b"\x5b\x80" + b"XPRT" + b"\x01" + b"\x0b\xc0\x05" + b"\x0a\x20" + b"\x5b\x81" + pkg(b"XPRT" + b"\x03" + b"".join(map(field, regs)))
 
 FULL = 50000
+ODD = "odd" in sys.argv[2:]
+names = (data(b"01AV4\x0154\0\xff\x1b[1m\0"), data(b" 6\xb2\x0142\0\0\0"), text("LiP"), data(b"SMP\0\0\x07")) if ODD else (text("ASUS Battery"), text("0042"), text("LION"), text("ASUSTeK"))
 battery = device(b"BAT0", name(b"_HID", eisa("PNP0C0A")) + name(b"_UID", b"\0") + method(b"_STA", 0, ret(num(0x1F)))
-    + name(b"XBIF", package(num(0), num(63000), num(FULL), num(1), num(11550), num(5000), num(2500), num(1), num(1), text("ASUS Battery"), text("0042"), text("LION"), text("ASUSTeK")))
+    + name(b"XBIF", package(num(0), num(63000), num(FULL), num(1), num(11550), num(5000), num(2500), num(1), num(1), *names))
     + method(b"_BIF", 0, ret(b"XBIF"))
     + name(b"XBST", package(num(0), num(0), num(0), num(0)))
     + method(b"_BST", 0, b"".join(store(r, index(b"XBST", i)) for i, r in enumerate(regs[:4])) + ret(b"XBST")))

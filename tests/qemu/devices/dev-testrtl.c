@@ -1,10 +1,13 @@
-/* testrtl: Realtek's PCIe Wi-Fi cards as far as the driver rtw88 sees them, with two access points behind them.
+/* testrtl, usb-testrtl: Realtek's Wi-Fi cards as far as the driver rtw88 sees them, on PCI Express and on USB, with two
+ * access points behind them.
  *
  * Not part of QEMU; built like dev-testcam.c (docs/testing.md), in hw/misc. No firmware runs here: this answers as it
  * would. There are the power switch (what is off reads 0xea and forgets what is written), the efuse, the loader with
  * its checksum, the list of the pages, both kinds of rings, the mailbox and the commands in packets, the keys, the radio
  * with its channel, the calibrations as far as they are waited for, the scan that the newer firmware does by itself.
  *   chip=        8812ae 8821ae 8723be (descriptors with an OWN bit), 8192ee 8821ce 8822ce (buffer descriptors)
+ *                usb-testrtl: 8812au 8821au 8723bu 8192eu 8821cu 8822cu, 8192fu, 8188gu (-device qemu-xhci -device usb-testrtl,...):
+ *                pipes instead of rings; the sum over each description and the pipe of each queue are looked at
  *   netdev=      where both access points lead (-netdev user,id=n -device testrtl,chip=8821ae,netdev=n)
  *   ssid= pass=  a network with WPA2 ("FreeTNU-RTL", "freetnu-wifi") on channel 36, or 6 where there is no 5 GHz;
  *                the open one is on channel 6, or 11: SSID-Open
@@ -26,6 +29,8 @@
 #include "hw/pci/pci_device.h"
 #include "hw/pci/msi.h"
 #include "hw/pci/pcie.h"
+#include "hw/usb/usb.h"
+#include "../usb/desc.h"
 #include "hw/core/qdev-properties.h"
 #include "net/net.h"
 #include "crypto/hash.h"
@@ -37,7 +42,8 @@
 #define TYPE_TESTRTL "testrtl"
 OBJECT_DECLARE_SIMPLE_TYPE(Rtl, TESTRTL)
 
-enum { SIG_JAGUAR, SIG_N, SIG_21C, SIG_22C };       /* how the strength of the signal is told */
+enum { SIG_JAGUAR, SIG_N, SIG_21C, SIG_22C, SIG_F };        /* how the strength of the signal is told */
+#define OLD_N(s) ((s)->c->sig == SIG_N || (s)->c->sig == SIG_F)     /* the registers of 802.11n */
 typedef struct {
     const char *name; uint16_t id;
     bool own, big, two;                             /* OWN bits; the later processor; 2.4 GHz only */
@@ -51,6 +57,18 @@ static const Chip chips[] = {
     { "8821ce", 0xc821, false, true, false, 48, SIG_21C, 0x10000, 0x00001000, 512, 0xd0 },
     { "8822ce", 0xc822, false, true, false, 48, SIG_22C, 0x10000, 0x08003000, 512, 0x120 },
 };
+static const Chip sticks[] = {
+    { "8812au", 0x8812, true, false, false, 40, SIG_JAGUAR, 0, 0x08002000, 512, 0xd7 },
+    { "8821au", 0x0811, true, false, false, 40, SIG_JAGUAR, 0, 0x00001000, 512, 0x107 },
+    { "8723bu", 0xb720, true, false, true, 40, SIG_N, 0, 0x00003000, 512, 0x107 },
+    { "8192eu", 0x818b, true, false, true, 40, SIG_N, 0, 0x08002000, 512, 0xd7 },
+    { "8821cu", 0xc811, true, true, false, 48, SIG_21C, 0, 0x00001000, 512, 0x107 },
+    { "8822cu", 0xc82c, true, true, false, 48, SIG_22C, 0, 0x08003000, 512, 0x157 },
+    { "8192fu", 0xf192, true, false, true, 40, SIG_F, 0, 0x08001000, 512, 0x107 },
+    { "8188gu", 0xb711, true, false, true, 40, SIG_F, 0, 0, 512, 0x11a },
+};
+#define IS_F(s) ((s)->c->id == 0xf192)
+#define IS_G(s) ((s)->c->id == 0xb711)
 /* the rings: where they are, the bit or the index that says "look", the interrupt when one is done */
 enum { BK, BE, VI, VO, BCN, MG, HI, H2C, NQ };
 static const char *const qname[NQ] = { "BK", "BE", "VI", "VO", "beacon", "management", "high", "command" };
@@ -70,6 +88,9 @@ typedef struct { uint8_t *b; int n; } Msg;          /* the 24 bytes that describ
 struct Rtl {
     PCIDevice dev;
     MemoryRegion io, bar;
+    void *usb;                                      /* the stick this is, if it is one */
+    uint32_t opt, pad;                              /* what it keeps while it is off the bus: 0x74, 0xc4 */
+    uint32_t side_reg[64];                          /* 8188gu: what else is at 0x80 to 0xff */
     NICState *nic;
     NICConf conf;
     char *chip, *ssid, *pass, *fw;
@@ -106,8 +127,10 @@ static int64_t now(void) { return qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL); }
 
 /* ---- interrupts ---- */
 
+static void usb_wake(Rtl *s);
 static void irq(Rtl *s)
 {
+    if (s->usb) { return; }
     bool v = (L(s, 0xb4) & L(s, 0xb0)) || (L(s, 0xbc) & L(s, 0xb8)) || (s->c->big && (L(s, 0x10bc) & L(s, 0x10b8)));
     if (msi_enabled(&s->dev)) {
         if (v && !s->level) {                       /* (a message is only sent when it begins) */
@@ -130,11 +153,12 @@ static void raise_irq(Rtl *s, uint32_t a, uint32_t bits) { S(s, a, L(s, a) | bit
 
 /* which queues are stopped; bit 15 of the newer cards is no queue: receive descriptors get a running number */
 static int stopped(Rtl *s) { return s->reg[0x301] & (s->c->own ? 0xff : 0x7f); }
-static bool rx_on(Rtl *s) { return s->on && (Wd(s, 0x100) & 0x8a) == 0x8a && !(s->reg[0x286] & 4) && L(s, s->c->own ? 0x340 : 0x338) && !stopped(s) && !s->hang && !s->dead; }
+static bool rx_on(Rtl *s) { if (s->usb) { return s->on && (Wd(s, 0x100) & 0x8a) == 0x8a && !(s->reg[0x286] & 4) && !s->dead; } return s->on && (Wd(s, 0x100) & 0x8a) == 0x8a && !(s->reg[0x286] & 4) && L(s, s->c->own ? 0x340 : 0x338) && !stopped(s) && !s->hang && !s->dead; }
 
 static void rx_flush(Rtl *s)
 {
     bool any = false;
+    if (s->usb) { usb_wake(s); return; }
     while (!g_queue_is_empty(&s->rx) && rx_on(s)) {
         Msg *m = g_queue_peek_head(&s->rx);
         if (s->c->own) {
@@ -201,7 +225,7 @@ static void from_air(Rtl *s, Ap *a, const uint8_t *f, int n, int rate, int enc)
         switch (s->c->sig) {
         case SIG_JAGUAR: if (rate < 4) { q[5] = s->c->id == 0x8812 ? 5 << 5 | 14 : 4 << 5 | 10; } else { q[0] = q[1] = 60; stw_le_p(q + 2, a->chan); } break;
         case SIG_N: q[0] = q[1] = 30; q[4] = 120; q[5] = rate < 4 ? 6 << 5 | 5 : 0; break;
-        case SIG_21C: q[0] = rate < 4 ? 0 : 1; q[1] = 60; if (rate < 4) { q[13] = 3 << 5 | 14; } else { q[15] = (Wd(s, 0x668) >> 7 & 3) << 4; } break;
+        case SIG_F: case SIG_21C: q[0] = rate < 4 ? 0 : 1; q[1] = 60; if (rate < 4) { q[13] = 3 << 5 | 14; } else { q[15] = (Wd(s, 0x668) >> 7 & 3) << 4; } break;
         case SIG_22C: q[0] = rate < 4 ? 0 : 1; q[1] = 60; q[6] = a->chan; if (rate < 4) { q[2] = (s->reg[0x1a98] >> 6 & 3) << 4 | (s->reg[0x1a73] & 15); q[16] = 60; q[19] = q[2]; } else { q[2] = 60; } break;
         }
     }
@@ -523,7 +547,7 @@ static void packet(Rtl *s, const uint8_t *p, int n)
 static void cpu_step(void *o)
 {
     Rtl *s = o;
-    if (!s->on || !(s->reg[3] & 4)) { return; }
+    if (!s->on || !(IS_G(s) ? s->reg[0x83] & 1 : s->reg[3] & 4)) { return; }
     s->runs = true; s->reg[s->c->big ? 0x81 : 0x80] |= s->c->big ? 0x80 : 0x40;
     if (s->c->big) { static const uint8_t f[] = { 0x19, 0, 0, 0, 0, 0, 0, 0, 0, 0 }; memcpy(s->reg + 0x1a0, f, sizeof(f)); }
     SAY(s, "the firmware runs");
@@ -567,9 +591,9 @@ static void sent(Rtl *s, int q, uint8_t *d, uint8_t *f, int n)
     if ((w0 >> 16 & 0xff) != s->c->desc && q != H2C) { ERR(s, "ring %s: the frame begins at %u", qname[q], w0 >> 16 & 0xff); }
     if ((w0 & 0xffff) != n) { ERR(s, "ring %s: a frame of %u bytes in a buffer of %d", qname[q], w0 & 0xffff, n); }
     if (q == H2C) { packet(s, f, n); return; }
-    if (!(w0 >> 26 & 1)) { ERR(s, "ring %s: a frame without an end", qname[q]); }
+    if (!(w0 >> 26 & 1) != IS_F(s)) { ERR(s, "ring %s: a frame without an end", qname[q]); }
     if (q == BCN) {                                 /* what the firmware keeps, or the firmware itself */
-        uint32_t at = s->c->big ? (Wd(s, 0x204) & 0xfff) * 128 : s->reg[0x209] * (s->c->id == 0x8812 ? 512 : 256);
+        uint32_t at = s->c->big ? (Wd(s, 0x204) & 0xfff) * 128 : s->reg[0x209] * (s->c->id == 0x8812 ? 512 : s->usb && (s->c->id == 0xb720 || s->c->id == 0x0811) ? 128 : 256);
         if (!(s->reg[0x101] & 1)) { ERR(s, "pages for the firmware, and that way is closed"); }
         if (at + s->c->desc + n > 0x40000) { ERR(s, "pages for the firmware at %x", at); return; }
         memcpy(s->pages + at, d, s->c->desc); memcpy(s->pages + at + s->c->desc, f, n);
@@ -640,9 +664,11 @@ static void kick(Rtl *s, int q)
 
 /* ---- registers ---- */
 
+static void usb_empty(Rtl *s);
 static void drop(Rtl *s)
 {
     Msg *m;
+    usb_empty(s);
     while ((m = g_queue_pop_head(&s->rx))) { g_free(m->b); g_free(m); }
     s->kicks = 0; s->runs = s->checked = false; s->looks = s->told_n = 0; timer_del(s->cpu); timer_del(s->scan); timer_del(s->fail);
     if (!s->dead) { gone(s); }                      /* (nobody has told the network of a failure) */
@@ -670,9 +696,9 @@ static uint32_t rd(Rtl *s, uint32_t a)
     if (off(s, a)) { return 0xeaeaeaea; }
     if ((r = radio(s, a))) { return *r; }
     switch (a) {
-    case 0x04: return v | 1 << 17;                  /* the power is good */
+    case 0x04: return IS_G(s) ? v : v | 1 << 17;    /* the power is good */
     case 0x80: if (!s->c->big && (v & 1) && fw_there(s)) { v |= 4; S(s, a, v); } return v;
-    case 0xf0: return s->c->version;
+    case 0xf0: return IS_G(s) ? v : s->c->version;
     case 0x350: return s->hang && (v >> 26 & 1) ? v | 3 << 24 : v;
     case 0x418: return v | 0xffff << 16;            /* no frame waits */
     case 0x204: return s->c->big ? v : (v & 0xffff0000) | Wd(s, 0x200);     /* all pages are free */
@@ -690,8 +716,9 @@ static uint32_t rd(Rtl *s, uint32_t a)
         case 0xd04: case 0xd08: case 0xd44: case 0xd48: return s->rf[p][s->reg[0x8b0]] & 0xfffff;
         }
     }
-    if (s->c->sig == SIG_N) {
+    if (OLD_N(s)) {
         switch (a) {
+        case 0xe98: case 0xea8: case 0xeb8: case 0xec8: return s->c->sig == SIG_F ? 0x1ff : v;     /* (that shot is over) */
         case 0x8a0: case 0x8b8: return s->rf[0][L(s, 0x824) >> 23 & 0xff] & 0xfffff;
         case 0x8a4: case 0x8bc: return s->rf[1][L(s, 0x82c) >> 23 & 0xff] & 0xfffff;
         case 0xe94: case 0xea4: case 0xeb4: case 0xec4: return 0x100 << 16;
@@ -725,6 +752,7 @@ static void rf_write(Rtl *s, int p, int a, uint32_t v)
     if (a == 0x42) { v = (v & ~0xfc7e) | 0x1a << 10 | 0x1a << 1; }
     s->rf[p][a] = v & 0xfffff;
 }
+#define FW_AT(s) (IS_F(s) ? 0x4000 : 0x1000)
 static void rtl_write(void *o, hwaddr at, uint64_t val, unsigned size)
 {
     Rtl *s = o; uint32_t a = at & ~3, sh = (at & 3) * 8, m = (size == 4 ? ~0u : (1u << size * 8) - 1) << sh, old = L(s, a), v = (old & ~m) | ((uint32_t)val << sh & m), w = v & m, *r;
@@ -732,12 +760,12 @@ static void rtl_write(void *o, hwaddr at, uint64_t val, unsigned size)
     if (s->log > 1) { fprintf(stderr, "rtl: %.2f ms: %x = %x (%u)\n", qemu_clock_get_us(QEMU_CLOCK_VIRTUAL) / 1e3, (int)at, (uint32_t)val, size); }
     if (off(s, a)) { return; }
     if ((r = radio(s, a))) { rf_write(s, (r - s->rf[0]) / 256, (r - s->rf[0]) % 256, (*r & ~m) | w); return; }
-    if (!s->c->big && (s->reg[0x80] & 1) && a >= 0x1000 && a < 0x2000) {
-        uint32_t p = (s->reg[0x82] & 7) * 4096 + a - 0x1000;
+    if (!s->c->big && (s->reg[0x80] & 1) && a >= FW_AT(s) && a < FW_AT(s) + 0x1000) {
+        uint32_t p = (s->reg[0x82] & 7) * 4096 + a - FW_AT(s);
         stl_le_p(s->ram + p, v); s->fw_n = MAX(s->fw_n, p + 4); s->reg[0x80] |= 0x80; return;
     }
     /* (the radio's own wires and the antenna's: Linux's drivers write them early) */
-    if (a >= 0x800 && a < 0x1000 && (s->reg[2] & 3) != 3 && a != 0xc00 && a != 0xe00 && a != 0x974) { ERR(s, "register %x of the radio is written while that part is off", a); }
+    if (a >= 0x800 && a < 0x1000 && (IS_G(s) ? (L(s, 4) & 0x07030000) != 0x07030000 : (s->reg[2] & 3) != 3) && a != 0xc00 && a != 0xe00 && a != 0x974) { ERR(s, "register %x of the radio is written while that part is off", a); }
     switch (a) {
     case 0x00:
         if ((v & ~old) >> 26 & 1) {
@@ -748,6 +776,7 @@ static void rtl_write(void *o, hwaddr at, uint64_t val, unsigned size)
         if (((old & ~v) >> 24 & 1) && s->hang) { SAY(s, "the bus part is reset: it hangs no more"); s->hang = 0; }
         break;
     case 0x04:
+        if (IS_G(s)) { break; }
         if (w >> 9 & 1) { if (s->on) { power(s, false); } v &= ~(1 << 9); }
         if (w >> 8 & 1) { power(s, true); v &= ~(1 << 8); }
         break;
@@ -800,15 +829,14 @@ static void rtl_write(void *o, hwaddr at, uint64_t val, unsigned size)
         for (int q = 0; q < H2C; q++) { if (a == own_q[q].base) { s->at[q] = v; } }
         if (a == 0x340) { s->rx_at = 0; }
         if (a == 0x284) { qemu_bh_schedule(s->bh); }
-        if (s->c->sig == SIG_JAGUAR && (a == 0xc90 || a == 0xe90)) { rf_write(s, a == 0xe90, v >> 20 & 0xff, v); }
-        if (s->c->sig == SIG_N && (a == 0x840 || a == 0x844)) { rf_write(s, a == 0x844, v >> 20 & 0xff, v); }
     } else {
         for (int q = 0; q < NQ; q++) { if (bd_q[q].idx && a == bd_q[q].idx && (m & 0xffff)) { stw_le_p(s->reg + a + 2, old >> 16); kick(s, q); } }
         if (a == 0x3b4) { stw_le_p(s->reg + a + 2, old >> 16); qemu_bh_schedule(s->bh); }
-        if (s->c->sig == SIG_N && (a == 0x840 || a == 0x844)) { rf_write(s, a == 0x844, v >> 20 & 0xff, v); }
-        if (s->c->sig == SIG_21C && (a == 0xc90 || a == 0xe90)) { rf_write(s, a == 0xe90, v >> 20 & 0xff, v); }
-        if (s->c->sig == SIG_22C && (a == 0x1808 || a == 0x4108)) { rf_write(s, a == 0x4108, v >> 20 & 0xff, v); }
     }
+    /* (the radio is reached the same way on every bus) */
+    if (OLD_N(s) && (a == 0x840 || a == 0x844)) { rf_write(s, a == 0x844, v >> 20 & 0xff, v); }
+    if ((s->c->sig == SIG_JAGUAR || s->c->sig == SIG_21C) && (a == 0xc90 || a == 0xe90)) { rf_write(s, a == 0xe90, v >> 20 & 0xff, v); }
+    if (s->c->sig == SIG_22C && (a == 0x1808 || a == 0x4108)) { rf_write(s, a == 0x4108, v >> 20 & 0xff, v); }
 }
 static const MemoryRegionOps rtl_ops = { .read = rtl_read, .write = rtl_write, .endianness = DEVICE_LITTLE_ENDIAN, .valid = { .min_access_size = 1, .max_access_size = 4, .unaligned = true }, .impl = { .min_access_size = 1, .max_access_size = 4, .unaligned = true } };
 
@@ -817,12 +845,13 @@ static void burn(Rtl *s)
 {
     uint8_t map[1024]; int n = 0;
     memset(map, 0xff, sizeof(map)); memset(s->efuse, 0xff, sizeof(s->efuse));
-    map[0] = 0x29; map[1] = 0x81;
+    map[0] = IS_G(s) ? 0x95 : 0x29; map[1] = 0x81;
     memset(map + 0x10, 0x2a, 0xa8);                 /* how strongly it sends */
     for (int p = 0; p < 4; p++) { map[0x10 + 42 * p + 11] = 0x02; }
     map[0xb8] = 0x7f; map[0xb9] = 0x20; map[0xba] = 0x1a; map[0xbb] = 0; map[0xbc] = map[0xbd] = map[0xbe] = map[0xbf] = map[0xc0] = 0;
     map[0xc1] = s->c->id == 0xb723 || s->c->id == 0xc821 ? 0x20 : 0; map[0xc2] = 0; map[0xc3] = 1; map[0xc4] = 1; map[0xc5] = 0; map[0xc6] = map[0xc7] = 0; map[0xc8] = 0; map[0xc9] = 0; map[0xca] = 0;
-    if (s->c->mac != 0xd0) { map[0xd0] = map[0xd1] = 0x1a; }
+    if (IS_G(s)) { memset(map + 0x20, 0x2a, 11); map[0x2b] = 2; map[0xc8] = 0x7f; map[0xc9] = 0x20; map[0xca] = 0x1a; map[0x131] = 0; map[0x13b] = 0xff; }
+    if (s->c->id == 0xc822 || s->c->id == 0xc82c) { map[0xd0] = map[0xd1] = 0x1a; }
     memcpy(map + s->c->mac, s->conf.macaddr.a, 6); stw_le_p(map + s->c->mac + 6, 0x10ec); stw_le_p(map + s->c->mac + 8, s->c->id);
     for (int b = 0; b < 128; b++) {
         int off = 0;
@@ -833,25 +862,14 @@ static void burn(Rtl *s)
     }
     SAY(s, "%d bytes in the efuse", n);
 }
-static void rtl_realize(PCIDevice *dev, Error **errp)
+/* What both kinds have. */
+static bool common(Rtl *s, DeviceState *dev, Error **errp)
 {
-    Rtl *s = TESTRTL(dev);
-    for (int i = 0; i < ARRAY_SIZE(chips); i++) { if (!s->chip || !strcmp(s->chip, chips[i].name)) { s->c = &chips[i]; break; } }
-    if (!s->c) { error_setg(errp, "testrtl: no chip %s", s->chip); return; }
-    if (s->fw && !g_file_get_contents(s->fw, (char **)&s->file, &s->file_n, NULL)) { error_setg(errp, "testrtl: no file %s", s->fw); return; }
-    if (s->file_n > 0x40000 || (s->file && s->file_n < 64)) { error_setg(errp, "testrtl: %s is no firmware", s->fw); return; }
-    pci_config_set_device_id(dev->config, s->c->id); pci_set_word(dev->config + PCI_SUBSYSTEM_ID, s->c->id);
+    if (s->fw && !g_file_get_contents(s->fw, (char **)&s->file, &s->file_n, NULL)) { error_setg(errp, "testrtl: no file %s", s->fw); return false; }
+    if (s->file_n > 0x40000 || (s->file && s->file_n < 64)) { error_setg(errp, "testrtl: %s is no firmware", s->fw); return false; }
     s->reg = g_malloc0(0x10000); s->ram = g_malloc0(0x40000); s->pages = g_malloc0(0x40000);
-    dev->config[PCI_INTERRUPT_PIN] = 1;
-    memory_region_init(&s->io, OBJECT(s), "testrtl-io", 256);
-    memory_region_init_io(&s->bar, OBJECT(s), &rtl_ops, s, "testrtl", s->c->bar);
-    pci_register_bar(dev, 0, PCI_BASE_ADDRESS_SPACE_IO, &s->io);
-    pci_register_bar(dev, 2, PCI_BASE_ADDRESS_MEM_TYPE_64, &s->bar);
-    if (!s->intx && msi_init(dev, 0x50, 1, true, false, errp)) { return; }
-    pcie_endpoint_cap_init(dev, 0x70);
     s->bh = qemu_bh_new(work, s);
     s->blip = timer_new_ms(QEMU_CLOCK_VIRTUAL, touch, s);
-    if (s->intx > 1) { timer_mod(s->blip, now() + 200); }
     s->cpu = timer_new_ms(QEMU_CLOCK_VIRTUAL, cpu_step, s); s->eapol = timer_new_ms(QEMU_CLOCK_VIRTUAL, eapol_step, s);
     s->fail = timer_new_ms(QEMU_CLOCK_VIRTUAL, fail, s); s->scan = timer_new_ms(QEMU_CLOCK_VIRTUAL, look, s);
     s->beacon = timer_new_ms(QEMU_CLOCK_VIRTUAL, beacon_step, s); timer_mod(s->beacon, now() + 100);
@@ -866,16 +884,34 @@ static void rtl_realize(PCIDevice *dev, Error **errp)
     memcpy(s->gtk, "the group's key!", 16);
     qemu_macaddr_default_if_unset(&s->conf.macaddr);
     burn(s);
-    s->nic = qemu_new_nic(&rtl_net, &s->conf, object_get_typename(OBJECT(dev)), dev->qdev.id, &dev->qdev.mem_reentrancy_guard, s);
+    s->nic = qemu_new_nic(&rtl_net, &s->conf, object_get_typename(OBJECT(dev)), dev->id, &dev->mem_reentrancy_guard, s);
     qemu_format_nic_info_str(qemu_get_queue(s->nic), s->conf.macaddr.a);
+    return true;
 }
-static const Property rtl_props[] = {
-    DEFINE_NIC_PROPERTIES(Rtl, conf),
-    DEFINE_PROP_STRING("chip", Rtl, chip), DEFINE_PROP_STRING("fw", Rtl, fw),
-    DEFINE_PROP_STRING("ssid", Rtl, ssid), DEFINE_PROP_STRING("pass", Rtl, pass),
-    DEFINE_PROP_UINT32("wide", Rtl, wide, 0), DEFINE_PROP_UINT32("msi", Rtl, msi, 1), DEFINE_PROP_UINT32("lose", Rtl, lose, 0),
-    DEFINE_PROP_UINT32("intx", Rtl, intx, 0), DEFINE_PROP_UINT32("hang", Rtl, hang, 0), DEFINE_PROP_UINT32("crash", Rtl, crash, 0), DEFINE_PROP_UINT32("full", Rtl, full, 0), DEFINE_PROP_UINT32("log", Rtl, log, 0),
-};
+static void rtl_realize(PCIDevice *dev, Error **errp)
+{
+    Rtl *s = TESTRTL(dev);
+    for (int i = 0; i < ARRAY_SIZE(chips); i++) { if (!s->chip || !strcmp(s->chip, chips[i].name)) { s->c = &chips[i]; break; } }
+    if (!s->c) { error_setg(errp, "testrtl: no chip %s", s->chip); return; }
+    pci_config_set_device_id(dev->config, s->c->id); pci_set_word(dev->config + PCI_SUBSYSTEM_ID, s->c->id);
+    if (!common(s, DEVICE(dev), errp)) { return; }
+    dev->config[PCI_INTERRUPT_PIN] = 1;
+    memory_region_init(&s->io, OBJECT(s), "testrtl-io", 256);
+    memory_region_init_io(&s->bar, OBJECT(s), &rtl_ops, s, "testrtl", s->c->bar);
+    pci_register_bar(dev, 0, PCI_BASE_ADDRESS_SPACE_IO, &s->io);
+    pci_register_bar(dev, 2, PCI_BASE_ADDRESS_MEM_TYPE_64, &s->bar);
+    if (!s->intx && msi_init(dev, 0x50, 1, true, false, errp)) { return; }
+    pcie_endpoint_cap_init(dev, 0x70);
+    if (s->intx > 1) { timer_mod(s->blip, now() + 200); }
+}
+#define PROPS(T, m) \
+    DEFINE_NIC_PROPERTIES(T, m conf), \
+    DEFINE_PROP_STRING("chip", T, m chip), DEFINE_PROP_STRING("fw", T, m fw), \
+    DEFINE_PROP_STRING("ssid", T, m ssid), DEFINE_PROP_STRING("pass", T, m pass), \
+    DEFINE_PROP_UINT32("wide", T, m wide, 0), DEFINE_PROP_UINT32("msi", T, m msi, 1), DEFINE_PROP_UINT32("lose", T, m lose, 0), \
+    DEFINE_PROP_UINT32("intx", T, m intx, 0), DEFINE_PROP_UINT32("hang", T, m hang, 0), DEFINE_PROP_UINT32("crash", T, m crash, 0), DEFINE_PROP_UINT32("full", T, m full, 0), DEFINE_PROP_UINT32("log", T, m log, 0),
+
+static const Property rtl_props[] = { PROPS(Rtl, ) };
 static void rtl_class(ObjectClass *c, const void *d)
 {
     PCIDeviceClass *k = PCI_DEVICE_CLASS(c);
@@ -883,6 +919,185 @@ static void rtl_class(ObjectClass *c, const void *d)
     k->subsystem_vendor_id = 0x10ec; k->subsystem_id = 0x8812; k->class_id = PCI_CLASS_NETWORK_OTHER;
     device_class_set_props(DEVICE_CLASS(c), rtl_props);
 }
+/* ---- on USB ---- */
+
+#define TYPE_USBRTL "usb-testrtl"
+typedef struct { USBDevice dev; Rtl r; uint8_t out[4][32768]; int n[4], sent_n; USBEndpoint *in; uint8_t gift[32768]; int gift_n, gift_at; QEMUTimer *again; } Stick;
+DECLARE_INSTANCE_CHECKER(Stick, USBRTL, TYPE_USBRTL)
+
+#define EP(a) { .bEndpointAddress = (a), .bmAttributes = 2, .wMaxPacketSize = 512 }
+static const USBDescIface iface = { .bInterfaceNumber = 0, .bNumEndpoints = 4, .bInterfaceClass = 0xff, .bInterfaceSubClass = 0xff, .bInterfaceProtocol = 0xff,
+    .eps = (USBDescEndpoint[]) { EP(USB_DIR_IN | 4), EP(5), EP(6), EP(8) } };
+static const USBDescStrings strings = { [1] = "Realtek", [2] = "802.11 WLAN Adapter", [3] = "00e04c000001" };
+static const USBDescDevice device = { .bcdUSB = 0x0200, .bMaxPacketSize0 = 64, .bNumConfigurations = 1,
+    .confs = (USBDescConfig[]) { { .bNumInterfaces = 1, .bConfigurationValue = 1, .bmAttributes = 0x80, .bMaxPower = 250, .nif = 1, .ifs = &iface } } };
+static USBDesc descs[ARRAY_SIZE(sticks)];
+
+static void usb_wake(Rtl *s) { Stick *u = s->usb; if (!g_queue_is_empty(&s->rx) && rx_on(s)) { usb_wakeup(u->in, 0); } }
+static void usb_empty(Rtl *s) { Stick *u = s->usb; if (u) { u->gift_n = u->gift_at = 0; memset(u->n, 0, sizeof(u->n)); } }
+
+/* The 8188gu has its first registers at 0x8000, and some of them somewhere else; and a window. */
+static uint32_t *g_side(Rtl *s, uint32_t a)
+{
+    a &= ~3;
+    return a >= 0x8080 && a < 0x8100 && a != 0x8090 && a != 0x80f0 ? &s->side_reg[(a & 0xff) / 4] : NULL;
+}
+static void g_window(Rtl *s, uint32_t v)
+{
+    uint32_t at = s->side_reg[0xf8 / 4], *data = &s->side_reg[0x9c / 4];
+    switch (v) {
+    case 0x83000000: *data = at == 0x400001f0 ? 0x00000001 : 0; break;      /* made by SMIC, the second cut */
+    case 0x84000000: SAY(s, "behind the window: %x = %x", at, *data); break;
+    case 0x85000000: *data = at < 512 ? s->efuse[at] : 0xff; if (at == 0xf8) { *data = 0xff; } break;
+    default: ERR(s, "the window is told %x", v);
+    }
+}
+static uint32_t stick_read(Rtl *s, uint32_t a, int n)
+{
+    uint32_t *side;
+    if (!IS_G(s)) { return rtl_read(s, a, n); }
+    if (a < 0x100) { ERR(s, "register %x is somewhere else here", a); return 0; }
+    if (a < 0x8000 || a >= 0x8100) { return rtl_read(s, a, n); }
+    if ((side = g_side(s, a))) { return *side >> (a & 3) * 8; }
+    a &= 0xff;
+    return a < 0x80 || a >= 0xf0 ? rtl_read(s, a, n) : rtl_read(s, a - 0x10, n);
+}
+static void leave(Rtl *s);
+static void stick_write(Rtl *s, uint32_t a, uint32_t v, int n)
+{
+    uint32_t *side;
+    if (s->c->sig == SIG_JAGUAR && a == 5 && v == 0x80) { leave(s); return; }
+    if (s->c->big && a == 4 && (v & 0x200) && (L(s, 0xc4) >> 18 & 3) == 2) { rtl_write(s, a, v, n); leave(s); return; }
+    if (!IS_G(s)) { rtl_write(s, a, v, n); return; }
+    if (a < 0x100) { ERR(s, "register %x is somewhere else here", a); return; }
+    if (a < 0x8000 || a >= 0x8100) { rtl_write(s, a, v, n); return; }
+    if ((side = g_side(s, a))) { *side = v; return; }
+    a &= 0xff;
+    if (a == 0x6c) { g_window(s, v); return; }
+    if (a == 0x20) {
+        if (v & 1) { power(s, true); }
+        if (v & 2) { power(s, false); }
+        s->reg[0x20] = v & ~3; return;
+    }
+    if (a >= 0x90 && a < 0x94) {
+        bool was = s->reg[0x83] & 1;
+        rtl_write(s, a - 0x10, v, n);
+        if (!was && (s->reg[0x83] & 1)) { if ((s->reg[0x80] & 2) && fw_there(s)) { timer_mod(s->cpu, now() + 3); } }
+        else if (was && !(s->reg[0x83] & 1)) { s->runs = false; timer_del(s->cpu); }
+        return;
+    }
+    rtl_write(s, a, v, n);
+}
+/*
+ * Told to try USB 3, it leaves the bus and comes back. This port has only USB 2, so it comes back as it was, and what
+ * the driver has written says that it has been tried.
+ */
+static void leave(Rtl *s) { Stick *u = s->usb; SAY(s, "leaves the bus, to try USB 3"); s->opt = L(s, 0x74); s->pad = L(s, 0xc4); timer_mod(u->again, now() + 5); }
+static void again(void *o)
+{
+    Stick *u = o; Rtl *s = &u->r;
+    if (u->dev.attached) { usb_device_detach(&u->dev); power(s, false); memset(s->reg, 0, 0x100); S(s, 0x74, s->opt); S(s, 0xc4, s->pad); timer_mod(u->again, now() + 300); return; }
+    SAY(s, "is back"); usb_device_attach(&u->dev, &error_abort);
+}
+static void stick_control(USBDevice *dev, USBPacket *p, int request, int value, int index, int length, uint8_t *b)
+{
+    Stick *u = USBRTL(dev); Rtl *s = &u->r;
+    if (usb_desc_handle_control(dev, p, request, value, index, length, b) >= 0) { return; }
+    if ((request >> 8 & 0x7f) != 0x40 || (request & 0xff) != 5 || length < 1) { ERR(s, "is told %04x", request); p->status = USB_RET_STALL; return; }
+    if (request >> 8 & 0x80) {
+        if (length > 4) { ERR(s, "%d bytes are read at %x", length, value); p->status = USB_RET_STALL; return; }
+        uint32_t v = stick_read(s, value, length); for (int i = 0; i < length; i++) { b[i] = v >> 8 * i; }
+        p->actual_length = length; return;
+    }
+    if (!s->c->big && s->on && (s->reg[0x80] & 1) && value >= FW_AT(s) && value < FW_AT(s) + 0x1000) {     /* a piece of the firmware */
+        uint32_t at = (s->reg[0x82] & 7) * 4096 + value - FW_AT(s);
+        if (IS_G(s) && length > 4) { ERR(s, "%d bytes of the firmware at once", length); }
+        memcpy(s->ram + at, b, length); s->fw_n = MAX(s->fw_n, at + length); s->reg[0x80] |= 0x80; return;
+    }
+    if (length > 4) { ERR(s, "%d bytes are written at %x", length, value); p->status = USB_RET_STALL; return; }
+    { uint32_t v = 0; for (int i = 0; i < length; i++) { v |= (uint32_t)b[i] << 8 * i; } stick_write(s, value, v, length); }
+}
+/* Which pipe a queue has: 0 high, 1 normal, 2 low. */
+static int pipe_of(Rtl *s, int q)
+{
+    static const uint8_t two[] = { [VO] = 4, [VI] = 6, [BE] = 8, [BK] = 10, [MG] = 12, [HI] = 14 }, three[] = { [VO] = 4, [VI] = 7, [BE] = 10, [BK] = 13, [MG] = 16, [HI] = 19 };
+    int k = q == BCN || q == H2C ? HI : q, v = IS_F(s) ? L(s, 0x10c) >> three[k] & 7 : Wd(s, 0x10c) >> two[k] & 3;
+    return q == BCN || q == H2C ? 0 : 3 - v;
+}
+static void stick_out(Stick *u, int e)
+{
+    Rtl *s = &u->r; uint8_t *b = u->out[e]; int n = u->n[e], at = 0, k = 0, many;
+    static const uint8_t tid_q[8] = { BE, BK, BK, BE, VI, VI, VO, VO };
+    u->n[e] = 0;
+    if (!s->on || s->dead) { return; }
+    if (n < s->c->desc) { ERR(s, "pipe %d: %d bytes", e, n); return; }
+    many = b[31] ? b[31] : 1;
+    while (k < many) {
+        uint8_t *d = b + at; int len, off, qsel, q, words; uint16_t sum = 0;
+        if (at + s->c->desc > n) { ERR(s, "pipe %d: %d frames in one, and the %d. is not there", e, many, k + 1); return; }
+        len = lduw_le_p(d); off = d[2]; qsel = d[5] & 0x1f;
+        words = s->c->id == 0xc82c ? s->c->desc >> 1 : 16;
+        for (int i = 0; i < words; i++) { sum ^= lduw_le_p(d + 2 * i); }
+        if (sum != (s->c->sig == SIG_F ? 0xffff : 0)) { ERR(s, "pipe %d: the sum over the description is %04x", e, sum); }
+        q = qsel < 8 ? tid_q[qsel] : qsel == 0x10 ? BCN : qsel == 0x11 ? HI : qsel == 0x12 ? MG : qsel == 0x13 ? H2C : -1;
+        if (q < 0) { ERR(s, "pipe %d: a frame for the queue %02x", e, qsel); return; }
+        if (q != H2C && off != s->c->desc) { ERR(s, "pipe %d: the frame begins at %d", e, off); }
+        if (at + s->c->desc + len > n) { ERR(s, "pipe %d: %d bytes at %d, of %d", e, len, at, n); return; }
+        if (pipe_of(s, q) != e && !(s->c->big && !s->runs)) { ERR(s, "a frame for %s in the pipe %d, and that one has %d", qname[q], e, pipe_of(s, q)); }
+        sent(s, q, d, d + s->c->desc, len);
+        at += ROUND_UP(s->c->desc + len, 8); k++;
+    }
+    if (at < ROUND_UP(n, 8)) { ERR(s, "pipe %d: %d bytes too many", e, n - at); }
+}
+static void stick_data(USBDevice *dev, USBPacket *p)
+{
+    Stick *u = USBRTL(dev); Rtl *s = &u->r;
+    if (p->pid == USB_TOKEN_OUT) {
+        int k = p->ep->nr == 5 ? 0 : p->ep->nr == 6 ? 1 : 2, n = p->iov.size;
+        if (u->n[k] + n > sizeof(u->out[k])) { ERR(s, "pipe %d: too much", k); u->n[k] = 0; p->status = USB_RET_STALL; return; }
+        usb_packet_copy(p, u->out[k] + u->n[k], n); u->n[k] += n;
+        if (n % 512 || n == 0) { stick_out(u, k); }
+        return;
+    }
+    if (!u->gift_n) {
+        /* as many as may go in one, each at a multiple of eight */
+        int most = Wd(s, 0x10c) >> 2 & 1 ? 8 : 1;
+        for (int k = 0; k < most && !g_queue_is_empty(&s->rx) && rx_on(s); k++) {
+            Msg *m = g_queue_peek_head(&s->rx); int at = ROUND_UP(u->gift_n, 8);
+            if (k && at + m->n > 15000) { break; }
+            memset(u->gift + u->gift_n, 0, at - u->gift_n); memcpy(u->gift + at, m->b, m->n); u->gift_n = at + m->n;
+            g_queue_pop_head(&s->rx); g_free(m->b); g_free(m); s->rxn++;
+        }
+        if (!u->gift_n) { p->status = USB_RET_NAK; return; }
+    }
+    {
+        int l = MIN(u->gift_n - u->gift_at, p->iov.size); usb_packet_copy(p, u->gift + u->gift_at, l); u->gift_at += l;
+        if (u->gift_at == u->gift_n && (l < p->iov.size || l % 512)) { u->gift_at = u->gift_n = 0; }
+    }
+}
+static void stick_reset(USBDevice *dev) { usb_empty(&USBRTL(dev)->r); }
+static void stick_realize(USBDevice *dev, Error **errp)
+{
+    Stick *u = USBRTL(dev); Rtl *s = &u->r; int i;
+    for (i = 0; i < ARRAY_SIZE(sticks); i++) { if (!s->chip || !strcmp(s->chip, sticks[i].name)) { s->c = &sticks[i]; break; } }
+    if (!s->c) { error_setg(errp, "usb-testrtl: no chip %s", s->chip); return; }
+    if (!common(s, DEVICE(dev), errp)) { return; }
+    s->usb = u;
+    if (s->c->id == 0xc82c) { S(s, 0xc4, 1 << 20); }        /* it can do USB 3 */
+    descs[i] = (USBDesc){ .id = { .idVendor = 0x0bda, .idProduct = s->c->id, .bcdDevice = 0x200, .iManufacturer = 1, .iProduct = 2, .iSerialNumber = 3 }, .full = &device, .high = &device, .str = strings };
+    dev->usb_desc = &descs[i];
+    usb_desc_create_serial(dev); usb_desc_init(dev);
+    u->in = usb_ep_get(dev, USB_TOKEN_IN, 4); u->again = timer_new_ms(QEMU_CLOCK_VIRTUAL, again, u);
+}
+static const Property stick_props[] = { PROPS(Stick, r.) };
+static void stick_class(ObjectClass *c, const void *d)
+{
+    USBDeviceClass *k = USB_DEVICE_CLASS(c); DeviceClass *dc = DEVICE_CLASS(c);
+    k->realize = stick_realize; k->product_desc = "Realtek 802.11 WLAN Adapter"; k->handle_control = stick_control; k->handle_data = stick_data;
+    k->handle_reset = stick_reset; k->handle_attach = usb_desc_attach;
+    device_class_set_props(dc, stick_props); set_bit(DEVICE_CATEGORY_NETWORK, dc->categories);
+}
+static const TypeInfo stick_info = { .name = TYPE_USBRTL, .parent = TYPE_USB_DEVICE, .instance_size = sizeof(Stick), .class_init = stick_class };
 static const TypeInfo rtl_info = { .name = TYPE_TESTRTL, .parent = TYPE_PCI_DEVICE, .instance_size = sizeof(Rtl), .class_init = rtl_class, .interfaces = (const InterfaceInfo[]) { { INTERFACE_PCIE_DEVICE }, { } } };
-static void rtl_register(void) { type_register_static(&rtl_info); }
+static void rtl_register(void) { type_register_static(&rtl_info); type_register_static(&stick_info); }
 type_init(rtl_register)

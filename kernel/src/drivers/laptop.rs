@@ -241,10 +241,16 @@ fn asus_key(code: u32) {
 #[derive(Clone)]
 struct Bif { mwh: bool, design: u64, full: u64, tech: u64, design_mv: u64, cycles: Option<u64>, model: String, serial: String, oem: String }
 
+/// What a firmware calls its battery: up to the first zero (some have more
+/// after it), without what cannot be shown.
+fn plain(s: &str) -> String {
+    s.split('\0').next().unwrap_or("").chars().filter(|c| !c.is_control() && *c != '\u{fffd}').collect::<String>().trim().to_string()
+}
+
 fn text(o: &Object) -> String {
     match o {
-        Object::String(s) => s.trim_end_matches('\0').trim().to_string(),
-        Object::Buffer(b) => String::from_utf8_lossy(b).trim_end_matches('\0').trim().to_string(),
+        Object::String(s) => plain(s),
+        Object::Buffer(b) => plain(&String::from_utf8_lossy(b)),
         Object::Integer(v) => format!("{}", v),
         _ => String::new(),
     }
