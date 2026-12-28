@@ -245,6 +245,9 @@ pub extern "C" fn freetnu_kwakeup(chan: usize, one: c_int) {
 #[no_mangle]
 pub extern "C" fn freetnu_sigpending() -> c_int { kthread::signal_pending() as c_int }
 
+/// C code waits for memory, and holds no lock of ours: the largest program ends.
+#[no_mangle]
+pub extern "C" fn freetnu_out_of_memory() { crate::fs::diskroot::reclaim(); crate::proc::kill_largest(); }
 #[no_mangle]
 pub extern "C" fn freetnu_yield() { kthread::yield_now(); }
 #[no_mangle]

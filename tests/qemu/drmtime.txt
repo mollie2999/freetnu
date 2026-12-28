@@ -1,0 +1,13 @@
+# The clock the graphics drivers wait by (tests/kmod/drmtime.c), on the minimal ISO with ONE processor: a millisecond takes about one, and others run meanwhile
+# tests/kmod/drmtime.py && tests/progs/build.sh
+# QS_PORT=4900 tools/qemu_script.py build/freetnu.iso tests/qemu/drmtime.txt --out build/test/drmtime.log --qemu-args "-smp 1 -drive file=build/test/progs/progs.img,format=raw,if=ide,index=1"
+WAIT login:
+SEND root\n
+WAIT assword
+SEND freetnu\n
+WAIT #
+SEND mkdir -p /mnt/d; mount /dev/sda /mnt/d; cp /mnt/d/kmod/drmtime.kmod /lib/modules/freetnu/; chown 0:0 /lib/modules/freetnu/drmtime.kmod; chmod 644 /lib/modules/freetnu/drmtime.kmod; echo drmtime > /proc/sys/kernel/kmod_load; echo L"OAD" $?; dmesg | grep drmtime: | cat\n
+WAIT LOAD 0
+WAIT drmtime: passed
+SEND poweroff\n
+SLEEP 5

@@ -1,5 +1,5 @@
 .\" FreeTNU manual page. BSD 2-Clause license, see LICENSE in the source tree.
-.Dd December 22, 2026
+.Dd December 28, 2026
 .Dt TNU-LOGIND 8
 .Os
 .Sh NAME
@@ -158,16 +158,34 @@ Any other method of the manager fails with
 The caller becomes the controller of the session.
 A previous controller loses control, whatever the
 .Ar force
-argument says.
+argument says: the display is taken back from it, so that the greeter need
+not have ended before the user's compositor shows its picture, and it gets the
+signal
+.Li PauseDevice
+with the reason
+.Ql gone
+for each of its devices.
+.Nm
+keeps the display itself until the new controller asks for the card with
+.Li TakeDevice ,
+so that no third program gets it in between.
+While it has control, the user it runs as may open the graphics cards
+.Pq Pa /dev/dri/card Ns Ar N ,
+which otherwise only root and the group
+.Li video
+can: an entry in the access list of the node, see
+.Xr getfacl 1 .
 Control also ends when the controller leaves the bus.
 .It Li ReleaseControl
-Give control back.
+Give control and the display back.
 .It Li TakeDevice
 For the controller only: open the character device with the given major
 and minor number, read-write and non-blocking, and return the descriptor
 with
 .Ar inactive
 false.
+The descriptor of a graphics card is the one that may change the picture
+.Pq DRM master .
 The device node is
 .Pa /dev/dri/card Ns Ar N
 or
@@ -185,7 +203,8 @@ Errors:
 .Li org.freedesktop.DBus.Error.AccessDenied .
 .It Li ReleaseDevice
 Forget the device.
-The descriptor handed out stays usable.
+The descriptor handed out stays usable, but that of a graphics card changes
+the picture no more.
 .It Li Lock , Unlock
 Emit the signal of the same name on the session, for the screen locker of
 the desktop.
@@ -224,14 +243,15 @@ of the manager,
 .Li Lock
 and
 .Li Unlock
-of the session.
+of the session, and
+.Li PauseDevice
+to a controller that another one replaces.
 The other signals named in the introspection data
 .Po
 .Li SessionNew ,
 .Li SessionRemoved ,
 .Li SeatNew ,
 .Li SeatRemoved ,
-.Li PauseDevice ,
 .Li ResumeDevice
 .Pc
 and
@@ -385,6 +405,10 @@ descriptors.
 .It "tnu-logind: cannot own org.freedesktop.login1 (missing bus policy?)"
 .It "tnu-logind: org.freedesktop.login1 is already owned"
 Another login service runs.
+.It "tnu-logind: another program has the display of PATH: REASON"
+A program that opened the card without asking here is its DRM master.
+The controller has got its descriptor, but cannot change the picture with it
+until that program lets go.
 .It "tnu-logind: the system bus went away"
 .It "tnu-logind: suspend failed"
 The kernel refused the write to
@@ -403,7 +427,7 @@ more than one seat or session; switching of virtual terminals
 .Li SwitchTo
 answers and stays where it is
 .Pc ;
-pausing and resuming of devices; working inhibitor locks; idle and lock
+resuming of devices; working inhibitor locks; idle and lock
 hints that are remembered; handling of the lid and of the power and sleep
 keys;
 .Li Halt ,

@@ -99,8 +99,12 @@ fn give(pa: u64) -> bool {
     true
 }
 
-/// Give back one frame that `alloc` returned (alone or as part of a run).
-pub fn free_page(pa: u64) { if !give(pa) { pmm::free(pa); } }
+/// Give back one frame that `alloc` returned (alone or as part of a run). No
+/// program sees it any more, whatever the driver that had it forgot.
+pub fn free_page(pa: u64) {
+    super::devmap::revoke(pa);
+    if !give(pa) { pmm::free(pa); }
+}
 
 /// (2 MiB blocks held, frames of them in use)
 pub fn stats() -> (usize, usize) {

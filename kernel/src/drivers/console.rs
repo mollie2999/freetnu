@@ -119,6 +119,12 @@ pub fn switch_vt(n: usize) {
     }
 }
 
+/// The text console is on the screen, and something else drew over it.
+pub fn refresh() {
+    let mut all = CONSOLE.lock();
+    if let Some(c) = all.get_mut(crate::tty::active()).filter(|_| !graphics()) { c.cursor_drawn = false; c.redraw(); }
+}
+
 static LF_ONLY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 pub fn set_lf_only(on: bool) { LF_ONLY.store(on, core::sync::atomic::Ordering::Relaxed); }
 /// Kernel log output always uses CR+LF semantics.

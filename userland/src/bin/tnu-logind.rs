@@ -87,7 +87,8 @@ fn parse(m: &[u8]) -> Option<Msg> {
 fn header_field_s(w: &mut W, code: u8, sig: &str, v: &str) { w.align(8); w.y(code); w.g(sig); if sig == "g" { w.g(v) } else { w.s(v) } }
 fn header_field_u(w: &mut W, code: u8, v: u32) { w.align(8); w.y(code); w.g("u"); w.u(v); }
 
-struct Bus { fd: i32, serial: u32, buf: Vec<u8> }
+/// `later`: messages that came while an answer was waited for
+struct Bus { fd: i32, serial: u32, buf: Vec<u8>, later: Vec<Msg> }
 
 impl Bus {
     fn connect() -> Result<Bus, String> {
@@ -99,7 +100,7 @@ impl Bus {
         if net::connect(fd, &sa) < 0 { sys::close(fd); return Err(format!("cannot connect to {}", BUS)); }
         let uid = format!("{}", sys::getuid());
         let hex: String = uid.bytes().map(|c| format!("{:02x}", c)).collect();
-        let mut b = Bus { fd, serial: 0, buf: Vec::new() };
+        let mut b = Bus { fd, serial: 0, buf: Vec::new(), later: Vec::new() };
         b.raw(format!("\0AUTH EXTERNAL {}\r\n", hex).as_bytes());
         if !b.line().starts_with("OK") { return Err(String::from("authentication refused")); }
         b.raw(b"NEGOTIATE_UNIX_FD\r\n");
@@ -201,13 +202,25 @@ impl Bus {
         let (p, i, m) = (path.to_string(), iface.to_string(), member.to_string());
         self.send(4, &|w| { header_field_s(w, 1, "o", &p); header_field_s(w, 2, "s", &i); header_field_s(w, 3, "s", &m); }, sig, body, None);
     }
+    /// The same for one receiver.
+    fn signal_to(&mut self, dest: &str, path: &str, iface: &str, member: &str, sig: &str, body: &[u8]) {
+        let (d, p, i, m) = (dest.to_string(), path.to_string(), iface.to_string(), member.to_string());
+        self.send(4, &|w| { header_field_s(w, 1, "o", &p); header_field_s(w, 2, "s", &i); header_field_s(w, 3, "s", &m); header_field_s(w, 6, "s", &d); }, sig, body, None);
+    }
     /// Wait for the reply to `serial` (other traffic is queued for later).
-    fn wait_reply(&mut self, serial: u32, later: &mut Vec<Msg>) -> Option<Msg> {
+    fn wait_reply(&mut self, serial: u32) -> Option<Msg> {
         loop {
             let m = self.recv()?;
             if (m.kind == 2 || m.kind == 3) && m.reply_to == serial { return Some(m); }
-            later.push(m);
+            self.later.push(m);
         }
+    }
+    fn next(&mut self) -> Option<Msg> { if self.later.is_empty() { self.recv() } else { Some(self.later.remove(0)) } }
+    /// The user a client of the bus runs as, as the bus itself knows it.
+    fn uid_of(&mut self, client: &str) -> Option<u32> {
+        let mut w = W::new(); w.s(client);
+        let s = self.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "GetConnectionUnixUser", "s", &w.b);
+        self.wait_reply(s).filter(|m| m.kind == 2).and_then(|m| R { b: &m.body, p: 0 }.u())
     }
 }
 
@@ -236,7 +249,71 @@ struct State {
     uid: u32,
     controller: String,
     since: u64,
-    devices: Vec<(u32, u32)>,
+    devices: Vec<Given>,
+    /// the user the graphics cards are open to
+    cards_of: Option<u32>,
+}
+
+/// What the controller has been given.
+struct Given {
+    major: u32,
+    minor: u32,
+    /// our own copy of the descriptor of a card (-1 for the others), to take
+    /// the display back with
+    fd: i32,
+    /// opened when the control changed hands, and not asked for yet
+    waiting: bool,
+}
+
+const SET_MASTER: u64 = 0x641e;
+const DROP_MASTER: u64 = 0x641f;
+
+/// Let `uid` open the graphics cards, and nobody who could before by this.
+/// Compositors open the card once more on their own, beside the descriptor they
+/// get here (KWin, for buffers), and the greeter's user is not in the group
+/// video. An entry in the access list, as udev's "uaccess" makes it on Linux.
+fn cards_to(st: &mut State, uid: Option<u32>) {
+    let mut acl = 2u32.to_le_bytes().to_vec(); // POSIX_ACL_XATTR_VERSION; then tag, permissions, id
+    if let Some(u) = uid {
+        for (tag, perm, id) in [(1u16, 6u16, u32::MAX), (2, 6, u), (4, 6, u32::MAX), (0x10, 6, u32::MAX), (0x20, 0, u32::MAX)] {
+            acl.extend_from_slice(&tag.to_le_bytes()); acl.extend_from_slice(&perm.to_le_bytes()); acl.extend_from_slice(&id.to_le_bytes());
+        }
+    } else { acl.clear(); }
+    for e in fs::read_dir("/dev/dri").unwrap_or_default().iter().filter(|e| e.name.starts_with("card")) {
+        let r = sys::setxattr(&format!("/dev/dri/{}", e.name), "system.posix_acl_access", &acl, 0, true);
+        if r < 0 && uid.is_some() { eprintln!("tnu-logind: cannot give user {} access to {}: {}", uid.unwrap_or(0), e.name, sys::strerror(r)); }
+    }
+    st.cards_of = uid;
+}
+
+/// Nobody is in control any more. (First nobody new may open a card: whoever
+/// opens one that nobody has becomes its master.)
+fn leave(st: &mut State) {
+    st.controller.clear();
+    cards_to(st, None);
+    take_back(st, |_, _| true);
+}
+
+/// Take back the devices that `which` picks. The kernel lets one open file of a
+/// card change the picture: without this, the next compositor would have to
+/// wait until the last program of the present one has ended.
+fn take_back(st: &mut State, which: impl Fn(u32, u32) -> bool) {
+    st.devices.retain(|d| { let gone = which(d.major, d.minor); if gone { let_go(d.fd); } !gone });
+}
+fn let_go(card: i32) { if card >= 0 { sys::ioctl(card, DROP_MASTER, 0); sys::close(card); } }
+fn is_card(major: u32, minor: u32) -> bool { major == 226 && minor < 128 }
+
+/// Open a device. The display of a card passes to the new descriptor from the
+/// one it was given out by before (`old`, or -1).
+fn open_device(path: &str, card: bool, old: i32) -> i64 {
+    let fd = sys::open(path, 2 | 0o4000 | 0o2000000, 0); // O_RDWR | O_NONBLOCK | O_CLOEXEC
+    let_go(old);
+    if fd >= 0 && card {
+        let r = sys::ioctl(fd as i32, SET_MASTER, 0);
+        // (a program that did not ask here has it: it is for that one to let go)
+        if r < 0 { eprintln!("tnu-logind: another program has the display of {}: {}", path, sys::strerror(r)); }
+    }
+    fd
 }
 
 fn user_name(uid: u32) -> String {
@@ -504,16 +581,31 @@ fn handle(bus: &mut Bus, st: &mut State, m: &Msg) {
         }
         // ---- Session
         ("org.freedesktop.login1.Session", "TakeControl") => {
+            let uid = bus.uid_of(&m.sender).filter(|u| *u != 0);
+            // the cards are for the new user before the display is let go
+            cards_to(st, uid);
             if !st.controller.is_empty() && st.controller != m.sender {
                 // the previous controller went away without telling us (or
-                // force): hand control over, like logind with force=true
-                st.devices.clear();
+                // force): hand control over, like logind with force=true. One
+                // that still runs, the greeter, hears that it shows nothing now.
+                let old = core::mem::take(&mut st.controller);
+                for d in core::mem::take(&mut st.devices) {
+                    if d.waiting { st.devices.push(d); continue; }
+                    if is_card(d.major, d.minor) {
+                        // The display waits here until the next one asks for it. (If
+                        // it were free, the first to open the card would have it.)
+                        let fd = device_path(d.major, d.minor).map_or(-1, |p| open_device(&p, true, d.fd));
+                        if fd >= 0 { st.devices.push(Given { fd: fd as i32, waiting: true, ..d }); }
+                    }
+                    let mut w = W::new(); w.u(d.major); w.u(d.minor); w.s("gone");
+                    bus.signal_to(&old, SESSION, "org.freedesktop.login1.Session", "PauseDevice", "uus", &w.b);
+                }
             }
             st.controller = m.sender.clone();
             bus.reply(m, "", &[], None);
         }
         ("org.freedesktop.login1.Session", "ReleaseControl") => {
-            if st.controller == m.sender { st.controller.clear(); st.devices.clear(); }
+            if st.controller == m.sender { leave(st); }
             bus.reply(m, "", &[], None);
         }
         ("org.freedesktop.login1.Session", "TakeDevice") => {
@@ -521,17 +613,20 @@ fn handle(bus: &mut Bus, st: &mut State, m: &Msg) {
             let mut r = R { b: &m.body, p: 0 };
             let (maj, min) = (r.u().unwrap_or(0), r.u().unwrap_or(0));
             let Some(p) = device_path(maj, min) else { bus.error(m, "org.freedesktop.login1.DeviceNotFound", &format!("no device {}:{}", maj, min)); return; };
-            let fd = sys::open(&p, 2 | 0o4000 | 0o2000000, 0); // O_RDWR | O_NONBLOCK | O_CLOEXEC
+            let card = is_card(maj, min);
+            // (its node may be newer than the control)
+            if card { let u = st.cards_of; cards_to(st, u); }
+            let before = st.devices.iter().position(|d| (d.major, d.minor) == (maj, min)).map(|i| st.devices.swap_remove(i));
+            let fd = match before { Some(d) if d.waiting => d.fd as i64, d => open_device(&p, card, d.map_or(-1, |d| d.fd)) };
             if fd < 0 { bus.error(m, "org.freedesktop.DBus.Error.AccessDenied", &format!("cannot open {}: {}", p, sys::strerror(fd))); return; }
             let mut w = W::new(); w.u(0); w.bool(false);
             bus.reply(m, "hb", &w.b, Some(fd as i32));
-            sys::close(fd as i32);
-            if !st.devices.contains(&(maj, min)) { st.devices.push((maj, min)); }
+            st.devices.push(Given { major: maj, minor: min, fd: if card { fd as i32 } else { sys::close(fd as i32); -1 }, waiting: false });
         }
         ("org.freedesktop.login1.Session", "ReleaseDevice") => {
             let mut r = R { b: &m.body, p: 0 };
             let d = (r.u().unwrap_or(0), r.u().unwrap_or(0));
-            st.devices.retain(|x| *x != d);
+            if st.controller == m.sender { take_back(st, |a, b| (a, b) == d); }
             bus.reply(m, "", &[], None);
         }
         ("org.freedesktop.login1.Session", "Lock") | ("org.freedesktop.login1.Session", "Unlock") => {
@@ -568,12 +663,11 @@ fn main() -> i32 {
         match Bus::connect() { Ok(b) => { bus = Some(b); break; } Err(_) => sys::sleep_ms(200) }
     }
     let Some(mut bus) = bus else { eprintln!("tnu-logind: cannot connect to the system bus at {}", BUS); return 1; };
-    let mut later = Vec::new();
     let s = bus.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "Hello", "", &[]);
-    if bus.wait_reply(s, &mut later).map_or(true, |m| m.kind != 2) { eprintln!("tnu-logind: Hello refused"); return 1; }
+    if bus.wait_reply(s).map_or(true, |m| m.kind != 2) { eprintln!("tnu-logind: Hello refused"); return 1; }
     let mut w = W::new(); w.s("org.freedesktop.login1"); w.u(4);
     let s = bus.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "RequestName", "su", &w.b);
-    match bus.wait_reply(s, &mut later) {
+    match bus.wait_reply(s) {
         Some(m) if m.kind == 2 && R { b: &m.body, p: 0 }.u() == Some(1) => {}
         Some(m) if m.kind == 3 => { eprintln!("tnu-logind: cannot own org.freedesktop.login1 (missing bus policy?)"); return 1; }
         _ => { eprintln!("tnu-logind: org.freedesktop.login1 is already owned"); return 1; }
@@ -581,15 +675,16 @@ fn main() -> i32 {
     // follow clients that disconnect, to drop session control
     let mut w = W::new(); w.s("type='signal',sender='org.freedesktop.DBus',member='NameOwnerChanged'");
     bus.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "AddMatch", "s", &w.b);
-    let mut st = State { uid: 1000, controller: String::new(), since: sys::clock_realtime().0 * 1_000_000, devices: Vec::new() };
+    let mut st = State { uid: 1000, controller: String::new(), since: sys::clock_realtime().0 * 1_000_000, devices: Vec::new(), cards_of: None };
     publish(&st);
     sys::klog("tnu-logind: providing org.freedesktop.login1 (seat0)");
-    for m in later.drain(..) { handle(&mut bus, &mut st, &m); }
-    while let Some(m) = bus.recv() {
+    // (what one that ran before may have left)
+    cards_to(&mut st, None);
+    while let Some(m) = bus.next() {
         if m.kind == 4 && m.member == "NameOwnerChanged" {
             let mut r = R { b: &m.body, p: 0 };
             let (name, _old, new) = (r.s().unwrap_or_default(), r.s().unwrap_or_default(), r.s().unwrap_or_default());
-            if new.is_empty() && name == st.controller { st.controller.clear(); st.devices.clear(); }
+            if new.is_empty() && name == st.controller { leave(&mut st); }
             continue;
         }
         handle(&mut bus, &mut st, &m);

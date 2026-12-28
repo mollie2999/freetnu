@@ -19,20 +19,22 @@
 //! list; the list is worked through at the end of close(2), before the next
 //! open, and by the kernel's work queue for everything else.
 use crate::drivers::gfxsysfs::{self, Parent};
+use super::payers::{charge, program};
 use crate::fs::devfile::{self, DevFile};
-use crate::fs::file::{POLLIN, O_CLOEXEC, O_NONBLOCK, O_RDWR};
+use crate::fs::file::{FileKind, POLLIN, O_CLOEXEC, O_NONBLOCK, O_RDWR};
 use crate::fs::vfs::{self, Device, Kind, Node};
 use crate::kmod::export;
-use crate::mm::devmap::{self, Cache, DevPager, Fault};
-use crate::mm::paging::{AddressSpace, Backing, Vma};
+use crate::mm::devmap::{self, Cache, DevPager, Entered, Fault};
+use crate::mm::paging::{self, AddressSpace, Backing, Vma};
 use crate::mm::{contig, kva, pmm};
 use crate::syscall::{put_bytes, uslice};
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::cell::Cell;
 use core::ffi::{c_char, c_int, c_void};
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 use spin::Mutex;
 
 /// `struct freetnu_gfx_ops` (compat/bsd/freetnu/drm/gfx.h). Results are 0 or
@@ -54,6 +56,8 @@ pub struct Ops {
     file_mmap: extern "C" fn(*mut c_void, c_int, *mut u64, u64) -> *mut c_void,
     file_label: extern "C" fn(*mut c_void) -> *const c_char,
     vt: extern "C" fn(c_int),
+    master: extern "C" fn(c_int) -> c_int,
+    events: extern "C" fn(c_int) -> usize,
 }
 
 #[repr(C)]
@@ -131,7 +135,11 @@ impl DevPager for Object {
         let (Some(o), Backing::Dev { offset, .. }) = (ops(), &m.backing) else { return Fault::Bus };
         let start = m.start.wrapping_sub(offset.wrapping_sub(self.offset));
         let a = FaultArgs { start, end: start.wrapping_add(self.len), offset: self.offset, addr: addr & !0xfff, lo: m.start, hi: m.end, prot: m.prot as c_int, write: write as c_int, wc: self.wc as c_int };
-        match (o.fault)(self.uobj as *mut c_void, sp as *const AddressSpace as *const c_void, &a) {
+        let t = Touch { sp, m, stale: Cell::new(false) };
+        match (o.fault)(self.uobj as *mut c_void, &t as *const Touch as *const c_void, &a) {
+            _ if t.stale.get() => Fault::Retry,
+            // (a signal ended the driver's wait for the buffer: first the signal, then again)
+            0 if !paging::user_ok(sp.pml4, addr & !0xfff, write) && crate::kthread::signal_pending() => Fault::Retry,
             0 => Fault::Done,
             i32::MIN..=-1 | 35 => Fault::Retry,
             12 => Fault::Oom,
@@ -142,12 +150,20 @@ impl DevPager for Object {
 
 fn cache(c: c_int) -> Cache { match c { 1 => Cache::Wc, 2 => Cache::Uc, _ => Cache::Wb } }
 
+/// The fault a driver is working on: what it hands back to `user_enter`.
+struct Touch<'a> { sp: &'a AddressSpace, m: &'a Vma, stale: Cell<bool> }
+
 /// A driver enters a page in the program that faulted.
-extern "C" fn user_enter(space: *const c_void, va: u64, pa: u64, prot: c_int, c: c_int) -> c_int {
-    let Some(sp) = (unsafe { (space as *const AddressSpace).as_ref() }) else { return 0 };
-    devmap::enter(sp, va, pa, prot as u32, cache(c)) as c_int
+extern "C" fn user_enter(touch: *const c_void, va: u64, pa: u64, prot: c_int, c: c_int) -> c_int {
+    let Some(t) = (unsafe { (touch as *const Touch).as_ref() }) else { return 0 };
+    match devmap::enter(t.sp, t.m, va, pa, prot as u32, cache(c)) {
+        Entered::Yes => 1,
+        // (no error for the driver: the program touches the address again)
+        Entered::Stale => { t.stale.set(true); 1 }
+        Entered::No => 0,
+    }
 }
-extern "C" fn user_revoke(pa: u64) { devmap::revoke(pa); }
+extern "C" fn user_revoke(pa: *const u64, n: usize) { if n != 0 { devmap::revoke_all(unsafe { core::slice::from_raw_parts(pa, n) }.iter().copied()); } }
 
 /// The current program's address space, to write to it later from a thread
 /// of a driver; NULL in a thread of the kernel. To be given back.
@@ -179,13 +195,37 @@ fn object(u: *mut c_void, offset: u64, len: u64, shared: bool) -> Result<Backing
 
 // ------------------------------------------------------------ memory
 
-extern "C" fn contig_alloc(pages: usize, align: usize, high: u64) -> u64 { contig::alloc(pages, align.max(1), high).unwrap_or(0) }
 extern "C" fn page_free(pa: u64) { contig::free_page(pa); }
 extern "C" fn memory(total: *mut usize, free: *mut usize) {
     let (t, f) = pmm::stats();
     unsafe { *total = t as usize; *free = f as usize; }
 }
 extern "C" fn set_page_fill(f: extern "C" fn(u64)) { kva::set_page_fill(f); }
+
+// ------------------------------------------------------------ who asks
+
+extern "C" fn breathe_c() { crate::arch::smp::breathe(); }
+extern "C" fn charge_c(program: u64, n: i64) -> c_int { charge(program, n) as c_int }
+
+/// A driver asks whether the program that makes the request may do it. What
+/// the kernel does by itself (a card that starts, a thread of a driver) may.
+/// Priority on the GPU is for the program that has the display, too: that is
+/// an ordinary user's compositor.
+extern "C" fn capable(cap: c_int) -> c_int {
+    const SYS_NICE: c_int = 23;
+    (in_program() == 0 || crate::proc::cred::capable(cap as u32) || cap == SYS_NICE && has_display()) as c_int
+}
+
+/// Has the running program the card open as its master?
+fn has_display() -> bool {
+    let Some(o) = ops() else { return false };
+    let files = crate::proc::with_current(|p| p.files.clone());
+    let open: Vec<_> = files.lock().fds.iter().flatten().cloned().collect();
+    open.iter().any(|f| match f.try_lock().map(|f| match &f.kind { FileKind::Dev(d) => Some(d.clone()), _ => None }) {
+        Some(Some(d)) => d.any().and_then(|a| a.downcast_ref::<CardFile>()).is_some_and(|c| !c.render && (o.master)(c.minor) != 0),
+        _ => false,
+    })
+}
 
 // ------------------------------------------------------------ processor
 
@@ -236,6 +276,7 @@ impl DevFile for BsdFile {
     }
     fn bsd_file(&self) -> usize { self.0 }
     fn poll(&self) -> u16 { ops().map_or(0, |o| (o.file_poll)(self.0 as *mut c_void) as u16) }
+    fn stamp(&self) -> Option<u64> { Some(self.0 as u64) }
     fn size(&self) -> Option<u64> {
         let s = (ops()?.file_size)(self.0 as *mut c_void);
         if s < 0 { None } else { Some(s as u64) }
@@ -279,8 +320,9 @@ extern "C" fn fd_get(fd: c_int) -> *mut c_void {
     devfile::get(fd as u64).map_or(0, |d| d.bsd_file()) as *mut c_void
 }
 
-/// Something became readable: programs in poll look again.
-extern "C" fn poll_event() { EVENTS.fetch_add(1, Ordering::Relaxed); crate::proc::event(); }
+/// Something came for this open file (a card's by `Ops::events`, or a fence's
+/// or buffer's): the programs that wait for it look again, no others.
+extern "C" fn tell(file: usize) { crate::proc::tell(file as u64); }
 
 // ------------------------------------------------------------ the card
 
@@ -289,10 +331,9 @@ static CARD: Mutex<Option<Card>> = Mutex::new(None);
 /// The minor whose file shows its framebuffers on the screen, plus one.
 static MASTER: AtomicU32 = AtomicU32::new(0);
 static MASTER_TGID: AtomicU32 = AtomicU32::new(0);
-static EVENTS: AtomicU64 = AtomicU64::new(1);
 
 /// An open card or render node: a minor number in OpenBSD's DRM.
-struct CardFile { minor: c_int, node: Arc<Node>, render: bool }
+struct CardFile { minor: c_int, node: Arc<Node>, render: bool, events: u64 }
 
 impl Drop for CardFile {
     fn drop(&mut self) {
@@ -315,6 +356,7 @@ const ATOMIC: u64 = 0xBC;
 fn is_wait(nr: u64) -> bool { matches!(nr, 0xC3 | 0xCA | 0xCF | 0x6C) }
 
 impl DevFile for CardFile {
+    fn any(&self) -> Option<&dyn core::any::Any> { Some(self) }
     fn label(&self) -> String { String::from(if self.render { "/dev/dri/renderD128" } else { "/dev/dri/card0" }) }
     fn node(&self) -> Option<Arc<Node>> { Some(self.node.clone()) }
     fn read(&self, buf: &mut [u8]) -> i64 {
@@ -326,8 +368,8 @@ impl DevFile for CardFile {
         match put_bytes(buf.as_mut_ptr() as u64, &b[..n]) { Ok(()) => n as i64, Err(e) => e }
     }
     fn poll(&self) -> u16 { if ops().map_or(false, |o| (o.poll)(self.minor) != 0) { POLLIN } else { 0 } }
-    fn stamp(&self) -> Option<u64> { Some(crate::proc::thing::ALL) }
-    fn edge(&self) -> u64 { EVENTS.load(Ordering::Relaxed) }
+    fn stamp(&self) -> Option<u64> { Some(self.events) }
+    fn edge(&self) -> u64 { crate::proc::told(self.events) }
     fn ioctl(&self, req: u64, arg: u64) -> i64 {
         let Some(o) = ops() else { return -19 };
         if req >> 8 & 0xff != 0x64 { return -25; }
@@ -362,7 +404,7 @@ pub fn open(node: &Arc<Node>, render: bool, flags: u32) -> i64 {
     let mut minor: c_int = 0;
     let r = errno((o.open)(if render { 128 } else { 0 }, (flags & (3 | O_NONBLOCK)) as c_int, &mut minor));
     if r < 0 { return r; }
-    devfile::install(Arc::new(CardFile { minor, node: node.clone(), render }), flags)
+    devfile::install(Arc::new(CardFile { minor, node: node.clone(), render, events: (o.events)(minor) as u64 }), flags)
 }
 
 /// Who has the screen (GFX_VT_* in gfx.h).
@@ -388,7 +430,7 @@ extern "C" fn card_up(bus: c_int, dev: c_int, func: c_int, driver: *const c_char
     let parent = match pci { Some(d) => Parent::Pci(d), None => Parent::Platform("simple-framebuffer.0") };
     let _ = vfs::mkdir_p("/dev/dri", 0o755, 0, 0);
     let _ = vfs::unlink("/dev/dri/card0", false);
-    let _ = vfs::create("/dev/dri/card0", Kind::Dev(Device::Card(0)), 0o666, 0, 27);
+    let _ = vfs::create("/dev/dri/card0", Kind::Dev(Device::Card(0)), 0o660, 0, 27);
     if render != 0 {
         let _ = vfs::unlink("/dev/dri/renderD128", false);
         let _ = vfs::create("/dev/dri/renderD128", Kind::Dev(Device::Card(128)), 0o666, 0, 27);
@@ -438,8 +480,9 @@ pub fn export_symbols() {
         ("freetnu_gfx_user_map", user_map as *const () as usize), ("freetnu_gfx_page_free", page_free as *const () as usize), ("freetnu_gfx_memory", memory as *const () as usize),
         ("freetnu_gfx_page_fill", set_page_fill as *const () as usize), ("freetnu_gfx_fpu_enter", fpu_enter as *const () as usize), ("freetnu_gfx_fpu_exit", fpu_exit as *const () as usize),
         ("freetnu_gfx_flush_caches", flush_caches as *const () as usize), ("freetnu_gfx_fd_reserve", fd_reserve as *const () as usize), ("freetnu_gfx_fd_set", fd_set as *const () as usize),
-        ("freetnu_gfx_fd_unset", fd_unset as *const () as usize), ("freetnu_gfx_fd_get", fd_get as *const () as usize), ("freetnu_gfx_poll_event", poll_event as *const () as usize),
-        ("freetnu_gfx_acpi_table", acpi_table as *const () as usize),
+        ("freetnu_gfx_fd_unset", fd_unset as *const () as usize), ("freetnu_gfx_fd_get", fd_get as *const () as usize), ("freetnu_gfx_tell", tell as *const () as usize),
+        ("freetnu_gfx_acpi_table", acpi_table as *const () as usize), ("freetnu_gfx_program", program as *const () as usize), ("freetnu_gfx_breathe", breathe_c as *const () as usize), ("freetnu_gfx_charge", charge_c as *const () as usize),
+        ("freetnu_gfx_capable", capable as *const () as usize),
     ] { export(n, a as u64); }
 }
 

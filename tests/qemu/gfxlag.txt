@@ -1,0 +1,13 @@
+# How long graphics keep other programs waiting (tests/progs/gfxlag.c), and who held the kernel's lock: numbers to compare two kernels with.
+# With bochs, and with the simple display driver (kernel option gfx=safe)
+# QS_PORT=4900 tools/qemu_script.py build/freetnu.iso tests/qemu/gfxlag.txt --out build/test/gfxlag.log --qemu-args "-m 1G -drive file=build/test/progs/progs.img,format=raw,if=ide,index=1"
+WAIT login:
+SEND root\n
+WAIT assword
+SEND freetnu\n
+WAIT #
+SEND mkdir -p /mnt/d; mount /dev/sda /mnt/d; sleep 5; cat /proc/lock_stat > /tmp/a; /mnt/d/gfxlag; echo L"AG" $?; grep -E "call (16|1|9|11) |^ *what|longest" /proc/lock_stat; head -20 /proc/lock_stat; echo E"ND"\n
+WAIT LAG 0
+WAIT END
+SEND poweroff\n
+SLEEP 5

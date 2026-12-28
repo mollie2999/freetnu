@@ -444,6 +444,18 @@ impl ShmObj {
         g.size = size;
     }
 
+    /// Give back up to `n` of the last pages, for one that has the object to
+    /// itself and lets go of a large one in steps (no file on a disk). False:
+    /// there are none left.
+    pub fn shed(&self, n: usize) -> bool {
+        let mut g = self.inner.lock();
+        if g.pager.is_some() { return false; }
+        let mut gone = 0;
+        while gone < n { let Some((_, f)) = g.frames.pop_last() else { break }; let_go(f); gone += 1; }
+        g.bill.went(false, gone);
+        !g.frames.is_empty()
+    }
+
     /// All the data (exec of a memfd, conversion back to a plain file).
     pub fn to_vec(&self) -> Vec<u8> {
         let n = self.size() as usize;

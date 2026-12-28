@@ -12,12 +12,15 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <setjmp.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 #include <drm/drm.h>
@@ -55,6 +58,98 @@ static struct bo bo_new(uint64_t size, uint32_t placement, int wc, uint32_t vm)
     return b;
 }
 static void bo_free(struct bo *b) { struct drm_gem_close c = { .handle = b->handle }; if (b->map) munmap(b->map, b->size); xioctl(DRM_IOCTL_GEM_CLOSE, &c); }
+static sigjmp_buf jump;
+static void on_fault(int sig) { siglongjmp(jump, sig); }
+/* nothing of `len` bytes from `off` on can be had through descriptor `d` */
+static int refused(int d, uint64_t off, size_t len)
+{
+    void *m = mmap(NULL, len, PROT_READ, MAP_SHARED, d, off);
+    if (m == MAP_FAILED) return 1;
+    int gone = 1;
+    if (sigsetjmp(jump, 1) == 0) { (void)*(volatile uint32_t *)((char *)m + len - 4096); gone = 0; }
+    munmap(m, len);
+    return gone;
+}
+/* the descriptor of a buffer mapped from its second page on: the right pages, and none behind the end */
+static void share(uint32_t placement, const char *where)
+{
+    struct bo b = bo_new(131072, placement, 1, 0);
+    if (!b.map) return;
+    for (int i = 0; i < 32; i++) *(volatile uint32_t *)((char *)b.map + i * 4096) = 0xb0000 + i;
+    struct drm_prime_handle p = { .handle = b.handle, .flags = DRM_CLOEXEC | DRM_RDWR };
+    if (!check(xioctl(DRM_IOCTL_PRIME_HANDLE_TO_FD, &p) == 0, "a buffer to share")) { bo_free(&b); return; }
+    signal(SIGBUS, on_fault); signal(SIGSEGV, on_fault);
+    volatile uint32_t *m = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, p.fd, 4096);
+    if (check(m != MAP_FAILED, "its descriptor mapped from the second page on")) {
+        int same = 0;
+        if (sigsetjmp(jump, 1) == 0) { same = m[0] == 0xb0001 && m[1024] == 0xb0002; m[1] = 77; }
+        check(same, "the right pages of it");
+        check(((volatile uint32_t *)b.map)[1025] == 77, "and written there");
+        munmap((void *)m, 8192);
+    }
+    m = mmap(NULL, 4096, PROT_READ, MAP_SHARED, p.fd, 31 * 4096);
+    int last = 0;
+    if (m != MAP_FAILED && sigsetjmp(jump, 1) == 0) last = m[0] == 0xb001f;
+    check(last, "its last page");
+    if (m != MAP_FAILED) munmap((void *)m, 4096);
+    check(refused(p.fd, 131072, 4096), "nothing behind its end");
+    check(refused(p.fd, 4096, 131072), "nor across it");
+    check(refused(p.fd, -4096ull, 4096) && refused(p.fd, -4096ull, 8192), "nor before its beginning");
+    signal(SIGBUS, SIG_DFL); signal(SIGSEGV, SIG_DFL);
+    close(p.fd); bo_free(&b);
+    printf("a shared buffer in %s memory\n", where);
+}
+static long mib(const char *what)
+{
+    char l[128], f[32]; long v = 0;
+    FILE *m = fopen("/proc/meminfo", "r");
+    snprintf(f, sizeof f, "%s: %%ld", what);
+    while (m && fgets(l, sizeof l, m) && sscanf(l, f, &v) != 1) ;
+    if (m) fclose(m);
+    return v / 1024;
+}
+static uint32_t lump(int f, uint32_t placement)
+{
+    struct drm_xe_gem_create c = { .size = 16 << 20, .placement = placement, .cpu_caching = DRM_XE_GEM_CPU_CACHING_WC };
+    int e; do e = ioctl(f, DRM_IOCTL_XE_GEM_CREATE, &c); while (e < 0 && errno == EINTR);
+    return e ? 0 : c.handle;
+}
+/* Buffers in the system's memory count for the program that makes them: it is
+ * told that there are no more before the others have nothing left. A program
+ * that needs the card's memory gets it all the same when the first one's
+ * buffers have to leave it (`card` MiB; 0: it has none). */
+static void most(uint32_t sys, uint32_t vram, long card)
+{
+    static uint32_t h[8192];
+    long before = mib("MemAvailable"), total = mib("MemTotal");
+    int n = 0, there = 0, st = 0;
+    while (there < card / 16 * 3 / 4 && (h[there] = lump(fd, vram))) there++;
+    check(there == card / 16 * 3 / 4, "three quarters of the card's memory");
+    errno = 0;
+    while (there + n < 8192 && mib("MemAvailable") > 64 && (h[there + n] = lump(fd, sys))) n++;
+    printf("%d buffers of 16 MiB in %ld MiB of memory, then %s\n", n, total, errno ? strerror(errno) : "stopped by this test");
+    check(errno == ENOMEM, "a program gets no more than its share of the memory");
+    check(n > 4 && n * 16l <= total / 4 * 3, "and that much");
+    if (card) {
+        fflush(stdout);
+        pid_t p = fork();
+        if (p == 0) {
+            int f = open("/dev/dri/renderD128", O_RDWR), k = 0;
+            while (k < card / 16 / 2 && lump(f, vram)) k++;
+            if (k < card / 16 / 2) printf("only %d of %ld: %s\n", k, card / 16 / 2, strerror(errno));
+            fflush(stdout);
+            _exit(k < card / 16 / 2);
+        }
+        waitpid(p, &st, 0);
+        check(st == 0, "another program gets half of the card's memory");
+    }
+    for (int i = 0; i < there + n; i++) { struct drm_gem_close g = { .handle = h[i] }; xioctl(DRM_IOCTL_GEM_CLOSE, &g); }
+    for (int i = 0; i < 50 && mib("MemAvailable") < before - 256; i++) usleep(100000);
+    printf("%ld MiB available before, %ld after\n", before, mib("MemAvailable"));
+    check(mib("MemAvailable") >= before - 256, "it is given back"); /* but for what TTM and the allocator of blocks keep for the next buffers */
+    struct bo b = bo_new(16 << 20, sys, 0, 0);
+    bo_free(&b);
+}
 static uint32_t syncobj(void) { struct drm_syncobj_create c = { 0 }; check(xioctl(DRM_IOCTL_SYNCOBJ_CREATE, &c) == 0, "a syncobj"); return c.handle; }
 static int wait_for(uint32_t h, double seconds)
 {
@@ -114,9 +209,10 @@ int main(int argc, char **argv)
     for (unsigned i = 0; i < gts->num_gt; i++) printf("GT %u: type %u, IP %u.%02u, clock %u Hz\n", gts->gt_list[i].gt_id, gts->gt_list[i].type, gts->gt_list[i].ip_ver_major, gts->gt_list[i].ip_ver_minor, gts->gt_list[i].reference_clock);
     ver = gts->gt_list[0].ip_ver_major;
     uint32_t sys = 0, vram = 0;
+    long card = 0;
     for (unsigned i = 0; i < mem->num_mem_regions; i++) {
         printf("memory %u: class %u, %llu MiB, %llu used\n", mem->mem_regions[i].instance, mem->mem_regions[i].mem_class, (unsigned long long)mem->mem_regions[i].total_size >> 20, (unsigned long long)mem->mem_regions[i].used >> 20);
-        if (mem->mem_regions[i].mem_class == DRM_XE_MEM_REGION_CLASS_SYSMEM) sys |= 1 << mem->mem_regions[i].instance; else vram |= 1 << mem->mem_regions[i].instance;
+        if (mem->mem_regions[i].mem_class == DRM_XE_MEM_REGION_CLASS_SYSMEM) sys |= 1 << mem->mem_regions[i].instance; else { vram |= 1 << mem->mem_regions[i].instance; card += mem->mem_regions[i].total_size >> 20; }
     }
     check(sys, "system memory is a region");
     for (uint32_t o = 0; o + sizeof(struct drm_xe_query_topology_mask) <= topo_size;) {
@@ -199,6 +295,8 @@ int main(int argc, char **argv)
     check(xioctl(DRM_IOCTL_PRIME_HANDLE_TO_FD, &p) == 0 && lseek(p.fd, 0, SEEK_END) == 65536, "a buffer as a descriptor");
     struct drm_prime_handle back = { .fd = p.fd };
     check(xioctl(DRM_IOCTL_PRIME_FD_TO_HANDLE, &back) == 0 && back.handle == batch.handle, "and back"); close(p.fd);
+    share(sys, "the system's"); if (vram) share(vram, "the card's");
+    most(sys, vram, card);
     struct drm_syncobj_handle sh = { .handle = so, .flags = DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE, .fd = -1 };
     check(xioctl(DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, &sh) == 0, "a fence as a descriptor");
     struct pollfd pf = { .fd = sh.fd, .events = POLLIN }; check(poll(&pf, 1, 1000) == 1 && pf.revents & POLLIN, "poll sees it signalled"); close(sh.fd);

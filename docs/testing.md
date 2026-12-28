@@ -123,7 +123,7 @@ Battlemage, `0xb080` Panther Lake, `0x9a49` Tiger Lake. It draws nothing.
 `python3 tests/qemu/devices/mkxefw.py DIR` writes firmware files with valid
 headers and no code. `tests/qemu/xe.txt` then loads the driver and runs
 `tests/progs/xetest.c`: buffers, mappings, copies, fences, 500 batches in a row,
-and a batch that hangs. What a real card would not accept is printed as
+a batch that hangs, and one program that wants all the memory. What a real card would not accept is printed as
 `xe: ERROR`.
 
 The older `i915` driver runs on the same card with `devid=0x9a49` and
@@ -132,6 +132,16 @@ lists of its own): `tests/qemu/i915.txt`, with `tests/progs/i915test.c` and
 `tests/progs/drmabi.c`, both also built for 32 bits, where the structures of the
 requests are laid out differently.
 
+What programs may do to each other through `/dev/dri/card0` needs no simulated card:
+`tests/qemu/drmown.txt` (buffers, framebuffers, the display, sizes and memory) and
+`tests/qemu/handover.txt` (tnu-logind gives the display to the next compositor
+while the last one still runs) go with bochs and, with the kernel option
+`gfx=safe`, with the simple display driver; so does `tests/qemu/drmvt.txt` (to a
+text console and back). `tests/qemu/drmtime.txt` measures the
+clock the drivers wait by, with a module made by `tests/kmod/drmtime.py`;
+`tests/qemu/gfxlag.txt` prints how long graphics keep the other programs waiting,
+to compare two kernels in turns on the same machine.
+
 NVIDIA's cards of the Kepler generation (the `nouveau` driver) have
 `dev-testnv.c`: `-device nvidia-test`, with a video BIOS made on the spot, timers,
 interrupts, page tables, channels with semaphores and a copy engine, a monitor
@@ -139,7 +149,9 @@ that answers over I2C, and a display that shows its picture in a console of
 QEMU's (`id=nv`, then `screendump FILE nv` in the monitor). It draws nothing by
 itself. `tests/qemu/nouveau.txt` loads the driver and runs
 `tests/progs/nouveautest.c`: copies both ways, more buffers than the card has
-memory, the older and the newer way to hand in commands, page flips and a cursor.
+memory, the older and the newer way to hand in commands, page flips and a cursor,
+the card's memory while another program maps buffers, and two programs at once
+(with `-smp 4`: with one processor they take turns and nothing can go wrong).
 Driver mistakes are printed as `nv: ERROR`. Newer cards need NVIDIA's firmware on
 the card, which nothing here simulates.
 

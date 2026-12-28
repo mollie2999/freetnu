@@ -817,13 +817,14 @@ pub mod thing {
     pub const NET: u64 = 0x400;
     pub const MOUNTS: u64 = 0x401;
     pub const LOG: u64 = 0x402;
-    pub const DISPLAY: u64 = 0x403;
     /// changes of these are an event for all (`event`)
     pub const ALL: u64 = 0x404;
     pub const PTY: u64 = 0x10000;
 }
 /// `object` changed: who waits for it looks again.
 pub fn tell(object: u64) { stamp(stamp_of(object)); }
+/// A number that is another one after each `tell` (for edge-triggered epoll).
+pub fn told(object: u64) -> u64 { STAMPS[stamp_of(object) as usize & 1023].load(Ordering::Relaxed) as u64 }
 
 /// The counter of an object, from its address or number.
 pub fn stamp_of(object: u64) -> u16 { (object.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 54) as u16 }
@@ -1343,11 +1344,13 @@ pub fn kill_largest_of(groups: Option<&[bool]>) -> Option<bool> {
     let now = pit::uptime_ms();
     let mut last = VICTIM.lock();
     if last.as_ref().is_some_and(|(space, until)| space.strong_count() != 0 && now < *until) { return Some(false); }
+    // (a buffer whose last mapping has gone counts for nobody any more)
+    crate::drivers::drm::settle();
     let total = crate::mm::pmm::stats().0 as i64;
     let mut procs = PROCS.lock();
     let victim = procs.iter().filter(|(pid, p)| **pid == p.tgid && p.tgid > 1 && !matches!(p.state, State::Zombie(_)))
         .filter(|(_, p)| p.oom_adj != -1000 && p.kill.is_none() && groups.is_none_or(|g| g.get(p.cgroup as usize) == Some(&true)))
-        .filter_map(|(pid, p)| p.space.as_ref().map(|s| { let (r, away) = s.pages(); let r = r + away; (r as i64 + p.oom_adj as i64 * total / 1000, r, *pid, s.clone(), p.name.clone()) })).max_by_key(|v| v.0);
+        .filter_map(|(pid, p)| p.space.as_ref().map(|s| { let (r, away) = s.pages(); let r = r + away + crate::compat::payers::held(*pid, p.start_ms, r); (r as i64 + p.oom_adj as i64 * total / 1000, r, *pid, s.clone(), p.name.clone()) })).max_by_key(|v| v.0);
     let (_, pages, pid, space, name) = victim?;
     crate::klog!("\x1b[31mOut of memory{}: killed {} (process {}, {} MiB)\x1b[0m", if groups.is_some() { " in a control group" } else { "" }, name, pid, pages / 256);
     *last = Some((Arc::downgrade(&space), now + 5000));

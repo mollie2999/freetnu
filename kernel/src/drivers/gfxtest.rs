@@ -8,7 +8,7 @@
 //! write-combining pages; and fences (like a sync_file) that become readable
 //! after a time.
 use crate::fs::devfile::{self, DevFile};
-use crate::mm::devmap::{self, Cache, DevPager, Fault};
+use crate::mm::devmap::{self, Cache, DevPager, Entered, Fault};
 use crate::mm::paging::{AddressSpace, Backing, Vma};
 use crate::mm::{phys_to_virt, pmm};
 use crate::syscall::{put_bytes, uslice};
@@ -34,6 +34,10 @@ const F_WC: u32 = 1;
 /// first touch by a read enters the page read-only, so that a later write
 /// has to come back to the pager
 const F_RO_FIRST: u32 = 2;
+/// the buffer is busy for a while at every first touch: the pager sleeps, and
+/// other threads change the mapping meanwhile
+const F_SLOW: u32 = 4;
+const SLOW_MS: u64 = 300;
 
 struct Buf { frames: Mutex<Vec<u64>>, flags: u32, faults: AtomicU64 }
 
@@ -48,7 +52,7 @@ impl Buf {
         }
         Some(Buf { frames: Mutex::new(frames), flags, faults: AtomicU64::new(0) })
     }
-    fn revoke(&self) -> usize { self.frames.lock().iter().map(|&f| devmap::revoke(f)).sum() }
+    fn revoke(&self) -> usize { devmap::revoke_all(self.frames.lock().iter().copied()) }
     /// Copy every page to a fresh frame and give the old ones back, as a
     /// driver does when it moves a buffer between memory regions.
     fn relocate(&self) -> i64 {
@@ -79,11 +83,12 @@ impl DevPager for Pager {
     fn fault(&self, sp: &AddressSpace, m: &Vma, addr: u64, write: bool) -> Fault {
         let Backing::Dev { offset, .. } = &m.backing else { return Fault::Bus };
         let idx = ((offset + (addr - m.start)) / 4096) as usize;
-        let Some(&frame) = self.0.frames.lock().get(idx) else { return Fault::Bus };
         self.0.faults.fetch_add(1, Ordering::Relaxed);
+        if self.0.flags & F_SLOW != 0 && crate::kthread::can_sleep() { crate::kthread::ksleep(self as *const Pager as usize, SLOW_MS, false); }
+        let Some(&frame) = self.0.frames.lock().get(idx) else { return Fault::Bus };
         let prot = if self.0.flags & F_RO_FIRST != 0 && !write { m.prot & !2 } else { m.prot };
         let cache = if self.0.flags & F_WC != 0 { Cache::Wc } else { Cache::Wb };
-        if devmap::enter(sp, addr, frame, prot, cache) { Fault::Done } else { Fault::Oom }
+        match devmap::enter(sp, m, addr, frame, prot, cache) { Entered::Yes => Fault::Done, Entered::Stale => Fault::Retry, Entered::No => Fault::Oom }
     }
 }
 

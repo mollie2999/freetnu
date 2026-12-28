@@ -61,7 +61,7 @@ pub(super) fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u64, fd: i64, off:
         name = match (flags & MAP_SHARED != 0 && g.flags & 3 == 0, nx) { (true, false) => "shared-ro", (true, true) => "shared-ro-nx", (false, true) => "file-nx", _ => "file" };
         match &g.kind {
             FileKind::Node(node) => {
-                let k = match &node.inner.lock().kind { Kind::File(_) => 0, Kind::Dev(Device::Fb) => 1, Kind::Dev(Device::Zero) => 2, Kind::Dir(_) => 3, Kind::Shm(_) => 5, Kind::Dev(Device::Dri) => 6, Kind::Dev(Device::Snd(_)) => 7, Kind::Dev(Device::Video(_)) => 8, _ => 4 };
+                let k = match &node.inner.lock().kind { Kind::File(_) => 0, Kind::Dev(Device::Fb) => 1, Kind::Dev(Device::Zero) => 2, Kind::Dir(_) => 3, Kind::Shm(_) => 5, Kind::Dev(Device::Snd(_)) => 7, Kind::Dev(Device::Video(_)) => 8, _ => 4 };
                 if (k == 0 || k == 5) && g.flags & 3 == 1 { return EACCES; }
                 if (k == 0 || k == 5) && flags & MAP_SHARED != 0 && prot & PROT_WRITE != 0 && g.flags & 3 == 0 { return EACCES; }
                 // shared writable mappings of volume files: plain data (volumes write whole files)
@@ -106,11 +106,6 @@ pub(super) fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u64, fd: i64, off:
                         None => return ENODEV,
                     },
                     2 => Backing::Anon,
-                    // DRM dumb buffer: shared pages the scanout copies from
-                    6 => match crate::drivers::drm::mmap_obj(off) {
-                        Some(obj) => Backing::Shm { obj, offset: off & 0xffff_ffff, shared: true },
-                        None => return EINVAL,
-                    },
                     // sound: the PCM's DMA buffer
                     7 => {
                         let d = match node.inner.lock().kind { Kind::Dev(Device::Snd(d)) => d, _ => 0 };

@@ -1,0 +1,24 @@
+# From a picture that stands still to a text console and back, and to the text again when the program ends (tests/progs/drmown.c),
+# with the simple display driver (kernel option gfx=safe) and with bochs
+# QS_PORT=4900 tools/qemu_script.py build/freetnu.iso tests/qemu/drmvt.txt --out build/test/drmvt.log --qemu-args "-fw_cfg name=opt/freetnu.cmdline,string=gfx=safe -drive file=build/test/progs/progs.img,format=raw,if=ide,index=1"
+# build/test/drmvt-1.ppm and -3.ppm are one colour (2080c0), -2.ppm and -4.ppm text
+WAIT login:
+SEND root\n
+WAIT assword
+SEND freetnu\n
+WAIT #
+SEND mkdir -p /mnt/d; mount /dev/sda /mnt/d; (/mnt/d/drmown show 24; echo E"ND") &\n
+WAIT drmown: shown
+SLEEP 2
+MON screendump build/test/drmvt-1.ppm
+MON sendkey ctrl-alt-f3
+SLEEP 3
+MON screendump build/test/drmvt-2.ppm
+MON sendkey ctrl-alt-f1
+SLEEP 3
+MON screendump build/test/drmvt-3.ppm
+WAIT END
+SLEEP 2
+MON screendump build/test/drmvt-4.ppm
+SEND poweroff\n
+SLEEP 5
