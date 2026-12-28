@@ -29,6 +29,10 @@ pub trait NetDriver: Send {
     /// Wireless drivers that bring their own 802.11 stack: frames are
     /// Ethernet both ways, and this is how a network is joined.
     fn station(&mut self) -> Option<&mut dyn super::wlan::Station> { None }
+    /// A modem of the mobile network: how it is, as `key: value` lines, and
+    /// what it needs to connect (APN, PIN).
+    fn modem(&self) -> Option<String> { None }
+    fn modem_set(&mut self, _key: &str, _value: &str) -> i64 { -95 }
     fn speed_mbps(&self) -> u32 { 1000 }
     fn set_up(&mut self, _up: bool) {}
     /// The machine goes to sleep: the device is stopped (its firmware too, if
@@ -88,12 +92,14 @@ pub struct Ifnet {
     pub master: u32,
     pub bridge: Option<Box<super::virt::Bridge>>,
     pub conf: super::conf::Conf,
+    /// Without a link since (ms); 0: what came with it is forgotten.
+    pub no_link: Option<u64>,
 }
 
 impl Ifnet {
     pub fn new(name: &str, mac: [u8; 6], mtu: usize, flags: u32, driver: Box<dyn NetDriver>) -> Ifnet {
         let kind = if flags & IFF_LOOPBACK != 0 { IfKind::Loopback } else { IfKind::Ether };
-        Ifnet { index: 0, name: String::from(name), mac, mtu, flags, kind, v4: Vec::new(), v6: Vec::new(), driver, stats: IfStats::default(), rs_sent: 0, rs_next: 0, wlan: None, master: 0, bridge: None, conf: Default::default() }
+        Ifnet { index: 0, name: String::from(name), mac, mtu, flags, kind, v4: Vec::new(), v6: Vec::new(), driver, stats: IfStats::default(), rs_sent: 0, rs_next: 0, wlan: None, master: 0, bridge: None, conf: Default::default(), no_link: None }
     }
 
     pub fn primary4(&self) -> Option<[u8; 4]> { self.v4.first().map(|a| a.addr) }
@@ -172,6 +178,30 @@ impl NetState {
         }
     }
 
+    /// Once a tick: a link that has been away for three seconds has taken its
+    /// IPv6 router and the addresses from it along; when it is back the
+    /// router is asked again, as it may be another network. (A short pause is
+    /// none: connections live on. The addresses of DHCP are the client's.)
+    pub fn watch_link(&mut self, at: usize) {
+        let i = &mut self.ifs[at];
+        if matches!(i.kind, IfKind::Loopback | IfKind::Tun) || i.driver.virt().is_some() { return; }
+        if i.driver.link_up() {
+            if i.no_link.take() == Some(0) && i.flags & IFF_UP != 0 { i.rs_sent = 0; i.rs_next = super::now_ms() + 50; }
+            return;
+        }
+        let now = super::now_ms();
+        match i.no_link {
+            None => i.no_link = Some(now.max(1)),
+            Some(t) if t != 0 && now > t + 3000 => {
+                i.no_link = Some(0);
+                let idx = i.index;
+                i.v6.retain(|a| a.flags & IN6_IFF_AUTOCONF == 0);
+                self.routes.v6.retain(|r| r.ifindex != idx || r.gateway.is_none());
+            }
+            _ => {}
+        }
+    }
+
     /// IPv6 link-local address + router solicitation (SLAAC)
     pub fn begin_v6(&mut self, idx: u32) {
         let Some(i) = self.ifp_mut(idx) else { return };
@@ -233,6 +263,27 @@ impl NetState {
 
     pub fn del_addr6(&mut self, idx: u32, a: [u8; 16]) {
         if let Some(i) = self.ifp_mut(idx) { i.v6.retain(|x| x.addr != a); }
+    }
+
+    /// What the operator of a mobile network gave a modem: an address, and
+    /// everything goes through it when there is nothing better (a cable, a
+    /// wireless network). None: it has taken all back.
+    pub fn modem_addr(&mut self, idx: u32, a: Option<IpAddr>, prefix: u8) {
+        const METRIC: u32 = 700;
+        match a {
+            Some(IpAddr::V4(a)) => { self.del_addr4(idx, [0; 4]); self.add_addr4(idx, a, prefix.min(32)); self.routes.add4([0; 4], 0, None, idx, METRIC); }
+            Some(IpAddr::V6(a)) => {
+                if let Some(i) = self.ifp_mut(idx) { i.v6.clear(); }
+                self.routes.v6.retain(|r| r.ifindex != idx);
+                self.add_addr6(idx, a, prefix.min(128), 0);
+                self.routes.add6([0; 16], 0, None, idx, METRIC + 1024);
+            }
+            None => {
+                self.del_addr4(idx, [0; 4]);
+                if let Some(i) = self.ifp_mut(idx) { i.v6.clear(); }
+                self.routes.v6.retain(|r| r.ifindex != idx);
+            }
+        }
     }
 
     /// Is `a` one of our addresses (any interface)?

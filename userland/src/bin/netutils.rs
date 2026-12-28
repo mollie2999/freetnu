@@ -1,4 +1,4 @@
-//! netutils — FreeTNU network tools (multi-call): ifconfig, route, ping,
+//! netutils — FreeTNU network tools (multi-call): ifconfig, route, wwan, ping,
 //! ping6, dhclient, netstat, arp, host, nslookup, nc, httpget.
 #![no_std]
 #![no_main]
@@ -18,13 +18,14 @@ fn main() -> i32 {
         "ping" => ping(&rest, false),
         "ping6" => ping(&rest, true),
         "dhclient" => dhclient(&rest),
+        "wwan" => wwan(&rest),
         "timesync" | "ntpdate" => timesync(&rest),
         "netstat" => netstat(&rest),
         "arp" => { print!("{}", fs::read_to_string("/proc/net/arp").unwrap_or_default()); 0 }
         "host" | "nslookup" => host(&rest),
         "nc" => tnu::nc::nc(&rest),
         "httpget" => httpget(&rest),
-        _ => { eprintln!("netutils: commands: ifconfig route ping ping6 dhclient netstat arp host nslookup nc httpget"); 1 }
+        _ => { eprintln!("netutils: commands: ifconfig route wwan ping ping6 dhclient netstat arp host nslookup nc httpget"); 1 }
     }
 }
 
@@ -396,11 +397,18 @@ fn dhcp_watch() -> i32 {
     };
     let mut known: Vec<If> = Vec::new();
     let mut first = true;
+    let mut mobile: Vec<Modem> = Vec::new();
     loop {
+        let now_there = modems();
+        mobile.retain(|k| now_there.iter().any(|(n, _)| *n == k.name));
+        for (n, m) in &now_there {
+            if !mobile.iter().any(|k| k.name == *n) { mobile.push(Modem { name: n.clone(), up: false, conf: String::new(), pin_tried: false }); }
+            if let Some(k) = mobile.iter_mut().find(|k| k.name == *n) { k.step(m); }
+        }
         let conf = fs::read_to_string(NETCONF).unwrap_or_default();
         let fixed: Vec<&str> = conf.lines().filter_map(|l| l.strip_prefix("static ")?.split_whitespace().next()).collect();
         // (the cables and bridges of containers get their addresses from who made them)
-        let names: Vec<String> = net::interfaces().into_iter().filter(|n| !fixed.contains(&n.as_str()) && !fs::exists(&format!("/sys/devices/virtual/net/{}", n))).collect();
+        let names: Vec<String> = net::interfaces().into_iter().filter(|n| !fixed.contains(&n.as_str()) && !now_there.iter().any(|(m, _)| m == n) && !fs::exists(&format!("/sys/devices/virtual/net/{}", n))).collect();
         known.retain(|k| names.contains(&k.name));
         let now = sys::clock_monotonic_ms();
         for n in names {
@@ -424,6 +432,8 @@ fn dhcp_watch() -> i32 {
             } else { info.flags & 0x40 != 0 };
             // (`wifi` and the desktop's panel ask for an address themselves: they come first)
             if carrier && !k.carrier { k.next = now + if k.wlan { 3000 } else { 0 }; k.tries = 0; }
+            // a cable that was pulled out is in the way of another connection
+            if !carrier && k.carrier && !k.wlan && default_dev().is_some_and(|(d, others)| d == n && others > 1) { net::route_change(false, [0; 4], 0, None, Some(&n), 0); }
             k.carrier = carrier;
             // again after 5, 10, 20 ... 300 s when no server has answered
             if carrier && k.pid == 0 && k.next != 0 && now >= k.next {
@@ -445,6 +455,163 @@ fn dhcp_watch() -> i32 {
     }
 }
 
+// ---------------------------------------------------------------- modems of the mobile network
+
+/// `on`, `apn NAME`, `pin 1234`, `user NAME`, `password WORD`, `roaming yes`:
+/// for root's eyes only. Without `on` no modem connects by itself: it may cost.
+const WWANCONF: &str = "/etc/wwan.conf";
+const WWAN_METRIC: i16 = 700;
+
+fn modem_set(dev: &str, key: &str, value: &str) -> i64 { net::text_ioctl(0x89F6, dev, format!("{} {}", key, value).as_bytes()).map_or_else(|e| e, |_| 0) }
+/// Every modem and what the kernel says about it.
+fn modems() -> Vec<(String, Vec<(String, String)>)> {
+    let mut v: Vec<(String, Vec<(String, String)>)> = Vec::new();
+    for l in fs::read_to_string("/proc/net/wwan").unwrap_or_default().lines() {
+        let Some((k, x)) = l.split_once(": ").or_else(|| l.strip_suffix(':').map(|k| (k, ""))) else { continue };
+        if k == "interface" { v.push((x.to_string(), Vec::new())); } else if let Some(m) = v.last_mut() { m.1.push((k.to_string(), x.trim().to_string())); }
+    }
+    v
+}
+fn said<'a>(m: &'a [(String, String)], key: &str) -> &'a str { m.iter().find(|(k, _)| k == key).map_or("", |(_, v)| v.as_str()) }
+/// The interface most packets leave by.
+fn default_dev() -> Option<(String, usize)> {
+    let t = fs::read_to_string("/proc/net/route").unwrap_or_default();
+    let mut v: Vec<(i32, String)> = t.lines().skip(1).filter_map(|l| { let c: Vec<&str> = l.split_whitespace().collect(); (c.len() > 7 && c[1] == "00000000" && c[7] == "00000000").then(|| (c[6].parse().unwrap_or(0), c[0].to_string())) }).collect();
+    v.sort();
+    let n = v.len();
+    v.into_iter().next().map(|(_, d)| (d, n))
+}
+
+/// What the network service does for a modem, once a second: it gives it
+/// /etc/wwan.conf and brings it up; a PIN is tried once, and never when only
+/// one attempt is left. While everything goes through it, its operator's name
+/// servers are asked.
+struct Modem { name: String, up: bool, conf: String, pin_tried: bool }
+impl Modem {
+    fn step(&mut self, m: &[(String, String)]) {
+        let conf = fs::read_to_string(WWANCONF).unwrap_or_default();
+        if conf != self.conf {
+            // another access point is for the next connection: that one now
+            if self.up { net::set_flags(&self.name, 0, 1); self.up = false; self.conf = conf; self.pin_tried = false; return; }
+            self.conf = conf; self.pin_tried = false;
+        }
+        let want = self.conf.lines().any(|l| l.trim() == "on");
+        if want != self.up {
+            if want {
+                for k in ["apn", "user", "password", "roaming"] {
+                    let v = self.conf.lines().find_map(|l| l.trim().strip_prefix(k)?.strip_prefix(' ')).unwrap_or("");
+                    if modem_set(&self.name, k, v.trim()) != 0 { sys::klog(&format!("wwan: {}: `{}` is not possible", self.name, k)); }
+                }
+            }
+            net::set_flags(&self.name, want as u32, !want as u32);
+            self.up = want;
+        }
+        if !want { return; }
+        let left = said(m, "attempts").parse::<i32>().unwrap_or(0);
+        if said(m, "sim") == "PIN needed" && !self.pin_tried {
+            if let Some(p) = self.conf.lines().find_map(|l| l.trim().strip_prefix("pin ")) {
+                self.pin_tried = true;
+                if left > 1 { modem_set(&self.name, "pin", p.trim()); } else { sys::klog(&format!("wwan: {}: only {} attempts left, the PIN is not tried", self.name, left)); }
+            }
+        }
+        if said(m, "state") != "up" { return; }
+        // (a program that sets a default route of its own takes the others away)
+        let t = fs::read_to_string("/proc/net/route").unwrap_or_default();
+        if !t.lines().any(|l| l.starts_with(&format!("{}\t00000000", self.name))) { net::route_change(true, [0; 4], 0, None, Some(&self.name), WWAN_METRIC); }
+        if default_dev().is_some_and(|(d, _)| d == self.name) {
+            let mut rc = format!("# from the operator of {}\n", self.name);
+            let own: Vec<String> = fs::read_to_string(NETCONF).unwrap_or_default().lines().filter_map(|l| l.strip_prefix("dns ").map(|d| d.trim().to_string())).collect();
+            for d in if own.is_empty() { m.iter().filter(|(k, _)| k == "dns").map(|(_, v)| v.clone()).collect() } else { own } { rc.push_str(&format!("nameserver {}\n", d)); }
+            rc.push_str(ASK_AGAIN);
+            if fs::read_to_string("/etc/resolv.conf").unwrap_or_default() != rc { let _ = fs::write("/etc/resolv.conf", rc.as_bytes()); }
+        }
+    }
+}
+
+fn wwan(a: &[String]) -> i32 {
+    const USAGE: &str = "usage: wwan [status]\n       wwan on [APN] | off\n       wwan pin PIN | puk PUK NEWPIN\n       wwan user NAME PASSWORD\n       wwan roaming yes|no";
+    let mut dev = None;
+    let mut a = a;
+    if a.len() > 1 && a[0] == "-i" { dev = Some(a[1].clone()); a = &a[2..]; }
+    let what = a.first().map_or("status", |s| s.as_str());
+    let all: Vec<_> = modems().into_iter().filter(|(n, _)| dev.as_ref().is_none_or(|d| d == n)).collect();
+    if what == "status" {
+        if all.is_empty() { println!("wwan: no modem for the mobile network"); return 1; }
+        for (n, m) in &all {
+            println!("{}: {}", n, said(m, "device"));
+            for (k, v) in m { if k != "device" && !v.is_empty() { println!("  {:<13} {}", k, v); } }
+            let i = net::ifinfo(n);
+            if let Some(x) = i.and_then(|i| i.addr).filter(|x| *x != [0; 4]) { println!("  {:<13} {}", "address", ip4(x)); }
+            for (d, x) in v6_addrs() { if d == *n { println!("  {:<13} {}", "address", x); } }
+            let hint = match (said(m, "sim"), said(m, "state")) {
+                ("PIN needed", _) => "the card wants its PIN: wwan pin 1234",
+                ("PUK needed", _) => "the card is locked: wwan puk PUK NEWPIN (the PUK is on the papers of the card)",
+                ("not inserted", _) => "there is no card in the modem",
+                (_, "up") => "",
+                _ if said(m, "registration") == "roaming network" && said(m, "roaming") == "not allowed" => "another operator's network, which may cost more: wwan roaming yes",
+                _ if fs::read_to_string(WWANCONF).map_or(true, |c| !c.lines().any(|l| l == "on")) => "not connected: wwan on APN (the operator says which, such as `internet')",
+                _ => "",
+            };
+            if !hint.is_empty() { println!("  {}", hint); }
+        }
+        return 0;
+    }
+    if !matches!(what, "on" | "off" | "pin" | "puk" | "user" | "roaming") || a.len() > 3 || a[1..].iter().any(|x| x.contains('\n')) { eprintln!("{}", USAGE); return 2; }
+    if sys::geteuid() != 0 { eprintln!("wwan: must be root"); return 1; }
+    let conf = fs::read_to_string(WWANCONF).unwrap_or_default();
+    let mut lines: Vec<String> = conf.lines().map(String::from).collect();
+    let mut set = |k: &str, v: Option<&str>| { lines.retain(|l| l != k && !l.starts_with(&format!("{} ", k))); if let Some(v) = v { lines.push(if v.is_empty() { k.to_string() } else { format!("{} {}", k, v) }); } };
+    let digits = |s: &str| (4..=8).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit());
+    match (what, a.len()) {
+        ("on", 1) => set("on", Some("")),
+        ("on", 2) => { set("on", Some("")); set("apn", Some(&a[1])); }
+        ("off", 1) => set("on", None),
+        ("user", 1) => { set("user", None); set("password", None); }
+        ("user", 3) => { set("user", Some(&a[1])); set("password", Some(&a[2])); }
+        ("roaming", 2) if a[1] == "yes" || a[1] == "no" => set("roaming", Some(&a[1])),
+        ("pin", 2) if digits(&a[1]) => set("pin", Some(&a[1])),
+        ("puk", 3) if digits(&a[1]) && digits(&a[2]) => {
+            let Some((n, _)) = all.iter().find(|(_, m)| said(m, "sim") == "PUK needed") else { eprintln!("wwan: no card asks for its PUK"); return 1 };
+            let r = modem_set(n, "puk", &format!("{} {}", a[1], a[2]));
+            if r != 0 { eprintln!("wwan: {}: {}", n, sys::strerror(r)); return 1; }
+            set("pin", Some(&a[2]));
+        }
+        _ => { eprintln!("{}", USAGE); return 2; }
+    }
+    // it holds a PIN and a password; its place is taken at once, whole
+    let tmp = format!("{}.new", WWANCONF);
+    sys::unlink(&tmp);
+    let fd = sys::open(&tmp, sys::O_WRONLY | sys::O_CREAT | sys::O_EXCL, 0o600) as i32;
+    let text = lines.iter().map(|l| format!("{}\n", l)).collect::<String>();
+    if fd < 0 || !net::write_all(fd, text.as_bytes()) { eprintln!("wwan: cannot write {}", WWANCONF); return 1; }
+    sys::close(fd);
+    if sys::rename(&tmp, WWANCONF) < 0 { eprintln!("wwan: cannot write {}", WWANCONF); return 1; }
+    if all.is_empty() { println!("wwan: written down; there is no modem now"); return 0; }
+    if what == "off" { println!("disconnected"); return 0; }
+    if !lines.iter().any(|l| l == "on") { return 0; }
+    // the network service sees it within a second
+    let from = sys::clock_monotonic_ms();
+    let mut last = String::new();
+    while sys::clock_monotonic_ms() - from < 60_000 {
+        sys::sleep_ms(1000);
+        for (n, m) in modems() {
+            if !all.iter().any(|(x, _)| *x == n) { continue; }
+            let st = said(&m, "state");
+            if st != last { println!("{}: {}", n, st); last = st.to_string(); }
+            if st == "up" { return 0; }
+            if sys::clock_monotonic_ms() - from < 4000 { continue; }
+            let sim = said(&m, "sim");
+            if sim == "PIN needed" || sim == "PUK needed" || sim == "not inserted" { println!("{}: {}{}", n, sim, match said(&m, "attempts") { "" => String::new(), x => format!(", {} attempts left", x) }); return 1; }
+            let no = said(&m, "refused");
+            if !no.is_empty() { println!("{}: refused: {}", n, no); return 1; }
+            if said(&m, "registration") == "roaming network" && said(&m, "roaming") == "not allowed" { println!("{}: another operator's network, which may cost more: wwan roaming yes", n); return 1; }
+            if said(&m, "radio") == "off by its switch" { println!("{}: the radio is off by its switch", n); return 1; }
+        }
+    }
+    println!("not connected yet; it goes on trying: wwan status");
+    1
+}
+
 /// In the background: nobody who reads what this program printed (`wifi
 /// connect x | tail`) waits for it to end.
 fn detach() {
@@ -461,7 +628,8 @@ fn dhclient(a: &[String]) -> i32 {
     let quiet = a.iter().any(|x| x == "-q");
     let mut ifs: Vec<String> = a.iter().filter(|x| !x.starts_with('-')).cloned().collect();
     if ifs.is_empty() {
-        ifs = net::interfaces().into_iter().filter(|n| net::ifinfo(n).map(|i| i.flags & 0x8 == 0).unwrap_or(false)).collect();
+        let mobile = modems();
+        ifs = net::interfaces().into_iter().filter(|n| !mobile.iter().any(|(m, _)| m == n) && net::ifinfo(n).map(|i| i.flags & 0x8 == 0).unwrap_or(false)).collect();
         // those with a fixed address keep it, unless named on the command line
         let conf = fs::read_to_string(NETCONF).unwrap_or_default();
         let fixed: Vec<&str> = conf.lines().filter_map(|l| l.strip_prefix("static ")?.split_whitespace().next()).collect();

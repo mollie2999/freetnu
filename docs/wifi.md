@@ -104,17 +104,17 @@ WPA2/WPA3 mode with WPA2.
 ## Hardware: the BSD driver database
 
 `tools/gen_wlandevs.py` reads the match tables of **every** wireless driver in
-FreeBSD, OpenBSD and NetBSD, including FreeBSD's LinuxKPI ports, and generates:
+FreeBSD, OpenBSD and NetBSD, including FreeBSD's LinuxKPI ports, those of the
+drivers in this tree, and what Linux knows beyond them, and generates:
 
 - `kernel/src/drivers/wlan/ids.rs`: the kernel matches PCI devices at boot
   and USB devices as the xHCI driver enumerates them;
-- `/usr/share/misc/wlandevs`: the text database behind `wifi hw`.
+- `/usr/share/misc/wlandevs`: the text database behind `wifi hw`. A `no` in the
+  sixth column: FreeTNU knows what it is and has no driver for it.
 
-The current database has **1462 device IDs across 42 driver families**:
-acx, an, ath, ath10k, ath11k, ath12k, athn, atu, atw, bwfm, bwi, ipw, iwi,
-iwlwifi, iwm, iwn, iwx, malo, mt76, mtw, mwl, mwx, otus, pgt, qwx, qwz, ral,
-rsu, rtw, rtw88, rtw89, rtwn, rum, run, uath, upgt, ural, urtw, urtwn, wi, wpi,
-zyd (bwn's IDs live in FreeBSD's bhnd tables; its chips are covered by bwi).
+The database has **1554 device IDs; for 1444 of them there is a driver here**. The
+other 110 are named as well, at boot, in `/proc/wlandevs` and by `wifi hw ID`, so
+that nobody has to guess. [What is missing](#cards-without-a-driver) is below.
 
 Every recognized adapter is reported at boot, for example:
 
@@ -146,12 +146,12 @@ drivers are Linux's own, as far as their licence allows it (ISC, BSD):
 
 | Image | Chips |
 |---|---|
-| `rtw88` | Realtek Wi-Fi 5: RTL8812AE, 8821AE, 8821CE, 8822BE, 8822CE, 8814AE; Wi-Fi 4 RTL8723BE, 8723DE, 8192EE; USB 8723DU, 8811AU/8821AU, 8812AU, 8814AU, 8811CU/8821CU, 8822BU, 8822CU |
+| `rtw88` | Realtek Wi-Fi 5: RTL8812AE, 8821AE, 8821CE, 8822BE, 8822CE, 8814AE; Wi-Fi 4 RTL8723BE, 8723DE, 8192EE; USB 8723BU, 8723DU, 8188GU/8710BU, 8192FU, 8811AU/8821AU, 8812AU, 8814AU, 8811CU/8821CU, 8822BU, 8822CU |
 | `rtw89` | Realtek Wi-Fi 6 and 7: RTL8851BE, 8852AE, 8852BE, 8852BTE, 8852CE, 8922AE; USB 8851BU, 8852AU, 8852BU, 8852CU |
 | `ath9k` | Qualcomm Atheros Wi-Fi 4 that `athn` does not know: AR9462, AR9565, QCA9565 and relatives |
 | `ath10k` | Qualcomm Atheros Wi-Fi 5: QCA6174, QCA9377, QCA988x, QCA9984 |
 | `iwlwifi` | Intel Wi-Fi 7: BE200, BE201, BE202, BE211, BE213 and the like, on a card or in the processors since 2024 (Lunar Lake, Arrow Lake, Panther Lake) |
-| `mt76` | MediaTek MT7603, 7615, 7663, MT76x2; Wi-Fi 6 MT7902, 7920, 7921, 7922; Wi-Fi 7 MT7925, 7927, 7928; USB MT7612U, 7632U, 7902U, 7921U, 7925U |
+| `mt76` | MediaTek MT7603, 7610, 7615, 7630, 7650, 7663, MT76x2; Wi-Fi 6 MT7902, 7920, 7921, 7922; Wi-Fi 7 MT7925, 7927, 7928; USB MT7610U, 7612U, 7632U, 7663U, 7902U, 7921U, 7925U |
 | `brcmsmac` | Broadcom Wi-Fi 4 of the laptops of 2009 to 2014: BCM4313, 43224, 43225 |
 
 They run on a layer of our own (`kernel/compat/bsd/linuxwlan`), which is to them
@@ -173,6 +173,20 @@ USB adapters that show a CD with their Windows driver first ("driver-free"
 adapters) are told to become network adapters.
 
 As on Linux, `brcmsmac` uses channels of 20 MHz only and has no power saving.
+
+### Cards without a driver
+
+| Cards | Why |
+|---|---|
+| Broadcom BCM4312 (14e4:4315), 4321, 4322, 43142, 43227, 43228, 4331, 4352, 4360: many Dell Wireless DW1395 to DW1704, laptops of 2008 to 2015, Macs | only the maker's own closed driver knows them (the BCM43142 that Linux calls 4365 too) |
+| Realtek RTL8191SE, 8192SE, 8187SE, 8192DE, 8723AU | Linux's drivers are under the GPL alone, others there are none |
+| Marvell 88W8766, 8897, 8997 (Surface), 88W8361 to 8687 | the same |
+| MediaTek MT7915, 7916, 7986, 799x | cards for access points |
+| Qualcomm QCN9274, wil6210 (60 GHz) | the same |
+| SDIO cards of tablets, the first PrismGT on USB, RSI | no bus or no driver |
+
+For those a USB adapter from the tables above, or a phone that shares its
+connection over USB, is the way out.
 
 Still without a driver: Broadcom BCM43142, 43227, 43228, 4352 and 4360, and
 Marvell's Wi-Fi 5. Their drivers

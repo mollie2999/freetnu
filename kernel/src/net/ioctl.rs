@@ -36,6 +36,8 @@ pub const SIOCWLANLEAVE: u32 = 0x89F3;
 // FreeTNU private: IPv6 address / route / DNS info
 pub const SIOCTNUADDR6: u32 = 0x89F4;
 pub const SIOCTNUDNS6: u32 = 0x89F5;
+/// `key value` for a modem of the mobile network (/proc/net/wwan)
+pub const SIOCSWWAN: u32 = 0x89F6;
 
 pub const IFREQ: usize = 40;
 pub const WLANREQ: usize = 256;
@@ -64,7 +66,7 @@ pub fn is_net_ioctl(cmd: u32) -> bool { (0x8900..0x8A00).contains(&cmd) || cmd =
 pub fn arg_size(cmd: u32) -> usize {
     match cmd {
         SIOCADDRT | SIOCDELRT => 120,
-        SIOCWLANSCAN | SIOCWLANJOIN | SIOCWLANSTATUS | SIOCWLANLEAVE | SIOCTNUADDR6 | SIOCTNUDNS6 => WLANREQ,
+        SIOCWLANSCAN | SIOCWLANJOIN | SIOCWLANSTATUS | SIOCWLANLEAVE | SIOCTNUADDR6 | SIOCTNUDNS6 | SIOCSWWAN => WLANREQ,
         SIOCETHTOOL => IFREQ,
         _ => IFREQ,
     }
@@ -73,7 +75,7 @@ pub fn arg_size(cmd: u32) -> usize {
 /// Handle a struct ifreq / rtentry style request. `dev` is the resolved
 /// rt_dev string for routing requests. Returns 0 or -errno.
 pub fn ioctl(cmd: u32, b: &mut [u8], uid: u32, dev: Option<String>) -> i64 {
-    let privileged = matches!(cmd, SIOCADDRT | SIOCDELRT | SIOCSIFFLAGS | SIOCSIFADDR | SIOCSIFNETMASK | SIOCSIFBRDADDR | SIOCSIFMTU | SIOCDIFADDR | SIOCWLANJOIN | SIOCWLANLEAVE | SIOCWLANSCAN);
+    let privileged = matches!(cmd, SIOCADDRT | SIOCDELRT | SIOCSIFFLAGS | SIOCSIFADDR | SIOCSIFNETMASK | SIOCSIFBRDADDR | SIOCSIFMTU | SIOCDIFADDR | SIOCWLANJOIN | SIOCWLANLEAVE | SIOCWLANSCAN | SIOCSWWAN);
     if privileged && uid != 0 { return -1; }
     super::with_mine(|n| match cmd {
         SIOCADDRT | SIOCDELRT => route_req(n, cmd, b, dev),
@@ -91,6 +93,13 @@ pub fn ioctl(cmd: u32, b: &mut [u8], uid: u32, dev: Option<String>) -> i64 {
             let mut s = String::new();
             for i in &n.ifs { for a in &i.v6 { let _ = writeln!(s, "{} {}/{}{}", i.name, addr::fmt6(&a.addr), a.prefix, if a.flags & super::iface::IN6_IFF_AUTOCONF != 0 { " autoconf" } else { "" }); } }
             fill(b, &s); 0
+        }
+        SIOCSWWAN => {
+            let Some(idx) = n.ifindex(&ifname(b)) else { return -19 };
+            let end = b[16..].iter().position(|c| *c == 0).map_or(b.len(), |p| p + 16);
+            let Ok(t) = core::str::from_utf8(&b[16..end]) else { return -22 };
+            let (key, value) = t.split_once(' ').unwrap_or((t, ""));
+            n.ifp_mut(idx).map_or(-19, |i| i.driver.modem_set(key, value))
         }
         SIOCTNUDNS6 => {
             use core::fmt::Write;

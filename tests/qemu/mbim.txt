@@ -1,0 +1,25 @@
+# A modem of the mobile network (dev-testmbim.c, driver umb, command wwan), the only way out of this computer:
+#   -nic none -netdev user,id=m -device qemu-xhci -device usb-testmbim,netdev=m,pin=1234,apn=internet
+WAIT login:
+SEND root\n
+WAIT assword
+SEND freetnu\n
+WAIT #
+SEND sleep 5; ip link; wwan; echo A"ONE"\n
+WAIT AONE
+SEND wwan on wrong; echo A"TWO"\n
+WAIT ATWO
+SEND wwan pin 9999; sleep 3; wwan | grep -E "sim|attempts"; wwan pin 1234; echo A"THREE"\n
+WAIT ATHREE
+SEND wwan on internet; sleep 2; wwan; cat /etc/resolv.conf; route; echo A"FOUR"\n
+WAIT AFOUR
+SEND ping -c 3 10.0.2.2; ping6 -c 3 fec0::2; host example.org; echo A"FIVE"\n
+WAIT AFIVE
+SEND curl -s -o /tmp/f http://10.0.2.2:9790/f; sha1sum < /tmp/f; curl -s http://10.0.2.2:9790/sum; curl -s -T /tmp/f http://10.0.2.2:9790/f; ifconfig wwan0; echo A"SIX"\n
+WAIT ASIX
+SEND wwan off; sleep 3; wwan; route; echo A"SEVEN"\n
+WAIT ASEVEN
+SEND wwan on; ping -c 2 10.0.2.2; ls -l /etc/wwan.conf; dmesg | grep -aE "umb|wwan|modem|guard|panic" | tail; echo A"EIGHT"\n
+WAIT AEIGHT
+SEND poweroff\n
+SLEEP 3

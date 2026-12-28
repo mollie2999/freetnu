@@ -42,6 +42,20 @@ On the desktop, choose "WPA/WPA2 Enterprise" in the window of the network.
 
 Phones that share their connection over USB work like a network card.
 
+## Modem for the mobile network
+
+Many laptops for companies have an LTE or 5G modem inside (Dell DW5821e, Huawei
+ME906s, Sierra EM7455 and others that speak MBIM). It connects when it is told
+to, and then at every start:
+
+    sudo wwan pin 1234          # if the card has a PIN
+    sudo wwan on internet       # the access point, which the operator says
+    wwan                        # how it is
+    sudo wwan off
+
+A cable or Wi-Fi is used first while there is one. Abroad it stays off until
+`sudo wwan roaming yes`.
+
 ## A fixed address
 
 Write `/etc/network.conf`:

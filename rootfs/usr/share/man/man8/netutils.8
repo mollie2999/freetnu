@@ -1,5 +1,5 @@
 .\" FreeTNU manual page. BSD 2-Clause license, see LICENSE in the source tree.
-.Dd December 22, 2026
+.Dd December 28, 2026
 .Dt NETUTILS 8
 .Os
 .Sh NAME
@@ -32,6 +32,7 @@ The tools and the names they are installed under:
 .It Pa /sbin/dhclient Ta Xr dhclient 8
 .It Pa /sbin/arp Ta Xr arp 8
 .It Pa /sbin/timesync , /sbin/ntpdate Ta Xr timesync 8
+.It Pa /sbin/wwan Ta Xr wwan 8
 .It Pa /bin/ping , /bin/ping6 Ta Xr ping 8
 .It Pa /bin/netstat Ta Xr netstat 1
 .It Pa /bin/host , /bin/nslookup Ta Xr host 1
@@ -63,7 +64,8 @@ names to the standard error and exits 1.
 .Xr ifconfig 8 ,
 .Xr ping 8 ,
 .Xr route 8 ,
-.Xr timesync 8
+.Xr timesync 8 ,
+.Xr wwan 8
 .Sh HISTORY
 .Nm
 appeared in

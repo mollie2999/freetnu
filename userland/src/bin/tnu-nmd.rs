@@ -42,6 +42,7 @@ const I_IP4: &str = "org.freedesktop.NetworkManager.IP4Config";
 const I_AGENTS: &str = "org.freedesktop.NetworkManager.AgentManager";
 const CONF: &str = "/etc/wlan.conf";
 const WIFI: &str = "/usr/bin/wifi";
+const WWAN: &str = "/sbin/wwan";
 const JOBLOG: &str = "/run/tnu-nmd-connect.log";
 
 // NetworkManager enums
@@ -60,7 +61,8 @@ struct Ap { id: u32, bssid: String, ssid: String, ch: u32, rssi: i32, sec: Strin
 struct Conn { id: u32, ssid: String, psk: String, uuid: String, wired: Option<String>, saved: bool, stamp: u64 }
 
 struct Dev {
-    n: u32, name: String, wifi: bool, driver: String, state: u32, reason: u32,
+    n: u32, name: String, wifi: bool, /// of the mobile network: `wwan` connects it
+    modem: bool, driver: String, state: u32, reason: u32,
     kstate: String, ssid: String, bssid: String, aps: Vec<u32>, last_scan: i64,
     addr: Option<([u8; 4], u8)>, gw: Option<[u8; 4]>, up: bool, carrier: bool, mac: [u8; 6], mtu: u32, active: u32,
     /// a scan we asked for (ms): LastScan moves when it is over
@@ -220,14 +222,16 @@ fn refresh(st: &mut St) {
     st.acts.retain(|a| a.state != AC_DEACTIVATED || a.dead == 0);
     for a in st.acts.iter_mut().filter(|a| a.state == AC_DEACTIVATED) { a.dead += 1; }
     let wl = fs::read_to_string("/proc/net/wlan").unwrap_or_default();
+    let ww = fs::read_to_string("/proc/net/wwan").unwrap_or_default();
     // every interface but the loopback (IFF_LOOPBACK)
     let names: Vec<String> = net::interfaces().into_iter().filter(|n| net::ifinfo(n).map_or(false, |i| i.flags & 0x8 == 0)).collect();
     for name in &names {
         if st.devs.iter().any(|d| &d.name == name) { continue; }
         let n = st.devs.iter().map(|d| d.n).max().unwrap_or(0) + 1;
         let wifi = wl.contains(&format!("interface: {}\n", name));
+        let modem = ww.contains(&format!("interface: {}\n", name));
         st.devs.push(Dev {
-            n, name: name.clone(), wifi, driver: String::new(), state: DEV_UNAVAILABLE, reason: R_NONE, kstate: String::new(),
+            n, name: name.clone(), wifi, modem, driver: String::new(), state: DEV_UNAVAILABLE, reason: R_NONE, kstate: String::new(),
             ssid: String::new(), bssid: String::new(), aps: Vec::new(), last_scan: -1, addr: None, gw: None, up: false, carrier: false,
             mac: [0; 6], mtu: 1500, active: 0, hold: 0, scan_req: 0,
         });
@@ -249,7 +253,8 @@ fn refresh(st: &mut St) {
                 d.mac = i.mac; d.mtu = i.mtu;
                 d.addr = i.addr.filter(|a| *a != [0; 4]).map(|a| (a, u32::from_be_bytes(i.mask).count_ones() as u8));
             }
-            d.gw = default_gw(&d.name);
+            // (a modem has no router: the operator is at the other end)
+            d.gw = if d.modem { d.addr.map(|a| a.0) } else { default_gw(&d.name) };
         }
         if st.devs[di].wifi {
             let Some(w) = wlan_status(&wl, &st.devs[di].name) else { continue };
@@ -356,7 +361,8 @@ fn refresh(st: &mut St) {
 
 /// "Wired connection N", numbered over the wired interfaces like NetworkManager
 fn wired_name(st: &St, dev: &str) -> String {
-    let n = st.devs.iter().filter(|d| !d.wifi).position(|d| d.name == dev).unwrap_or(0) + 1;
+    if st.devs.iter().any(|d| d.modem && d.name == dev) { return String::from("Mobile network"); }
+    let n = st.devs.iter().filter(|d| !d.wifi && !d.modem).position(|d| d.name == dev).unwrap_or(0) + 1;
     format!("Wired connection {}", n)
 }
 
@@ -452,7 +458,7 @@ fn nm_state(st: &St) -> u32 {
 }
 
 fn primary(st: &St) -> Option<&Active> {
-    let d = st.devs.iter().filter(|d| d.state == DEV_ACTIVATED).max_by_key(|d| (d.gw.is_some(), !d.wifi))?;
+    let d = st.devs.iter().filter(|d| d.state == DEV_ACTIVATED).max_by_key(|d| (d.gw.is_some(), !d.modem, !d.wifi))?;
     st.acts.iter().find(|a| a.id == d.active)
 }
 
@@ -473,7 +479,7 @@ fn props(st: &St, path: &str, iface: &str) -> Vec<(&'static str, Val)> {
                 ("RadioFlags", Val::U(if hw { 1 } else { 0 })),
                 ("ActiveConnections", dbus::ao(&acts)), ("PrimaryConnection", root(prim.map(|a| p_act(a.id)))),
                 ("PrimaryConnectionType", s(prim.map_or("", |a| if st.devs.iter().any(|d| d.n == a.dev && d.wifi) { "802-11-wireless" } else { "802-3-ethernet" }))),
-                ("Metered", Val::U(4)), ("ActivatingConnection", root(activating)), ("Startup", Val::B(false)),
+                ("Metered", Val::U(if prim.is_some_and(|a| st.devs.iter().any(|d| d.n == a.dev && d.modem)) { 1 } else { 4 })), ("ActivatingConnection", root(activating)), ("Startup", Val::B(false)),
                 ("Version", s("1.50.2")), ("VersionInfo", Val::A("u".into(), vec![Val::U(0x013202), Val::U(0)])),
                 ("Capabilities", Val::A("u".into(), vec![])), ("State", Val::U(state)),
                 ("Connectivity", Val::U(if state == 70 { 4 } else if state >= 50 { 3 } else { 1 })),
@@ -508,7 +514,7 @@ fn props(st: &St, path: &str, iface: &str) -> Vec<(&'static str, Val)> {
                     ("Ip4Config", root((d.state == DEV_ACTIVATED).then(|| p_ip4(d.n)))), ("Dhcp4Config", o("/")), ("Ip6Config", o("/")), ("Dhcp6Config", o("/")),
                     ("Managed", Val::B(true)), ("Autoconnect", Val::B(true)), ("FirmwareMissing", Val::B(d.wifi && d.driver.is_empty())), ("NmPluginMissing", Val::B(false)),
                     ("DeviceType", Val::U(if d.wifi { 2 } else { 1 })), ("AvailableConnections", dbus::ao(&avail)), ("PhysicalPortId", s("")),
-                    ("Mtu", Val::U(d.mtu)), ("Metered", Val::U(0)), ("LldpNeighbors", Val::A("a{sv}".into(), vec![])), ("Real", Val::B(true)),
+                    ("Mtu", Val::U(d.mtu)), ("Metered", Val::U(d.modem as u32)), ("LldpNeighbors", Val::A("a{sv}".into(), vec![])), ("Real", Val::B(true)),
                     ("Ip4Connectivity", Val::U(if d.state == DEV_ACTIVATED { if d.gw.is_some() { 4 } else { 3 } } else { 1 })), ("Ip6Connectivity", Val::U(1)),
                     ("InterfaceFlags", Val::U(if d.up { 1 } else { 0 } | if d.carrier { 0x10000 } else { 0 })), ("HwAddress", s(&mac_s(d.mac))),
                     ("Ports", dbus::ao(&[])),
@@ -675,6 +681,7 @@ fn start_job(st: &mut St, dev: u32, conn: u32, new_profile: bool, asked: bool) -
     c.stamp = now_s();
     let ssid = c.ssid.clone();
     if c.wired.is_some() {
+        if st.devs.iter().any(|d| d.n == dev && d.modem) { return spawn_job(st, &[WWAN, "-i", &name, "on"], dev, conn, new_profile, asked); }
         // wired: (re)run DHCP
         stop_dhcp(&name);
         let _ = net::set_flags(&name, 1, 0);
@@ -750,6 +757,14 @@ fn disconnect(st: &mut St, dev: u32) {
     let Some(d) = st.devs.iter_mut().find(|d| d.n == dev) else { return };
     d.reason = R_USER;
     let name = d.name.clone();
+    if d.modem {
+        let pid = sys::fork();
+        if pid == 0 { sys::execve(WWAN, &[WWAN, "off"], &[]); sys::exit(127); }
+        let mut status = 0;
+        sys::wait4(pid as i32, &mut status, 0);
+        for a in st.acts.iter_mut().filter(|a| a.dev == dev) { a.state = AC_DEACTIVATED; }
+        return;
+    }
     stop_dhcp(&name);
     if d.wifi {
         // (a network with user names: wpa_supplicant goes with it)

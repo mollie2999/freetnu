@@ -1,0 +1,102 @@
+.\" FreeTNU manual page. BSD 2-Clause license, see LICENSE in the source tree.
+.Dd December 28, 2026
+.Dt WWAN 8
+.Os
+.Sh NAME
+.Nm wwan
+.Nd connect through a modem of the mobile network
+.Sh SYNOPSIS
+.Nm
+.Op Cm status
+.Nm
+.Cm on
+.Op Ar apn
+.Nm
+.Cm off
+.Nm
+.Cm pin Ar pin
+.Nm
+.Cm puk Ar puk newpin
+.Nm
+.Cm user
+.Op Ar name password
+.Nm
+.Cm roaming Cm yes | no
+.Sh DESCRIPTION
+.Nm
+is for the LTE and 5G modems that some laptops have inside, and for USB
+sticks, that follow the Mobile Broadband Interface Model (MBIM).
+The interface is called
+.Li wwan0 .
+Unlike a cable it does not connect by itself, as it may cost money: only
+after
+.Nm
+.Cm on ,
+and from then on at every start until
+.Nm
+.Cm off .
+.Bl -tag -width Ds
+.It Cm status
+The state of every modem: its card, the operator, the signal, the addresses,
+and what is missing for a connection.
+This one needs no rights.
+.It Cm on
+Connect.
+.Ar apn
+is the access point, which the operator says on its web pages.
+It is kept, and may be left out where the operator does not need it.
+.It Cm off
+Disconnect and turn the radio off.
+.It Cm pin
+The PIN of the card.
+It is kept and given to the card when it asks, once for each start and never
+when only one attempt is left.
+.It Cm puk
+A card that got three wrong PINs wants the PUK, a number of eight digits on
+the papers it came with, and a new PIN.
+.It Cm user
+A name and a password, where the access point asks for them (CHAP).
+Without arguments both are forgotten.
+.It Cm roaming
+Whether to connect in the network of another operator, abroad for example.
+It is
+.Cm no
+until it is set.
+.El
+.Pp
+A cable or a wireless network is used first while there is one.
+The addresses and the name servers come from the operator, for IPv4 and IPv6.
+.Pp
+Modems that speak only QMI, and those on PCI Express, are not supported.
+.Sh FILES
+.Bl -tag -width /proc/net/wwan
+.It Pa /etc/wwan.conf
+What was set, one thing in a line:
+.Li on ,
+.Li apn Ar name ,
+.Li pin Ar number ,
+.Li user Ar name ,
+.Li password Ar word ,
+.Li roaming yes .
+Only root may read it.
+The network service
+.Pq Xr dhclient 8
+sees a change within a second.
+.It Pa /proc/net/wwan
+What the driver knows.
+.El
+.Sh EXIT STATUS
+0 when connected, or when there was nothing to wait for; 1 when it did not
+work, with the reason; 2 for a wrong usage.
+.Sh EXAMPLES
+.Dl # wwan pin 1234
+.Dl # wwan on internet
+.Sh SEE ALSO
+.Xr network.conf 5 ,
+.Xr dhclient 8 ,
+.Xr ifconfig 8 ,
+.Xr netutils 8 ,
+.Xr wifi 8
+.Sh HISTORY
+.Nm
+appeared in FreeTNU 0.7.

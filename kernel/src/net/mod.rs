@@ -199,6 +199,7 @@ pub fn poll() {
     let Some(mut g) = NET.try_lock() else { return };
     let Some(n) = g.as_mut() else { return };
     let mut budget = 256;
+    let t = crate::arch::pit::ticks();
     for i in 0..n.ifs.len() {
         if n.ifs[i].driver.virt().is_some() { continue; }
         while budget > 0 {
@@ -211,8 +212,8 @@ pub fn poll() {
             n.input(idx, &frame);
         }
         n.ifs[i].driver.poll_link();
+        if t % 100 == 0 { n.watch_link(i); }
     }
-    let t = crate::arch::pit::ticks();
     if t % 10 == 0 { tcp::timers(n); }
     let air = t % 100 == 0 && { wlan::periodic(n); nl80211::notify(n) };
     if t % 1000 == 0 { n.arp.expire(); n.nd.expire(); n.ct.expire(); n.frags.expire(now_ms()); n.icmp_tokens = ICMP_PER_SEC; ip6::periodic(n); }
@@ -426,6 +427,9 @@ pub fn procfs(p: crate::fs::vfs::ProcFile, s: &mut String) {
                 let _ = writeln!(s, "{:>6}: 0000   {:>3}.  {:>4}.  -256        0      0      0      0      0        0", i.name, link, level);
             }
         }
+        P::NetWwan => for i in &n.ifs {
+            if let Some(t) = i.driver.modem() { let _ = writeln!(s, "interface: {}\n{}", i.name, t); }
+        },
         P::NetWlan => {
             // full wireless status per interface (the SIOCGWLAN ioctl only
             // carries 240 bytes, too few for a real scan list)

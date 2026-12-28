@@ -23,6 +23,8 @@ extern "C" {
     fn freetnu_if_state(fi: usize, what: c_int) -> c_int;
     fn freetnu_if_describe(fi: usize, buf: *mut u8, len: usize) -> c_int;
     fn freetnu_if_location(fi: usize) -> c_int;
+    fn freetnu_modem_status(fi: usize, buf: *mut u8, len: usize) -> c_int;
+    fn freetnu_modem_set(fi: usize, key: *const c_char, value: *const c_char) -> c_int;
     // compat/bsd/freetnu/if_wlan.c
     fn freetnu_wlan_state(fi: usize, n: *mut Node) -> c_int;
     fn freetnu_wlan_nodes(fi: usize, n: *mut Node, max: c_int) -> c_int;
@@ -35,7 +37,7 @@ extern "C" {
 }
 
 /// `fi`: a struct freetnu_if, which the C side never frees.
-struct Bsd { fi: usize, name: String, link: bool, wlan: bool }
+struct Bsd { fi: usize, name: String, link: bool, wlan: bool, modem: bool }
 
 /// struct freetnu_wlan_node
 #[repr(C)]
@@ -102,6 +104,17 @@ impl NetDriver for Bsd {
             if l { crate::klog!("{}: link up, {} Mbit/s", self.name, self.speed_mbps()); } else { crate::klog!("{}: link down", self.name); }
         }
     }
+    fn modem(&self) -> Option<String> {
+        if !self.modem { return None; }
+        let mut b = alloc::vec![0u8; 1024];
+        let n = unsafe { freetnu_modem_status(self.fi, b.as_mut_ptr(), b.len()) }.clamp(0, 1023) as usize;
+        Some(String::from_utf8_lossy(&b[..n]).into_owned())
+    }
+    fn modem_set(&mut self, key: &str, value: &str) -> i64 {
+        if !self.modem { return -95; }
+        let (Ok(k), Ok(v)) = (alloc::ffi::CString::new(key), alloc::ffi::CString::new(value)) else { return -22 };
+        -(unsafe { freetnu_modem_set(self.fi, k.as_ptr(), v.as_ptr()) } as i64)
+    }
     fn speed_mbps(&self) -> u32 { unsafe { freetnu_if_state(self.fi, MBPS).max(0) as u32 } }
     fn describe(&self) -> String {
         let at = unsafe { freetnu_if_location(self.fi) };
@@ -131,17 +144,21 @@ impl NetDriver for Bsd {
 pub extern "C" fn freetnu_net_attach(fi: usize, name: *const c_char, mac: *const u8, mtu: u32, wlan: c_int) -> u32 {
     let mac: [u8; 6] = unsafe { core::ptr::read_unaligned(mac as *const [u8; 6]) };
     let own = String::from(crate::compat::bsd::cstr(name));
-    let drv = Bsd { fi, name: own.clone(), link: false, wlan: wlan != 0 };
+    // 1: wireless, 2: a modem of the mobile network
+    let (wlan, modem) = (wlan == 1, wlan == 2);
+    let drv = Bsd { fi, name: own.clone(), link: false, wlan, modem };
     let mut idx = 0;
     net::with(|n| {
         // a driver in Rust may have the name already (one em(4) of each)
         // every wireless interface is wlanN, as programs look for it
-        let name = if wlan != 0 { n.unit_name("wlan") } else if n.ifs.iter().any(|i| i.name == own) { n.unit_name(own.trim_end_matches(|c: char| c.is_ascii_digit())) } else { own.clone() };
+        let name = if wlan { n.unit_name("wlan") } else if modem { n.unit_name("wwan") } else if n.ifs.iter().any(|i| i.name == own) { n.unit_name(own.trim_end_matches(|c: char| c.is_ascii_digit())) } else { own.clone() };
         let mut ifp = Ifnet::new(&name, mac, mtu as usize, 0, Box::new(drv));
-        if wlan != 0 { ifp.kind = IfKind::Wlan; ifp.wlan = Some(Box::new(Vap::new())); }
+        if wlan { ifp.kind = IfKind::Wlan; ifp.wlan = Some(Box::new(Vap::new())); }
+        if modem { ifp.kind = IfKind::Tun; }
         idx = n.attach(ifp);
+        if modem { crate::klog!("{}: {}, a modem of the mobile network", name, own); return; }
         n.set_up(idx, true);
-        crate::klog!("{}: {}ether {}", name, if wlan != 0 { alloc::format!("{}, wireless, ", own) } else { String::new() }, if mac == [0; 6] { String::from("address not known yet") } else { net::addr::fmt_mac(&mac) });
+        crate::klog!("{}: {}ether {}", name, if wlan { alloc::format!("{}, wireless, ", own) } else { String::new() }, if mac == [0; 6] { String::from("address not known yet") } else { net::addr::fmt_mac(&mac) });
     });
     net::sysfs::sync();
     idx
@@ -169,10 +186,37 @@ pub extern "C" fn freetnu_net_input(idx: u32, p: *const u8, len: usize) {
         let Some(i) = n.ifs.iter_mut().find(|i| i.index == idx) else { return };
         i.stats.ipackets += 1;
         i.stats.ibytes += len as u64;
-        if i.flags & net::iface::IFF_UP != 0 { net::ether::input(n, idx, f); }
+        if i.flags & net::iface::IFF_UP == 0 { return; }
+        if i.kind == IfKind::Tun { n.input(idx, f); } else { net::ether::input(n, idx, f); }
     });
     crate::proc::tell(crate::proc::thing::NET);
 }
+
+/// A modem's address from the operator (4 or 6), or none any more (0).
+#[no_mangle]
+pub extern "C" fn freetnu_net_modem_addr(idx: u32, af: c_int, a: *const u8, prefix: u32) {
+    use net::addr::IpAddr;
+    let a = match af {
+        4 => Some(IpAddr::V4(unsafe { core::ptr::read_unaligned(a as *const [u8; 4]) })),
+        6 => Some(IpAddr::V6(unsafe { core::ptr::read_unaligned(a as *const [u8; 16]) })),
+        _ => None,
+    };
+    net::with(|n| n.modem_addr(idx, a, prefix.min(128) as u8));
+    if let Some(a) = a { crate::klog!("modem: address {}", match a { IpAddr::V4(a) => net::addr::fmt4(&a), IpAddr::V6(a) => net::addr::fmt6(&a) }); }
+    net::sysfs::sync();
+}
+
+/// inet_ntop()
+#[no_mangle]
+pub extern "C" fn freetnu_net_ntop(v6: c_int, a: *const u8, out: *mut u8, len: usize) {
+    let t = unsafe { if v6 != 0 { net::addr::fmt6(&core::ptr::read_unaligned(a as *const [u8; 16])) } else { net::addr::fmt4(&core::ptr::read_unaligned(a as *const [u8; 4])) } };
+    let k = t.len().min(len - 1);
+    unsafe { core::ptr::copy_nonoverlapping(t.as_ptr(), out, k); *out.add(k) = 0; }
+}
+
+/// The operator's packets may be smaller.
+#[no_mangle]
+pub extern "C" fn freetnu_net_mtu(idx: u32, mtu: u32) { net::with(|n| if let Some(i) = n.ifp_mut(idx) { if (576..=9000).contains(&mtu) { i.mtu = mtu as usize; } }); }
 
 /// The frames of one interrupt are in: what the stack sent to itself, and
 /// whoever waits for a socket.

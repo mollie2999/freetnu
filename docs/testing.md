@@ -234,6 +234,10 @@ The access point is `testap.h`, the same for both.
 lost, with `hang=300` its transmitter stops once after 300 frames, with `nomac=1` it has no address of its own.
 `dev-testgve.c` is Google's virtual card with the driver `gve` (`tests/qemu/fbsd.txt`), one of those that
 come from FreeBSD; and `testid`, a card with any number that does not answer (`tests/qemu/deadnic.txt`).
+`dev-testmbim.c` is a modem of the mobile network (MBIM) with its card and its operator: `pin=`, `apn=`,
+`user=`, `password=`, `abroad=on`, `nosim=on`, `switch=on`, and `dell=on` for one with two
+configurations. `tests/qemu/mbim.txt` and `mbim-dell.txt`.
+
 `dev-testusbeth.c` is a USB Ethernet adapter: `chip=0x9200` (WCH CH9200), `0x9601`, `0x9620` (Davicom)
 or `0x9700` (CoreChip); `yt6801.txt` does for them too.
 `dev-testbrcm.c` is the same for Broadcom's BCM4313, or

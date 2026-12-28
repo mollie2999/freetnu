@@ -1,0 +1,23 @@
+# A Dell DW5821e (MBIM in the second configuration) abroad, whose access point asks for a name; beside it a cable that is pulled out:
+#   -nic none -netdev user,id=m -device qemu-xhci -device usb-testmbim,id=mo,netdev=m,dell=on,abroad=on,user=me,password=secret
+#   -netdev user,id=e,net=10.0.9.0/24 -device e1000,netdev=e,id=card
+WAIT login:
+SEND root\n
+WAIT assword
+SEND freetnu\n
+WAIT #
+SEND wwan on internet; wwan roaming yes; wwan user me wrong; wwan user me secret; echo A"ONE"\n
+WAIT AONE
+SEND sleep 3; wwan; route; cat /etc/resolv.conf; echo A"TWO"\n
+WAIT ATWO
+MON set_link card off
+SEND sleep 4; route; cat /etc/resolv.conf; ping -c 2 10.0.2.2; echo A"THREE"\n
+WAIT ATHREE
+MON set_link card on
+SEND sleep 6; route; cat /etc/resolv.conf; ping -c 2 10.0.9.2; echo A"FOUR"\n
+WAIT AFOUR
+MON device_del mo
+SEND sleep 3; wwan; route; dmesg | grep -aE "umb|wwan|modem|guard|panic" | tail; echo A"FIVE"\n
+WAIT AFIVE
+SEND poweroff\n
+SLEEP 3
