@@ -391,7 +391,7 @@ impl Table {
 
 /// Path from directory `top` to `node`, by searching the directories in
 /// memory (one that is held is always in memory).
-pub fn find_below(top: &Arc<Node>, node: &Arc<Node>) -> Option<String> { find_near(top, node, &mut usize::MAX) }
+pub fn find_below(top: &Arc<Node>, node: &Arc<Node>) -> Option<String> { let mut left = usize::MAX; find_near(top, node, &mut left) }
 /// The same in no more than `left` directories.
 fn find_near(top: &Arc<Node>, node: &Arc<Node>, left: &mut usize) -> Option<String> {
     if Arc::ptr_eq(top, node) { return Some(String::new()); }
