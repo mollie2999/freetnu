@@ -1,4 +1,4 @@
-# shutdown(SHUT_RD) wakes a reader that waits, on every kind of socket (tests/progs/shutrd.c); how unixend ends
+# shutdown() wakes whoever waits: readers, writers, accept, connect (tests/progs/shutrd.c); how unixend ends
 #   tests/progs/build.sh; QS_PORT=4694 python3 tools/qemu_script.py build/freetnu.iso tests/qemu/shutrd.txt --out build/test/shutrd.log --qemu-args "-cpu max -drive file=build/test/progs/progs.img,format=raw,if=ide,index=1"
 WAIT login:
 SEND root\n

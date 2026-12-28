@@ -117,6 +117,7 @@ fn sys_accept(tf: &mut TrapFrame, fd: u64, sa: u64, lenp: u64, flags: u32) -> i6
         }
         Ok(None) => {
             if nonblock(&f) { return EAGAIN; }
+            if socket::deaf(&s) { return EINVAL; }
             wait_on(tf, Block::Files(alloc::vec![(f, POLLIN)], 0))
         }
         Err(e) => e,
