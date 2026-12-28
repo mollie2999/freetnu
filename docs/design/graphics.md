@@ -596,11 +596,22 @@ resizing with the window, and with a host that has it the host's 3D.
 - The render node `/dev/dri/renderD128` exists only when the host has 3D *and* says
   what it can do. Without it `invidio` picks software rendering and says why.
 - The host is not trusted, nor is a program: lengths, numbers and answers of the
-  host are checked, commands and buffers of a program have limits (about half of
-  the memory for all of them together), and nothing waits without an end.
+  host are checked, and nothing waits for it without an end.
+- Buffers get at most three quarters of the memory, all programs together. One
+  program may have twice what it leaves for the others: half of the memory when it is
+  alone, less when others have some, and there is always something for the next. It
+  counts who asks, not through which open file or who opened the card. The window to
+  the host's memory is shared out in the same way, and so are the places in the queue
+  to the host: work that ends with a fence may take as long as it likes, so it gets
+  three quarters of them. A program that has too much under way waits for its own.
 - A host that is silent for 60 s (`virtio_gpu.wait=N` seconds) gets a new start:
   pictures in our memory are shown again, contexts with 3D are lost and their
-  programs are told. After five in ten minutes the display stops.
+  programs are told. Long work is no silence: before that the host is asked something
+  that needs no work, and only if this gets no answer either it is dead.
+- After five new starts in ten minutes the display stops until the machine starts
+  again: the device is reset, there are no new buffers, and closed ones give their
+  memory back. (If the device does not even say that it was reset, it may still write
+  to that memory; then the kernel keeps it.)
 - Suspend to idle keeps everything. Suspend to RAM works in 2D and is refused with
   3D: what the host has in its memory would be gone. The kernel log says so.
 - `virgl=0` on the kernel command line leaves the host's 3D alone.

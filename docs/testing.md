@@ -150,13 +150,18 @@ in its `meson.build`): `-vga none -device virtio-gpu-test-pci,id=vg,gl=on,hostme
 takes contexts, resources, commands, blobs and mappings, draws nothing, and prints
 what a real host would not accept as `vgpu: ERROR`.
 
-- `tests/progs/virgltest.c` (`tests/qemu/virtgpu-test.txt`) asks the driver for all
-  it has, and for much that it must refuse.
+- `tests/progs/virgltest.c` asks the driver for all it has, and for much that it must
+  refuse; `virgltest limits` takes as much memory as it gets, through several open files.
+- `tests/qemu/virtgpu.sh ISO [CASE...]` says "all passed" or what failed: `test` (that
+  program on every kind of the device), `safe` (`gfx=safe`: it counts the pictures that
+  reach the host, and looks at the text and the blue screen), `crash` (the driver fails
+  as it starts), `size` (the window changes its size, by `vncsize.py`).
 - `tests/qemu/virtgpu-faults.sh ISO` breaks the simulated host in every way it knows,
   from the start and while a picture is shown: no answers, late ones, wrong ones, a
-  storm of changes. The machine has to live on, and to work again afterwards.
-- `tests/qemu/virtgpu-size.txt` with `vncsize.py` changes the size of the window,
-  `virtgpu-safe.txt` is `gfx=safe`, `sleep-often.txt` ten suspends in a row.
+  storm of changes. The machine has to live on, and to work again afterwards. A host
+  that only has long work to do must not be taken for a dead one (`virgltest long`),
+  and one that stays dead must not keep our memory (`virgltest dead`).
+- `tests/qemu/sleep-often.txt`: ten suspends in a row.
 - Real OpenGL needs a QEMU with virglrenderer (`-device virtio-vga-gl -display
   egl-headless`) and Mesa in the guest: `tests/qemu/gldisk.py universev2/out OUT.img
   --with build/test/progs/gl` makes a disk with both, on which `glcube` draws and
