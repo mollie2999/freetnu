@@ -48,6 +48,18 @@ If programs need more memory than the computer has, add swap space:
     sudo swapon /swapfile
     echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab
 
+### Partitions
+
+`sudo tnudisk` shows them in menus: make one in free space, format or delete
+one, or change its size without losing what is on it. The same with words:
+
+    sudo tnudisk list
+    sudo tnudisk create /dev/sdb --fs ext4 --name data
+    sudo tnudisk resize / max        # the system takes the free space behind it
+
+What is mounted is not touched, except that ext4 may get longer. `tnudisk(8)`
+says what is possible with which file system.
+
 ### Encrypted disks
 
 LUKS works with the tools you know from Linux:

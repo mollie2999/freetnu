@@ -13,7 +13,7 @@ sudo sysinstall
 ```
 
 The pages ask for the system (minimal, server or desktop), language, keyboard,
-disk, how it starts (UEFI and BIOS, or UEFI alone), network (automatic or a
+disk and where on it, how it starts (UEFI and BIOS, or UEFI alone), network (automatic or a
 fixed address), host name, time zone, your account, root's password (without
 one, root is locked), SSH and its keys, what the server should do, firewall and
 updates. Arrows move, Tab goes to the buttons, Esc goes back, Ctrl-C asks
@@ -23,6 +23,36 @@ whether to leave.
 installer asks once more, and the selected button there is "Back".
 
 It works on the screen, over a serial line and over SSH, from 80x25 up.
+
+## Beside Windows or another system
+
+If there is something on the disk, the installer asks where FreeTNU goes:
+
+| | What happens to the rest |
+|---|---|
+| Use free space | nothing |
+| Make room | an NTFS or ext4 partition gets smaller; its files stay |
+| Replace a partition | that partition is lost, the others stay |
+| Use the whole disk | everything on it is lost |
+
+FreeTNU gets partitions of its own, an EFI partition too, and does not touch
+that of the other system. The computer then starts FreeTNU's menu, which has an
+entry for each system it found and waits 6 seconds. To go back, choose the
+other system in the firmware setup and delete the partitions named `ESP` and
+`FreeTNU`.
+
+What is needed:
+
+- A GPT partition table, which every disk with Windows 8 or newer from the
+  factory has. On a disk with an MBR table only the whole disk can be used.
+- The medium started with UEFI, like the other system.
+- To make room in Windows: shut it down completely first (hold Shift while
+  clicking "Shut down"). At its next start it checks the partition once. If it
+  is protected with BitLocker, make the room in Windows, with "Shrink Volume"
+  in Disk Management, and then use the free space.
+
+Have a copy of important files before a partition gets smaller, and connect the
+charger.
 
 ## From a file
 
@@ -50,7 +80,8 @@ ssh_password=no
 
 | Key | Values | Without it |
 |---|---|---|
-| `disk` | the disk, **erased completely** | required |
+| `disk` | the disk | required |
+| `place` | `disk`: all of it, **erased completely**; `free`: the largest free space (`free:MIB`: the one that begins there); `/dev/sda3`: in place of this partition; `shrink:/dev/sda3:80G`: this partition gives 80 GiB | `disk` |
 | `user` | name of the account | required |
 | `user_password`, `fullname` | | none |
 | `admin` | `yes`: may use `sudo` | `yes` |

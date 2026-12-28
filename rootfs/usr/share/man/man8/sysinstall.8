@@ -1,5 +1,5 @@
 .\" FreeTNU manual page. BSD 2-Clause license, see LICENSE in the source tree.
-.Dd December 23, 2026
+.Dd December 28, 2026
 .Dt SYSINSTALL 8
 .Os
 .Sh NAME
@@ -9,6 +9,7 @@
 .Nm
 .Nm
 .Fl -list
+.Op Fl -tsv Op Fl -places
 .Nm
 .Fl -auto Ar disk | Cm preview
 .Op Fl -user Ar name
@@ -26,7 +27,8 @@ installs the running live system on a disk: it writes a partition table,
 a boot partition with the Limine boot loader and the kernel, and a root
 file system that holds a copy of the system as it runs, with the settings
 chosen during the installation.
-Everything on the disk is erased.
+It takes the whole disk, whose content is lost then, or comes beside another
+system, which stays as it is.
 .Pp
 Without arguments
 .Nm
@@ -139,8 +141,13 @@ A disk under 2 GiB is refused.
 The last entry installs a preview into
 .Pa /mnt/target
 without touching a disk.
+.It Where on the disk
+Only if there is something on it, and its table is a GPT: into free space, into
+room that a partition gives (NTFS or ext4; what is on it stays), in place of a
+partition, or on the whole disk.
 .It Partitioning
 With or without the partition and boot loader for BIOS.
+Not asked beside another system.
 .It Encryption
 Whether the partition with the system is encrypted (LUKS2), and its
 passphrase, asked twice.
@@ -192,6 +199,18 @@ loader and the recovery image need more; if it would then take more than
 an eighth of the disk it stays at 300 MiB and the recovery image is left
 out.
 The first 64 KiB of every partition are cleared.
+.Pp
+Beside another system the same partitions are made in the space that was
+chosen, and the rest of the table stays.
+The EFI system partition of the other system is not used and not changed.
+FreeTNU enters itself in the list of the firmware and is started first; its
+boot menu, which waits 6 seconds then, has an entry for every other system that
+was found.
+If Windows is one of them the clock of the computer is taken as local time, as
+Windows does.
+The computer has to be started with UEFI for this, unless nothing else on the
+disk starts by itself.
+If the installation fails its partitions are removed again.
 .Pp
 The EFI system partition holds:
 .Pp

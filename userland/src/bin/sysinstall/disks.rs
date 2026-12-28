@@ -87,12 +87,13 @@ pub fn find(dev: &str, desktop: bool) -> Result<Disk, String> {
 }
 
 /// With `places`: after each disk the places beside what is on it, for other
-/// installers; the same columns, and in the tenth one the value of `place`.
+/// installers; the same columns, in the tenth one the value of `place`, and in
+/// the last one what FreeTNU needs at least.
 pub fn list(tsv: bool, desktop: bool, places: bool) {
     let need = crate::engine::needed();
     for d in all(desktop) {
         if tsv {
-            let row = |bytes: u64, what: &str, reason: Option<&str>, on: &str, place: &str| println!("{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}", d.dev, bytes, d.ss, d.kind, what, if reason.is_none() { "yes" } else { "no" }, reason.unwrap_or(""), on, d.serial, place);
+            let row = |bytes: u64, what: &str, reason: Option<&str>, on: &str, place: &str| println!("{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}", d.dev, bytes, d.ss, d.kind, what, if reason.is_none() { "yes" } else { "no" }, reason.unwrap_or(""), on, d.serial, place, if place.is_empty() { 0 } else { need });
             row(d.bytes, &d.model, d.reason.as_deref(), &d.parts.join(","), "");
             if !places { continue; }
             let Ok(x) = tnu::disks::find(&d.dev) else { continue };

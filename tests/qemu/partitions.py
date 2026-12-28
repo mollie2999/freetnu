@@ -3,14 +3,14 @@
 with tnudisk, and looked at from outside: both copies of the table, e2fsck on
 every ext4, and the check sums of the files that were there before.
 CASE: new, grow, shrink, mbr, ntfs; and with the installer, beside what is on
-the disk: free, cut, replace, bios (all: the default). Needs e2fsprogs
+the disk: free, cut, replace, bios (that one encrypted; all: the default). Needs e2fsprogs
 (E2FSPROGS: where), and OVMF (OVMF, OVMF_VARS: its files), and zig. QEMU: the emulator. KEEP: a directory for the transcripts."""
 import os, re, shutil, socket, struct, subprocess, sys, tempfile, threading, time, zlib
 P = os.environ.get("E2FSPROGS", "/opt/homebrew/opt/e2fsprogs/sbin"); MIB = 1 << 20
 OVMF = os.environ.get("OVMF", "/opt/homebrew/share/qemu/edk2-x86_64-code.fd"); VARS = os.environ.get("OVMF_VARS", "/opt/homebrew/share/qemu/edk2-i386-vars.fd")
 
 class VM:
-    def __init__(self, iso, disks, uefi=None, keys="", password="freetnu"):
+    def __init__(self, iso, disks, uefi=None, keys="", password="freetnu", secret=""):
         """uefi: the file with the variables of the firmware. keys: pressed in the first menu."""
         a = ["-cdrom", iso, "-boot", "d"] if iso else []; self.mon = tempfile.mktemp(prefix="mon.", dir="/tmp")
         for i, d in enumerate(disks): a += ["-drive", f"file={d},format=raw,if=none,id=d{i}", "-device", f"virtio-blk-pci,drive=d{i}"]
@@ -18,6 +18,7 @@ class VM:
         self.q = subprocess.Popen(["nice", os.environ.get("QEMU", "qemu-system-x86_64"), "-M", "q35", "-m", "2G", "-smp", "2", "-cpu", "max", "-display", "none", "-monitor", f"unix:{self.mon},server=on,wait=off", "-serial", "stdio", "-nic", "none", *a], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         self.text = bytearray(); self.n = 0; threading.Thread(target=self.read, daemon=True).start()
         if keys: self.keys = keys; return
+        if secret: self.wait(b"assphrase", 120); time.sleep(1); self.say(secret)
         self.wait(b"login:", 240); self.say("root"); self.wait(b"assword", 20); self.say(password); self.wait(b"# ", 30); self.sh("stty -echo; umount -a 2>/dev/null; true")
     def key(self, k):
         c = socket.socket(socket.AF_UNIX); c.connect(self.mon); c.recv(4096); c.sendall(f"sendkey {k}\n".encode()); time.sleep(.3); c.close()
@@ -180,11 +181,15 @@ def install(vm, need, more, was, keep="wd"):
         if m in keep: assert w == digest(vm.sh(f"mount /dev/vda{n} /mnt/{m} && {SUM.format('/mnt/' + m)}; umount /mnt/{m}")[0]), f"files on {m} changed"
 def started(d, p, need, uefi, local=True, menu=("Windows",)):
     """The installed system starts by itself; and its menu starts the other one."""
-    vm = VM(None, [p], uefi, password="root-7-x")
+    longer = "replace" in p
+    if longer: os.truncate(p, os.path.getsize(p) + 1500 * MIB)
+    vm = VM(None, [p], uefi, password="root-7-x", secret="" if uefi else "hidden-7-x")
     try:
         need("root", vm.sh("grep ' / ' /proc/mounts && df -m / && cat /etc/fstab && mount /boot/efi && umount /boot/efi")); need("clock", vm.sh(("" if local else "! ") + "grep LOCAL /etc/adjtime"))
+        if longer: print("   ", need("the root gets longer", vm.sh("tnudisk resize / max && df -m / && cp /bin/coreutils /root/x && sync && cmp /bin/coreutils /root/x")).split("\n")[-3])
         need("the disk", vm.sh("tnudisk list /dev/vda")); uefi and need("time for the menu", vm.sh("mount /boot/efi && sed -i 's/^timeout: 6/timeout: 90/' /boot/efi/EFI/BOOT/limine.conf /boot/efi/boot/limine/limine.conf && grep -c '^timeout: 90' /boot/efi/EFI/BOOT/limine.conf && umount /boot/efi")); vm.end()
     except: open("/tmp/partitions-started.log", "wb").write(vm.text); vm.q.kill(); raise
+    if longer: x = gpt(p)[-1]; assert (x[2] - x[1]) // 2048 > 3800, f"{x}"; assert fsck(p, x[1], x[2] - x[1] + 1) > 3800 * MIB
     if not uefi: return
     vm = VM(None, [p], uefi, keys="x")
     try:
@@ -203,10 +208,10 @@ def replace(vm, d, need):
     need("after the failure", vm.sh("mv /root/l /usr/share/limine/limine; ls /dev/vda2 && ! ls /dev/vda3 2>/dev/null && ! ls /dev/vda4 2>/dev/null"))
     install(vm, need, "place=free", was, "w")
 def bios(vm, d, need):
-    need("ntfs", vm.sh('tnudisk table /dev/vda gpt -y && tnudisk create /dev/vda 2G --type windows --name data && mkfs.ntfs -Q -F /dev/vda1 && mkdir -p /mnt/w && mount /dev/vda1 /mnt/w && mkdir /mnt/w/a && cp /bin/coreutils /mnt/w/a/ && umount /mnt/w')); config(vm, need, "place=free"); need("install", vm.sh("sysinstall --config /root/c.conf", 900)); need("the files", vm.sh("mount /dev/vda1 /mnt/w && cmp /bin/coreutils /mnt/w/a/coreutils && umount /mnt/w"))
+    need("ntfs", vm.sh('tnudisk table /dev/vda gpt -y && tnudisk create /dev/vda 2G --type windows --name data && mkfs.ntfs -Q -F /dev/vda1 && mkdir -p /mnt/w && mount /dev/vda1 /mnt/w && mkdir /mnt/w/a && cp /bin/coreutils /mnt/w/a/ && umount /mnt/w')); config(vm, need, "place=free\\nencrypt_password=hidden-7-x"); need("install", vm.sh("sysinstall --config /root/c.conf", 900)); need("the files", vm.sh("mount /dev/vda1 /mnt/w && cmp /bin/coreutils /mnt/w/a/coreutils && umount /mnt/w"))
 def beside_after(local=True, uefi=True):
     def f(p, need):
-        d = os.path.dirname(p); g = gpt(p); print("   ", [(x[0], x[1] // 2048, (x[2] - x[1] + 1) // 2048, x[3]) for x in g]); x = next(x for x in g if x[3] == "FreeTNU"); fsck(p, x[1], x[2] - x[1] + 1); started(d, p, need, d + "/vars" if uefi else None, local)
+        d = os.path.dirname(p); g = gpt(p); print("   ", [(x[0], x[1] // 2048, (x[2] - x[1] + 1) // 2048, x[3]) for x in g]); x = next(x for x in g if x[3] == "FreeTNU"); uefi and fsck(p, x[1], x[2] - x[1] + 1); started(d, p, need, d + "/vars" if uefi else None, local)
     return f
 
 CASES = {"new": (lambda d: [blank(d, "new0", 2048)], new, new_after), "grow": (lambda d: [with_ext4(d, "grow0", 3072, 300), with_ext4(d, "grow1", 3072, 300, ("-O", "^resize_inode,^metadata_csum,uninit_bg,^64bit"))], grow, grow_after),

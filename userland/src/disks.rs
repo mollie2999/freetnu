@@ -261,7 +261,14 @@ pub fn format(dev: &str, f: &Fs, label: &str) -> Result<(), String> {
             diskfmt::write_fat32(fd.0, 0, start / d.ss, bytes / d.ss, d.ss, if l.is_empty() { "NO NAME" } else { &l }, FatNode::dir(), time::now())?;
         }
         "exfat" => run(&["mkfs.exfat", "-L", &label.chars().take(11).collect::<String>(), dev])?,
-        "ntfs" => run(&["mkfs.ntfs", "-Q", "-F", "-L", &label.chars().take(32).collect::<String>(), dev])?,
+        "ntfs" => {
+            // (Windows starts from it only if it says where it begins)
+            let (l, at) = (label.chars().take(32).collect::<String>(), format!("{}", start / d.ss));
+            let mut a = vec!["mkfs.ntfs", "-Q", "-F", "-L", &l];
+            if start > 0 && start / d.ss < u32::MAX as u64 { a.extend(["-p", &at, "-H", "255", "-S", "63"]); }
+            a.push(dev);
+            run(&a)?
+        }
         "swap" => run(&["mkswap", "-f", "-L", &label.chars().take(15).collect::<String>(), dev])?,
         _ => return Err(format!("{}: this file system cannot be made here", f.id)),
     }

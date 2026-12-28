@@ -3,9 +3,8 @@
 Two programs install FreeTNU, and both use the same engine: a graphical one on
 the desktop edition and `sysinstall`, with text menus, on all of them.
 
-> **The disk you choose is erased completely.** There is no installation next to
-> another system on the same disk yet. With two disks, each can have its system,
-> and the firmware's boot menu chooses between them.
+FreeTNU can have a whole disk, or come beside Windows or another system: see
+[below](#beside-another-system).
 
 ## On the desktop
 
@@ -28,6 +27,19 @@ should do, the firewall and updates. After the summary it asks once more, with
 "Back" selected.
 
 It works over SSH and serial lines too.
+
+## Beside another system
+
+If the disk is not empty, the installer asks what to do with it: use free
+space, make room by shrinking a partition, replace a partition, or erase the
+whole disk. Everything but the last leaves the other system as it is, and the
+menu after switching on lets you choose between the two.
+
+Before you shrink the partition of Windows, shut Windows down completely (hold
+Shift while clicking "Shut down") and have a copy of your files. If the
+partition is protected with BitLocker, make the room in Windows itself, with
+"Shrink Volume" in Disk Management. The details are in
+[install.md](../install.md#beside-windows-or-another-system).
 
 ## Many machines, or none at the keyboard
 

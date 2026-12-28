@@ -1,0 +1,170 @@
+.\" FreeTNU manual page. BSD 2-Clause license, see LICENSE in the source tree.
+.Dd December 28, 2026
+.Dt TNUDISK 8
+.Os
+.Sh NAME
+.Nm tnudisk
+.Nd make, change and delete partitions
+.Sh SYNOPSIS
+.Nm
+.Nm
+.Cm list
+.Op Ar disk
+.Op Fl -tsv
+.Nm
+.Cm create
+.Ar disk
+.Op Ar size
+.Op Fl -fs Ar filesystem
+.Op Fl -name Ar name
+.Op Fl -type Ar type
+.Op Fl -at Ar start
+.Nm
+.Cm format
+.Ar partition filesystem
+.Op Fl -name Ar name
+.Nm
+.Cm resize
+.Ar partition
+.Ar size | Cm max | Cm min
+.Nm
+.Cm delete
+.Ar partition
+.Nm
+.Cm type
+.Ar partition type
+.Nm
+.Cm table
+.Ar disk
+.Cm gpt | mbr
+.Sh DESCRIPTION
+.Nm
+shows the partitions of the disks and changes them.
+Without arguments it has menus; with them it is meant for scripts and for
+people who know what they want.
+It must be run as root.
+.Pp
+What is mounted, used as swap or open as an encrypted volume is not touched,
+except that a mounted ext4 may get longer, the root of the running system too.
+A partition may be named by the directory it is mounted on.
+.Bl -tag -width Ds
+.It Cm list
+Every disk with its partitions and the free space between them.
+.It Cm create
+A new partition in the smallest free space that is large enough, or in all of
+the largest one if no
+.Ar size
+is given.
+The name of the new partition is printed.
+.Fl -at
+says where it begins.
+.It Cm format
+An empty file system on a partition, or on a disk without partitions.
+What was there is lost.
+.It Cm resize
+Another size; what is on the partition stays.
+.Cm max
+is all of the free space directly behind it,
+.Cm min
+is as short as its content allows, with some room.
+.It Cm delete
+The partition becomes free space.
+.It Cm type
+Another type in the partition table; nothing else changes.
+.It Cm table
+A new, empty partition table.
+Everything on the disk is lost.
+.El
+.Pp
+The options are as follows:
+.Bl -tag -width Ds
+.It Fl -tsv
+For other programs: one line for each disk, partition and free space, with its
+fields separated by tabs and all sizes in bytes.
+A line begins with
+.Li disk
+(device, size, table, kind, model, file system without a table, mounts),
+.Li part
+(device, start, size, type, file system, name, mounts)
+or
+.Li free
+(disk, start, size).
+.It Fl y , -yes
+Do not ask before something is lost.
+Without a terminal nothing is asked, and nothing is done.
+.El
+.Ss Sizes
+A number with
+.Li M ,
+.Li G
+or
+.Li T
+(powers of 1024), or a part of the disk such as
+.Li 50% .
+Partitions begin and end at whole MiB.
+.Ss File systems
+.Bl -column "exfat" "exfatprogs" "gets shorter" "gets longer"
+.It Sy Name Ta Sy Package Ta Sy Shorter Ta Sy Longer
+.It Li ext4 Ta - Ta not mounted Ta also mounted
+.It Li ntfs Ta ntfs-3g-progs Ta not mounted Ta not mounted
+.It Li fat32 Ta - Ta no Ta no
+.It Li exfat Ta exfatprogs Ta no Ta no
+.It Li swap Ta - Ta no Ta no
+.El
+.Pp
+The packages for ext4 and NTFS are part of every edition.
+Before a partition gets shorter its file system is checked and moved together;
+the table is changed after that, so files are never outside.
+NTFS is refused while Windows only sleeps: it has to be shut down completely,
+which it does when the Shift key is held during
+.Dq Shut down .
+After every change Windows checks the partition once when it starts, and until
+then the size cannot be changed again.
+Partitions with BitLocker are refused; Windows can make them shorter.
+.Pp
+An encrypted partition (LUKS) can get longer.
+The volume takes the new space at the next start, and
+.Dq tnudisk resize /dev/mapper/ Ns Ar name No max
+gives it to the file system.
+.Ss Partition tables
+.Cm gpt
+is for every computer since about 2012 and for disks over 2 TiB,
+.Cm mbr
+for older ones.
+In an MBR table four partitions are possible; logical ones are made inside an
+extended partition if there is one, but
+.Nm
+does not make one.
+.Sh EXIT STATUS
+.Bl -tag -width Ds -compact
+.It 0
+Done.
+.It 1
+It failed, or nothing was changed because of an answer.
+.It 2
+The command line was wrong.
+.El
+.Sh EXAMPLES
+A new disk with one partition for data:
+.Bd -literal -offset indent
+tnudisk table /dev/sdb gpt
+tnudisk create /dev/sdb --fs ext4 --name data
+.Ed
+.Pp
+The virtual disk of this machine was made longer, and the system takes it:
+.Pp
+.Dl tnudisk resize / max
+.Pp
+Half of a stick for photographs that a camera reads:
+.Pp
+.Dl tnudisk create /dev/sdb 50% --fs fat32 --name PHOTOS
+.Sh SEE ALSO
+.Xr blkid 8 ,
+.Xr cryptdisks 8 ,
+.Xr lsblk 8 ,
+.Xr mkswap 8 ,
+.Xr mount 8 ,
+.Xr sysinstall 8
+.Sh CAVEATS
+A file system can be damaged when the power fails while it is moved together.
+Have a copy of what matters, and connect the charger of a laptop.

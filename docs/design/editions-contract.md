@@ -81,6 +81,7 @@ front end that dies must not leave a half-written disk or a password behind.
 stdout may be a regular file: flush after every line.
 
     disk=/dev/sda               required (or `preview`)
+    place=disk                  disk, free, free:MIB, /dev/sda3 or shrink:/dev/sda3:80G
     boot=both|uefi              default both
     encrypt_password=...        root partition on LUKS2, opened with this; empty: not
     keymap=it                   console keymap (tnu::kbd)
@@ -106,7 +107,10 @@ stdout may be a regular file: flush after every line.
     dgpu=on|off
     repo=yes|no  src=yes|no     the distribution sets
 
-`sysinstall --list --tsv`: `dev bytes sector kind model usable(yes|no) reason parts serial`
+`sysinstall --list --tsv`: `dev bytes sector kind model usable(yes|no) reason parts serial place least`.
+With `--places` the lines after a disk are the places beside what is on it: `place` is the value for the
+configuration (`shrink:/dev/sda3` still needs `:SIZE`), `bytes` what is there or can be had, `least` what
+FreeTNU needs. For the disk itself `place` is empty.
 (tab separated; `parts`: comma separated list of what is on the disk now;
 `serial`: `-` when unknown). An unchanged disk always gives the same line: the
 graphical installer lists again just before it starts and stops if it differs.
