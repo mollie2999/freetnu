@@ -625,7 +625,10 @@ pub fn recv_n(s: &SocketRef, f: &FileRef, buf: &mut [u8], len: usize, flags: u32
     match res {
         Ok(r) => Ok(r),
         Err(EMORE) => wait(f, crate::fs::file::POLL_ALL),
-        Err(EAGAIN) if !nonblock && flags & MSG_DONTWAIT == 0 => wait(f, POLLIN),
+        // (nothing comes any more after shutdown(SHUT_RD): threads are woken with that)
+        Err(EAGAIN) if !nonblock && flags & MSG_DONTWAIT == 0 => if s.with(|n| n.sockets.get(&s.id).is_some_and(|so| so.shut_rd)) {
+            Ok(RecvResult { n: 0, from: None, fds: Vec::new(), truncated: false, pktinfo: None, hops: None, cred: None })
+        } else { wait(f, POLLIN) },
         Err(e) => Err(Io::Done(e)),
     }
 }
@@ -753,9 +756,14 @@ fn poll_in(n: &NetState, s: &SocketRef) -> u16 {
         if so.shut_rd { r |= POLLIN; }
     } else {
         if !so.rq.is_empty() { r |= POLLIN; }
-        r |= POLLOUT;
+        r |= POLLOUT | shut(so);
     }
     r
+}
+/// What poll says of a socket that the program itself has shut down.
+pub(super) fn shut(so: &Socket) -> u16 {
+    if !so.shut_rd { return 0; }
+    POLLIN | crate::fs::file::POLLRDHUP | if so.shut_wr { POLLHUP } else { 0 }
 }
 
 /// What changes when something arrives or the connection changes state, for

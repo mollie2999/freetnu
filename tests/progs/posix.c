@@ -125,6 +125,11 @@ static void t_futex(void) {
 }
 static void t_seccomp(void) {
     int st; pid_t p = fork();
+    if (!p) { /* is it there? asked with no filter by somebody without rights (Firefox); and a real one is refused to them */
+        struct sock_filter all = BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW); struct sock_fprog g = { 1, &all }; CHECK(!setresuid(1000, 1000, 1000));
+        CHECK(prctl(PR_SET_SECCOMP, 2, 0) == -1 && errno == EFAULT); CHECK(syscall(SYS_seccomp, 1, 1, 0) == -1 && errno == EFAULT); CHECK(prctl(PR_SET_SECCOMP, 2, &g) == -1 && errno == EACCES); CHECK(prctl(PR_GET_SECCOMP) == 0); _exit(0);
+    }
+    CHECK(waitpid(p, &st, 0) == p && st == 0); p = fork();
     if (!p) {
         struct sock_filter f[] = { BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
             BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_getppid, 0, 1), BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | 99),

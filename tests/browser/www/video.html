@@ -1,0 +1,5 @@
+<!doctype html><meta charset=utf-8><title>video</title><style>body { margin: 0; background: #111; color: #eee; font: 16px sans-serif } video { display: block; width: 1280px; margin: 20px auto; border-radius: 12px }</style><video id=v muted playsinline></video><p>words below</p><script src=common.js></script><script>
+(async () => { v.src = q.get("src"); await new Promise((ok, no) => { v.oncanplaythrough = ok; v.onerror = no; }).catch(() => {}); if (v.error) { say("video", { src: v.src, error: v.error.message }); return; }
+  const at = []; const each = (now, m) => { at.push(now); v.requestVideoFrameCallback(each); }; v.requestVideoFrameCallback?.(each); v.loop = true; await v.play(); await wait(1000); const a = v.getVideoPlaybackQuality(), b = busy(), r = await frames(+q.get("secs") || 8), z = v.getVideoPlaybackQuality(), dt = at.slice(1).map((t, i) => t - at[i]);
+  await say("video", { src: q.get("src"), shown: z.totalVideoFrames - a.totalVideoFrames, dropped: z.droppedVideoFrames - a.droppedVideoFrames, pictures: stat(dt), fps: r.fps, late: r.late, ...b() }); })();
+</script>

@@ -215,10 +215,14 @@ fn what(p: &Process) -> String {
 /// Finished threads to free (schedule looks for them only then).
 static DEAD: AtomicBool = AtomicBool::new(false);
 pub fn died() { DEAD.store(true, Relaxed); }
-/// Free finished threads, except those `keep` names.
+/// Free finished threads, except those `keep` names; and the memory of those
+/// that somebody still has to wait for, which may take its time.
 pub fn reap(procs: &mut Procs, keep: impl Fn(&Process) -> bool) {
     if !DEAD.swap(false, AcqRel) { return; }
     let mut left = false;
+    for p in procs.values_mut().filter(|p| !p.autoreap && p.space.is_some() && matches!(p.state, State::Zombie(_))) {
+        if gone(p) && !keep(p) { p.space = None; } else { left = true; }
+    }
     let dead: Vec<u32> = procs.values().filter(|p| p.autoreap && matches!(p.state, State::Zombie(_))).filter(|p| { let k = !gone(p) || keep(p); left |= k; !k }).map(|p| p.pid).collect();
     for d in dead { procs.remove(&d); }
     if left { died(); }
