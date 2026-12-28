@@ -94,6 +94,8 @@ def layer(a, iso, to):
             member(t, "etc/group", (re.sub(r"^((?:audio|video|users|netdev|bluetooth):x:\d+:).*$", r"\1ada", a.group, flags=re.M).rstrip() + "\nada:x:1000:\n").encode())
             member(t, "etc/bootd/services/90-test.service", b"[Service]\nDescription=Test console\nType=simple\nExec=/sbin/login\nRestart=always\nForeground=yes\n")
             member(t, "etc/astra/people.json", json.dumps({"all": [{"user": "ada", "name": "Ada", "face": "", "auto": True}], "last": "ada", "developer": False}).encode())
+            # (an installed astraOS makes itself known to the project's server a minute after its start: not one that lives for a test)
+            member(t, "System/Library/Astra/site", b"http://localhost:9\n")
             for d in ("home/ada", "home/ada/.config", "home/ada/.config/astra", "home/ada/Desktop"): folder(t, d, 0o700, 1000)
             member(t, "home/ada/.config/astra/settings.json", b'{"lang": "en", "region": "US", "shade": "light", "done": true, "screen_plugged": 0, "screen_battery": 0, "sleep_battery": 0, "saver_after": 0, "natural": false}', uid=1000)
         env = "".join(e + "\n" for e in a.env)
@@ -181,9 +183,12 @@ class Bench:
         self.table["trace"] = o
     def go(self, page, host="10.0.2.2"): self.host.quiet(); self.host.tell("win.gBrowser.selectedBrowser.fixupAndLoadURIString(%s, { triggeringPrincipal: Services.scriptSecurityManager.getSystemPrincipal() }); return 1" % json.dumps(f"http://{host}:{self.host.port}/{page}"), 60 * self.slow)
     # ---- who works
-    def times(self):
-        """Processor time of every thread so far, in ms; the kernel's own count of calls and of waiting for its lock."""
-        o = self.sh("cat /proc/[0-9]*/task/[0-9]*/stat 2>/dev/null; echo =====; grep -H Tgid /proc/[0-9]*/task/[0-9]*/status 2>/dev/null; echo =====; cat /proc/uptime; echo =====; cat /proc/lock_stat; grep RES /proc/interrupts", 60); st, tg, up, lk = (o.split("=====") + [""] * 3)[:4]; r = {}
+    def mark(self):
+        """Notes the counters of now, in the machine (what goes over its serial line holds up everything else: a film would show it)."""
+        self.marks = getattr(self, "marks", 0) + 1; f = f"/tmp/mark.{self.marks}"; self.sh("{ cat /proc/[0-9]*/task/[0-9]*/stat 2>/dev/null; echo =====; grep -H Tgid /proc/[0-9]*/task/[0-9]*/status 2>/dev/null; echo =====; cat /proc/uptime; echo =====; cat /proc/lock_stat; grep RES /proc/interrupts; } > " + f, 60); return f
+    def times(self, f=None):
+        """Processor time of every thread so far (or at a `mark`), in ms; the kernel's own count of calls and of waiting for its lock."""
+        o = self.sh(f"cat {f or self.mark()}", 60); st, tg, up, lk = (o.split("=====") + [""] * 3)[:4]; r = {}
         for l in st.splitlines():
             q = re.match(r"(\d+) \((.*)\) (.*)", l)
             if q: f = q[3].split(); r[int(q[1])] = {"name": q[2], "ms": (int(f[11]) + int(f[12])) * 10, "sys": int(f[12]) * 10}
@@ -210,12 +215,13 @@ class Bench:
     def locks(self): return self.sh("cat /proc/lock_stat | head -40", 20)
     def part(self, name, page, what, secs, hands=None):
         """One page: it does its work, somebody turns the wheel or types meanwhile, and we look who is busy."""
-        tag = f"{'&' if '?' in page else '?'}secs={secs}&tag={name}"; self.go(page + tag); names = None
-        time.sleep(1.5 * self.slow); self.page(); time.sleep((2.5 if hands else .5) * self.slow); names = self.names(); a = self.times(); t0 = time.time()
+        tag = f"{'&' if '?' in page else '?'}secs={secs}&tag={name}"; self.go(page + tag)
+        time.sleep(1.5 * self.slow); self.page(); time.sleep((2.5 if hands else .5) * self.slow); a = self.mark()
         if hands: hands()
         try: r = self.host.hear(what, (secs + 25) * self.slow)
         except queue.Empty: self.m.shot(f"{self.out}/{name}.png"); self.table[name] = {"error": "no answer"}; print(name, "the page does not answer", flush=True); return
-        b = self.times(); r["work"] = self.share(a, b, names); self.table[name] = r; self.m.shot(f"{self.out}/{name}.png"); print(name, json.dumps({k: v for k, v in r.items() if k not in ("work", "what", "tag")}), flush=True); self.show(r)
+        # (their names only now: to ask for them starts some hundred programs, and a film would show it)
+        b = self.mark(); r["work"] = self.share(self.times(a), self.times(b), self.names()); self.table[name] = r; self.m.shot(f"{self.out}/{name}.png"); print(name, json.dumps({k: v for k, v in r.items() if k not in ("work", "what", "tag")}), flush=True); self.show(r)
     # ---- the parts
     def about(self):
         r = self.host.tell("""
