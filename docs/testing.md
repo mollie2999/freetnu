@@ -243,6 +243,8 @@ together with `silent=1` without a word, `msi=0` takes the interrupts away.
 The access point is `testap.h`, the same for both.
 `dev-testyt.c` is a Motorcomm YT6801, a wired card (`tests/qemu/yt6801.txt`): with `msi=0` its interrupts are
 lost, with `hang=300` its transmitter stops once after 300 frames, with `nomac=1` it has no address of its own.
+`dev-testrse.c` is a Realtek RTL8191SE (or 8192SE with `chains=22`) with the driver `rse` and two access points
+(`tests/qemu/rse.txt`); `fw=` compares the firmware that arrives with the file, `radio=0` is the switch of the laptop.
 `dev-testgve.c` is Google's virtual card with the driver `gve` (`tests/qemu/fbsd.txt`), one of those that
 come from FreeBSD; and `testid`, a card with any number that does not answer (`tests/qemu/deadnic.txt`).
 `dev-testmbim.c` is a modem of the mobile network (MBIM) with its card and its operator: `pin=`, `apn=`,

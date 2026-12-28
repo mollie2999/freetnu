@@ -15,7 +15,7 @@ use spin::Mutex;
 
 /// Drivers with a native FreeTNU implementation (attach in drivers::net).
 /// All but iwx's second one, in Rust, are OpenBSD's (compat/bsd).
-pub const PORTED: &[&str] = &["acx", "an", "ath", "athn", "atu", "atw", "bwfm", "bwi", "ipw", "iwi", "iwm", "iwn", "iwx", "malo", "mtw", "mwx", "otus", "pgt", "qwx", "qwz", "ral", "rsu", "rtw", "rtwn", "rum", "run",
+pub const PORTED: &[&str] = &["acx", "an", "ath", "athn", "atu", "atw", "bwfm", "bwi", "ipw", "iwi", "iwm", "iwn", "iwx", "malo", "mtw", "mwx", "otus", "pgt", "qwx", "qwz", "ral", "rse", "rsu", "rtw", "rtwn", "rum", "run",
     "uath", "upgt", "ural", "urtw", "urtwn", "wi", "wpi", "zyd"];
 
 /// Drivers written for Linux, under licences that allow it, on our own copy of

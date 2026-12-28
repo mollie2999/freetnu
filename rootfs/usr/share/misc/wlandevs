@@ -10,17 +10,18 @@ pci	10b7:6000	atw	openbsd	3Com 3CRSHPW796 802.11b
 pci	10b7:6001	pgt	openbsd	3Com 3CRWE154G72 802.11g
 pci	10b7:7770	wi	netbsd,openbsd	3Com 3crwe777a AirConnect
 pci	10ec:002b	rtl8192de	linux	Realtek RTL8188DE	no
-pci	10ec:8171	rtl8192se	linux	Realtek RTL8191SEvA	no
-pci	10ec:8172	rtl8192se	linux	Realtek RTL8191SEvB	no
-pci	10ec:8173	rtl8192se	linux	Realtek RTL8192SE	no
-pci	10ec:8174	rtl8192se	linux	Realtek RTL8192SE	no
+pci	10ec:8171	rse	openbsd	Realtek RTL8191SEvA
+pci	10ec:8172	rse	openbsd	Realtek RTL8191SEvB
+pci	10ec:8173	rse	openbsd	Realtek RTL8192SE
+pci	10ec:8174	rse	openbsd	Realtek RTL8192SE
 pci	10ec:8176	rtwn	netbsd,openbsd	Realtek 8188CE
 pci	10ec:8178	rtwn	netbsd,openbsd	Realtek RTL8192CE
 pci	10ec:8179	rtwn	openbsd	Realtek 8188EE
 pci	10ec:8180	rtw	netbsd,openbsd	Realtek 8180
 pci	10ec:8185	rtw	netbsd,openbsd	Realtek 8185
 pci	10ec:818b	rtw88	linux	rtw8192ee
-pci	10ec:8192	rtl8192se	linux	Realtek RTL8192E/SE	no
+pci	10ec:8190	rtl8192e	linux	Realtek RTL8190	no
+pci	10ec:8192	rtl8192e	linux	Realtek RTL8192E	no
 pci	10ec:8193	rtl8192de	linux	Realtek RTL8192DE	no
 pci	10ec:8199	rtl8187se	linux	Realtek RTL8187SE	no
 pci	10ec:8723	rtwn	openbsd	Realtek 8723AE

@@ -55,6 +55,7 @@ DRIVERS = {
     "run":     ("Ralink/MediaTek RT2700/RT2800/RT3000/RT3500/RT3900/RT5300/RT5500 USB", "run-firmware", "ralink"),
     "rtwn":    ("Realtek RTL8188CE/RTL8192CE/RTL8188EE (PCI) and RTL8188CU/EU/FU/8192CU/EU/8812AU/8821AU (USB, FreeBSD)", "rtwn-firmware", "realtek"),
     "urtwn":   ("Realtek RTL8188CU/RTL8188EU/RTL8188RU/RTL8192CU/RTL8192EU USB", "urtwn-firmware", "realtek"),
+    "rse":     ("Realtek RTL8191SE/RTL8192SE (802.11b/g here)", "rse-firmware", "realtek"),
     "rsu":     ("Realtek RTL8188SU/RTL8191SU/RTL8192SU USB", "rsu-firmware", "realtek"),
     "urtw":    ("Realtek RTL8187L/RTL8187B USB", "", "realtek"),
     "rtw":     ("Realtek RTL8180L/RTL8185 (802.11b/g)", "", "realtek"),
@@ -75,7 +76,7 @@ DRIVERS = {
 # known elsewhere, and no driver of ours (Linux's are GPL only, or there is only the maker's): so that
 # `wifi hw` names the card and says that, instead of nothing
 NONE = {
-    "rtl8192se": ("Realtek RTL8191SE/RTL8192SE (802.11n)", "realtek", [("pci", 0x10ec, p, n) for p, n in ((0x8171, "Realtek RTL8191SEvA"), (0x8172, "Realtek RTL8191SEvB"), (0x8173, "Realtek RTL8192SE"), (0x8174, "Realtek RTL8192SE"), (0x8192, "Realtek RTL8192E/SE"))]),
+    "rtl8192e":  ("Realtek RTL8190/RTL8192E (802.11n)", "realtek", [("pci", 0x10ec, 0x8190, "Realtek RTL8190"), ("pci", 0x10ec, 0x8192, "Realtek RTL8192E")]),
     "rtl8192de": ("Realtek RTL8192DE/RTL8192DU (802.11n)", "realtek", [("pci", 0x10ec, 0x8193, "Realtek RTL8192DE"), ("pci", 0x10ec, 0x002b, "Realtek RTL8188DE"), ("usb", 0x0bda, 0x8193, "Realtek RTL8192DU"), ("usb", 0x0bda, 0x8194, "Realtek RTL8192DU"), ("usb", 0x0bda, 0x8111, "Realtek RTL8192DU"), ("usb", 0x0bda, 0x0193, "Realtek RTL8192DE"), ("usb", 0x2001, 0x330c, "D-Link RTL8192DU")]),
     "rtl8187se": ("Realtek RTL8187SE (802.11g)", "realtek", [("pci", 0x10ec, 0x8199, "Realtek RTL8187SE")]),
     "rtl8723au": ("Realtek RTL8723AU (802.11n)", "realtek", [("usb", 0x0bda, p, "Realtek RTL8723AU") for p in (0x8724, 0x1724, 0x0724)]),
@@ -333,6 +334,9 @@ def main():
         entries[bus, v, p][drv].add("linux")
         entries[bus, v, p].setdefault("@desc", desc)
     entries["pci", 0x168c, 0x001d]["ath"].add("openbsd"); entries["pci", 0x168c, 0x001d]["@desc"] = "Atheros AR2417"     # (ar5xxx.c)
+    # (freetnu/if_rse.c, ours; of the last number only the revision 10)
+    for p, n in ((0x8171, "RTL8191SEvA"), (0x8172, "RTL8191SEvB"), (0x8173, "RTL8192SE"), (0x8174, "RTL8192SE")):
+        entries["pci", 0x10ec, p]["rse"].add("openbsd"); entries["pci", 0x10ec, p]["@desc"] = "Realtek " + n
     # numbers that our copies of OpenBSD's drivers know besides its own (dev/pci/if_iwm.c, if_iwx.c)
     for drv, products in {"iwm": (0x24f5, 0x24f6, 0x271b, 0x271c, 0x30dc), "iwx": (0x2729, 0x4d40, 0xa840)}.items():
         for p in products: entries[("pci", 0x8086, p)][drv].add("openbsd")

@@ -112,8 +112,8 @@ drivers in this tree, and what Linux knows beyond them, and generates:
 - `/usr/share/misc/wlandevs`: the text database behind `wifi hw`. A `no` in the
   sixth column: FreeTNU knows what it is and has no driver for it.
 
-The database has **1554 device IDs; for 1444 of them there is a driver here**. The
-other 110 are named as well, at boot, in `/proc/wlandevs` and by `wifi hw ID`, so
+The database has **1797 device IDs; for 1480 of them there is a driver here**. The
+other 317 are named as well, at boot, in `/proc/wlandevs` and by `wifi hw ID`, so
 that nobody has to guess. [What is missing](#cards-without-a-driver) is below.
 
 Every recognized adapter is reported at boot, for example:
@@ -133,11 +133,16 @@ All of OpenBSD's wireless drivers, PCI and USB (`drivers::wlan::PORTED`):
 | Maker | Drivers | Chips |
 |---|---|---|
 | Intel | ipw iwi wpi iwn iwm iwx | from PRO/Wireless 2100 to Wi-Fi 7 cards in Wi-Fi 6E mode: 3945, 4965, 5000, 6000, 7260, 8265, 9560, AX200, AX201, AX210, AX211 |
-| Realtek | rtw rtwn urtw urtwn rsu | RTL8180, 8185, 8187; 8188CE, 8192CE, 8188EE, 8723AE; USB 8188CU/EU, 8192CU/EU, 8188SU, 8192SU |
+| Realtek | rtw rtwn urtw urtwn rsu, and our own rse | RTL8180, 8185, 8187; 8188CE, 8192CE, 8188EE, 8723AE; 8191SE, 8192SE; USB 8188CU/EU, 8192CU/EU, 8188SU, 8192SU |
 | Qualcomm/Atheros | ath athn otus uath qwx qwz | AR5xxx, AR9xxx, AR9271; Wi-Fi 6 QCA6390, WCN6855; Wi-Fi 7 WCN7850 |
 | MediaTek/Ralink | ral ural rum run mtw mwx | RT2500 to RT5390, MT7601U; `mwx` has MT7921, MT7922 and MT7925 only with `mt76=off` |
 | Broadcom | bwi bwfm | BCM43xx AirForce, FullMAC PCIe and USB |
 | Others | malo acx pgt upgt atw atu wi an zyd | Marvell 88W8335, TI, Prism, ADMtek, Atmel, WaveLAN, Aironet, ZyDAS |
+
+`rse` (RTL8191SE, RTL8192SE: laptops of 2009 to 2011) was written for FreeTNU, because no
+other system has a driver that may be used here. It joins as an 802.11g card, up to 54
+Mbit/s, with the encryption done by the processor, and has only met a simulated card
+so far.
 
 ## Drivers written for Linux
 
@@ -179,7 +184,7 @@ As on Linux, `brcmsmac` uses channels of 20 MHz only and has no power saving.
 | Cards | Why |
 |---|---|
 | Broadcom BCM4312 (14e4:4315), 4321, 4322, 43142, 43227, 43228, 4331, 4352, 4360: many Dell Wireless DW1395 to DW1704, laptops of 2008 to 2015, Macs | only the maker's own closed driver knows them (the BCM43142 that Linux calls 4365 too) |
-| Realtek RTL8191SE, 8192SE, 8187SE, 8192DE, 8723AU | Linux's drivers are under the GPL alone, others there are none |
+| Realtek RTL8187SE, 8190, 8192E, 8192DE, 8723AU | Linux's drivers are under the GPL alone, others there are none |
 | Marvell 88W8766, 8897, 8997 (Surface), 88W8361 to 8687 | the same |
 | MediaTek MT7915, 7916, 7986, 799x | cards for access points |
 | Qualcomm QCN9274, wil6210 (60 GHz) | the same |
