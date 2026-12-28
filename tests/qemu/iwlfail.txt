@@ -1,0 +1,14 @@
+# The connection comes back by itself: Intel's BE200 (devices/dev-testiwl.c) whose firmware fails (crash=4000,crashes=3) or
+# says nothing more (mute=45), or whose access point is gone for a while and has then forgotten the card (away=8000).
+#   QEMU=.../qemu-system-x86_64 QS_PORT=9500 tests/qemu/run.sh build/freetnu.iso tests/qemu/iwlfail.txt -nic none -netdev user,id=n -device testiwl,netdev=n,log=1,away=8000
+WAIT login:
+SEND root\n
+WAIT assword
+SEND freetnu\n
+WAIT #
+SEND for i in $(seq 40); do wifi status 2>/dev/null | grep -q iwlwifi && break; sleep 0.5; done; wifi connect FreeTNU-BE freetnu-wifi --no-save; ping -c 3 10.0.2.2 | grep -q " 0% packet loss" && echo "joined: o""k"; echo JOIN E"ND"\n
+WAIT JOIN END
+SEND ping -c 50 10.0.2.2 | grep packets; echo LONG E"ND"\n
+WAIT LONG END
+SEND wifi status | head -4; ping -c 3 10.0.2.2 | grep -q " 0% packet loss" && echo "still there: o""k"; dmesg | grep "iwlwifi-0: \(link\|the card\|Device\)"; echo ALL E"ND"\n
+WAIT ALL END

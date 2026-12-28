@@ -1,0 +1,29 @@
+# Intel's BE200 (devices/dev-testiwl.c) with the driver iwlwifi: it finds the card, loads the firmware, sees both
+# networks, joins the one with WPA2 and the open one, gets an address, moves 60 MB each way (tests/qemu/file_server.py 9590),
+# goes down and up, and is given a wrong passphrase.
+#   QEMU=.../qemu-system-x86_64 QS_PORT=9500 tests/qemu/run.sh build/freetnu.iso tests/qemu/iwlwifi.txt -nic none -netdev user,id=n -device testiwl,netdev=n,log=1
+WAIT login:
+SEND root\n
+WAIT assword
+SEND freetnu\n
+WAIT #
+SEND for i in $(seq 40); do wifi status 2>/dev/null | grep -q iwlwifi && break; sleep 0.5; done; dmesg | grep -i "iwlwifi\|lxwork\|irq:" | tail -25; echo CARD E"ND"\n
+WAIT CARD END
+SEND wifi scan 2>&1 | tee /tmp/l; grep -q "FreeTNU-BE " /tmp/l && grep -q FreeTNU-BE-Open /tmp/l && echo "both networks: o""k"; echo SCAN E"ND"\n
+WAIT SCAN END
+SEND wifi connect FreeTNU-BE freetnu-wifi --no-save; sleep 2; wifi status; echo JOIN E"ND"\n
+WAIT JOIN END
+SEND wifi status | grep -q "WPA2-PSK" && ping -c 3 10.0.2.2 | grep -q " 0% packet loss" && echo "WPA2: o""k"; echo PING E"ND"\n
+WAIT PING END
+SEND wifi connect FreeTNU-BE-Open --no-save; sleep 2; ping -c 3 10.0.2.2 | grep -q " 0% packet loss" && echo "open: o""k"; echo OPEN E"ND"\n
+WAIT OPEN END
+SEND wifi connect FreeTNU-BE freetnu-wifi --no-save; U=http://10.0.2.2:9590; curl -s $U/f -o /tmp/f; S=$(sha256sum < /tmp/f | cut -c1-64); [ -n "$S" -a "$S" = "$(curl -s $U/sum)" ] && echo "60 MB down: o""k"; echo DOWN E"ND"\n
+WAIT DOWN END
+SEND [ -n "$S" -a "$S" = "$(curl -s -T /tmp/f $U/x)" ] && echo "60 MB up: o""k"; rm -f /tmp/f; echo UP E"ND"\n
+WAIT UP END
+SEND n=0; for i in 1 2 3 4; do ifconfig wlan0 down; sleep 1; ifconfig wlan0 up; wifi connect FreeTNU-BE freetnu-wifi --no-save > /dev/null; sleep 1; ping -c 3 10.0.2.2 | grep -q " 0% packet loss" && n=$((n+1)); done; [ $n = 4 ] && echo "down and up: o""k"; echo AGAIN E"ND"\n
+WAIT AGAIN END
+SEND wifi connect FreeTNU-BE not-the-passphrase --no-save | tail -1; wifi connect FreeTNU-BE freetnu-wifi --no-save > /dev/null; ping -c 3 10.0.2.2 | grep -q " 0% packet loss" && echo "after a wrong passphrase: o""k"; echo WRONG E"ND"\n
+WAIT WRONG END
+SEND dmesg | tail -30; echo ALL E"ND"\n
+WAIT ALL END

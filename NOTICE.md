@@ -19,7 +19,7 @@ FreeTNU's own code is under the BSD 2-Clause license (see `LICENSE`).
   `#ifdef __FreeTNU__`. The files in `kernel/compat/bsd/freetnu` are ours.
 - **Wireless drivers written for Linux** (`kernel/compat/bsd/linuxwlan`): `rtw88`
   and `rtw89` (Realtek), `ath9k` and `ath10k` (Qualcomm Atheros), `mt76` (MediaTek),
-  `brcmsmac` (Broadcom).
+  `brcmsmac` (Broadcom), `iwlwifi` (Intel, under its BSD 3-Clause licence).
   Only files that carry a permissive licence (ISC, BSD) or offer one beside the GPL,
   and are used under it; `linuxwlan/SYNC` lists them and where they come from (Linux
   and FreeBSD's copies). What they stand on there, `linuxwlan/core` and

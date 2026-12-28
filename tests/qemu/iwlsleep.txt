@@ -1,0 +1,19 @@
+# Intel's BE200 (devices/dev-testiwl.c) through a sleep: the computer has cut its power, and the connection comes back by itself.
+#   QEMU=.../qemu-system-x86_64 QS_PORT=9500 tests/qemu/run.sh build/freetnu.iso tests/qemu/iwlsleep.txt -nic none -netdev user,id=n -device testiwl,netdev=n,log=1
+WAIT login:
+SEND root\n
+WAIT assword
+SEND freetnu\n
+WAIT #
+SEND for i in $(seq 40); do wifi status 2>/dev/null | grep -q iwlwifi && break; sleep 0.5; done; wifi connect FreeTNU-BE freetnu-wifi --no-save; ping -c 3 10.0.2.2 | grep -q " 0% packet loss" && echo "joined: o""k"; echo JOIN E"ND"\n
+WAIT JOIN END
+SEND echo mem > /sys/power/state; sleep 8; ping -c 3 10.0.2.2 | grep -q " 0% packet loss" && echo "after a sleep: o""k"; echo FIRST E"ND"\n
+SLEEP 6
+MON system_wakeup
+WAIT FIRST END
+SEND ifconfig wlan0 down; echo mem > /sys/power/state; sleep 3; ifconfig wlan0 up; wifi connect FreeTNU-BE freetnu-wifi --no-save > /dev/null; ping -c 3 10.0.2.2 | grep -q " 0% packet loss" && echo "asleep while off: o""k"; echo SECOND E"ND"\n
+SLEEP 6
+MON system_wakeup
+WAIT SECOND END
+SEND dmesg | grep -v "| " | tail -20 | cut -c1-150; echo ALL E"ND"\n
+WAIT ALL END

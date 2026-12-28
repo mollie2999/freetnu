@@ -290,7 +290,9 @@ pci	8086:24f3	iwm	freebsd,openbsd	Intel AC 8260
 pci	8086:24f4	iwlwifi	freebsd	Intel AC 8260
 pci	8086:24f4	iwm	freebsd,openbsd	Intel AC 8260
 pci	8086:24f5	iwlwifi	freebsd	
+pci	8086:24f5	iwm	openbsd	
 pci	8086:24f6	iwlwifi	freebsd	
+pci	8086:24f6	iwm	openbsd	
 pci	8086:24fb	iwlwifi	freebsd	Intel Dual Band Wireless-AC 3168
 pci	8086:24fb	iwm	freebsd,openbsd	Intel Dual Band Wireless-AC 3168
 pci	8086:24fd	iwlwifi	freebsd	Intel Dual Band Wireless-AC 8265
@@ -298,15 +300,19 @@ pci	8086:24fd	iwm	freebsd,openbsd	Intel Dual Band Wireless-AC 8265
 pci	8086:2526	iwlwifi	freebsd	Intel Dual Band Wireless-AC 9260
 pci	8086:2526	iwm	freebsd,openbsd	Intel Dual Band Wireless-AC 9260
 pci	8086:271b	iwlwifi	freebsd	
+pci	8086:271b	iwm	openbsd	
 pci	8086:271c	iwlwifi	freebsd	
+pci	8086:271c	iwm	openbsd	
 pci	8086:2723	iwlwifi	freebsd	Intel Wi-Fi 6 AX200
 pci	8086:2723	iwx	freebsd,openbsd	Intel Wi-Fi 6 AX200
 pci	8086:2725	iwlwifi	freebsd	Intel Wi-Fi 6 AX210
 pci	8086:2725	iwx	freebsd,openbsd	Intel Wi-Fi 6 AX210
 pci	8086:2726	iwx	freebsd,openbsd	Intel Wi-Fi 6 AX211
 pci	8086:2729	iwlwifi	freebsd	
+pci	8086:2729	iwx	openbsd	
 pci	8086:272b	iwlwifi	freebsd	
 pci	8086:30dc	iwlwifi	freebsd	
+pci	8086:30dc	iwm	openbsd	
 pci	8086:3165	iwlwifi	freebsd	Intel AC 3165
 pci	8086:3165	iwm	freebsd,openbsd	Intel AC 3165
 pci	8086:3166	iwlwifi	freebsd	Intel AC 3165
@@ -354,6 +360,7 @@ pci	8086:423d	iwn	netbsd,openbsd	Intel WiFi Link 5150
 pci	8086:43f0	iwlwifi	freebsd	Intel Wi-Fi 6 AX201
 pci	8086:43f0	iwx	freebsd,openbsd	Intel Wi-Fi 6 AX201
 pci	8086:4d40	iwlwifi	freebsd	
+pci	8086:4d40	iwx	openbsd	
 pci	8086:4df0	iwlwifi	freebsd	Intel Wi-Fi 6 AX201
 pci	8086:4df0	iwx	freebsd,openbsd	Intel Wi-Fi 6 AX201
 pci	8086:51f0	iwlwifi	freebsd	Intel Wi-Fi 6 AX211
@@ -380,6 +387,7 @@ pci	8086:a0f0	iwx	freebsd,openbsd	Intel Wi-Fi 6 AX201
 pci	8086:a370	iwlwifi	freebsd	Intel AC 9560
 pci	8086:a370	iwm	freebsd,openbsd	Intel AC 9560
 pci	8086:a840	iwlwifi	freebsd	
+pci	8086:a840	iwx	openbsd	
 pci	8086:d240	iwlwifi	freebsd	
 pci	8086:d340	iwlwifi	freebsd	
 pci	8086:e340	iwlwifi	freebsd	

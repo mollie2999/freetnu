@@ -142,7 +142,7 @@ def main():
         # -z text: code that would need patching is an error here, not at load
         run(linker() + ["-shared", "-o", out, "-soname", name, "--hash-style=sysv", "-Bsymbolic", "-z", "now", "-z", "relro",
              "-z", "text", "-z", "noexecstack", "-z", "max-page-size=4096", "-z", "separate-loadable-segments", "--build-id=none",
-             "-e", "kmod_init"] + only + objs + [meta[:-2] + ".o"] + needs)
+             "-e", "kmod_init"] + ([f"-Map={out}.map"] if os.environ.get("KMOD_MAP") else []) + only + objs + [meta[:-2] + ".o"] + needs)
         gone = missing(out, kernel, needs) if kernel and check else []
         if later: gone = [g for g in gone if not g.startswith(later)]
         if gone:

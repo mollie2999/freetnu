@@ -670,10 +670,16 @@ pub fn park_others() -> bool {
         super::lapic::send_ipi(c.lapic_id, IPI_TLB);
         let t0 = super::pit::uptime_us();
         while c.online.load(Ordering::Acquire) {
-            if super::pit::uptime_us() - t0 > 200_000 { crate::klog!("smp: CPU{} does not stop", i); c.park.store(false, Ordering::Release); return false; }
+            if super::pit::uptime_us() - t0 > 2_000_000 { crate::klog!("smp: CPU{} does not stop", i); c.park.store(false, Ordering::Release); return false; }
             core::hint::spin_loop();
         }
     }
+    // those that stopped while they queued for the kernel lock have left the
+    // queue: their numbers would be served, and nobody would ever pass it on
+    WAITING.store(0, Ordering::Relaxed);
+    HURRY.store(0, Ordering::Relaxed);
+    GRANT.store(false, Ordering::Relaxed);
+    NEXT.store(SERVED.load(Ordering::Relaxed).wrapping_add(1), Ordering::Release);
     true
 }
 

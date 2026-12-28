@@ -147,6 +147,7 @@ drivers are Linux's own, as far as their licence allows it (ISC, BSD):
 | `rtw89` | Realtek Wi-Fi 6 and 7: RTL8851BE, 8852AE, 8852BE, 8852BTE, 8852CE, 8922AE; USB 8851BU, 8852AU, 8852BU, 8852CU |
 | `ath9k` | Qualcomm Atheros Wi-Fi 4 that `athn` does not know: AR9462, AR9565, QCA9565 and relatives |
 | `ath10k` | Qualcomm Atheros Wi-Fi 5: QCA6174, QCA9377, QCA988x, QCA9984 |
+| `iwlwifi` | Intel Wi-Fi 7: BE200, BE201, BE202, BE211, BE213 and the like, on a card or in the processors since 2024 (Lunar Lake, Arrow Lake, Panther Lake) |
 | `mt76` | MediaTek MT7603, 7615, 7663, MT76x2; Wi-Fi 6 MT7902, 7920, 7921, 7922; Wi-Fi 7 MT7925, 7927, 7928; USB MT7612U, 7632U, 7902U, 7921U, 7925U |
 | `brcmsmac` | Broadcom Wi-Fi 4 of the laptops of 2009 to 2014: BCM4313, 43224, 43225 |
 
@@ -159,6 +160,11 @@ Each family is a file in `/lib/modules/freetnu`, loaded at the start only when
 there is a card for it that no other driver has taken. If one fails, the computer
 goes on without it, and `/proc/driver/failed` says why. `rtw89=off` (or the name
 of another, OpenBSD's too) on the kernel's command line leaves one off for good.
+
+`iwlwifi` joins as a Wi-Fi 6 card: up to 160 MHz and 2.4 Gbit/s, in the bands of 2.4 and
+5 GHz. What is new in Wi-Fi 7 (320 MHz, 4096-QAM, several links at once) and the band of
+6 GHz are not used yet. The processors of 2024 can also have a radio for Wi-Fi 6E
+(AX211): on Bz chips `iwx` takes it, on Sc chips (Panther Lake) nobody does yet.
 
 USB adapters that show a CD with their Windows driver first ("driver-free"
 adapters) are told to become network adapters.
@@ -195,8 +201,9 @@ net80211, and on one below the layer for Linux's drivers
 on cards that answer nonsense: they have to give up without harm. `ath10k` also runs
 whole, on a simulated QCA6174 (`tests/qemu/ath10k.txt`): firmware, scan, WPA2, traffic, lost
 interrupts, a firmware that fails; `mt76` the same way on a simulated MT7921 and MT7902
-(`tests/qemu/mtk.txt`), and `brcmsmac` on a simulated BCM4313 and BCM43224
-(`tests/qemu/brcmsmac.txt`, `brcmsmac-load.txt`). **What is still missing is reports from real cards.** If
+(`tests/qemu/mtk.txt`), `brcmsmac` on a simulated BCM4313 and BCM43224
+(`tests/qemu/brcmsmac.txt`, `brcmsmac-load.txt`), and `iwlwifi` on a simulated BE200
+(`tests/qemu/iwlwifi.txt`, `tests/qemu/iwlfail.txt`). **What is still missing is reports from real cards.** If
 yours does not work, please open an issue with `dmesg` and `lspci -nn`; the
 kernel options for finding out more:
 

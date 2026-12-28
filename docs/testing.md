@@ -179,6 +179,16 @@ moves 60 MB each way): the cores of the chip, its SPROM or fuses (`otp=1`), micr
 memory and rings, the PHY as registers. `loss=9` loses every 9th frame, `air=30` makes the air
 slow enough for aggregates (`brcmsmac-many.txt`), `irq=0` is without interrupts, `runts=1` sends
 what is no frame, `gone=6000` takes the card away while it is in use (`brcmsmac-gone.txt`).
+`dev-testiwl.c` is the same for Intel's BE200 and the
+driver `iwlwifi` (`tests/qemu/iwlwifi.txt`; start `tests/qemu/file_server.py 9590` first, from
+which it takes 60 MB and to which it sends them back). `swap=7` changes the order of
+frames, `amsdu=5` packs some together and sends them twice, `wide=1` makes the channel
+160 MHz wide (`wifi status` then says 1921 Mbit/s), `vectors=0` leaves it one
+interrupt, `irq=0` none. `tests/qemu/iwlfail.txt` checks that the connection comes back by
+itself: with `crash=4000,crashes=3` the firmware fails, with `mute=45` it falls silent, with
+`away=8000` the access point is gone for 12 s. `tests/qemu/iwlsleep.txt` puts the computer to sleep. The firmware itself does not run in it: the
+file `iwlwifi-gl-c0-fm-c0-c101.ucode` has to be in `/lib/firmware/intel/iwlwifi`, but what
+answers is the simulator.
 `devices/ps2-pad.patch` makes QEMU's PS/2 mouse a touchpad of Synaptics or Elantech
 (`tests/qemu/ps2pad.txt`).
 
