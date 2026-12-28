@@ -569,6 +569,8 @@ fn write_file(f: &FileRef, data: &[u8]) -> Io {
             (Io::Done(8), None)
         }
         FileKind::Node(node) => {
+            // (opened before it became a swap file, which is the kernel's: ETXTBSY)
+            if crate::mm::swap::is_area(node) { return Io::Done(-26); }
             // (no file ends where an offset would be negative)
             let regular = matches!(node.inner.lock().kind, Kind::File(_) | Kind::Shm(_));
             let data = if regular && flags & O_APPEND == 0 && !data.is_empty() {

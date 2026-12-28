@@ -949,6 +949,7 @@ fn sys_fallocate(fd: u64, mode: u32, off: i64, len: i64) -> i64 {
     if off.checked_add(len).is_none() { return -27; } // EFBIG
     let f = match get_fd_for(fd, true) { Ok(f) => f, Err(e) => return e };
     let Some(n) = file::node_of(&f) else { return -19 };
+    if crate::mm::swap::is_area(&n) { return -26; }
     // 1 keep the size, 2 punch a hole (only with 1), 0x10 zero the range;
     // collapse, insert, unshare: EOPNOTSUPP
     if mode & !0x13 != 0 || mode & 3 == 2 || mode & 0x12 == 0x12 { return -95; }
@@ -974,7 +975,7 @@ fn sys_fallocate(fd: u64, mode: u32, off: i64, len: i64) -> i64 {
 fn sys_ftruncate(fd: u64, len: i64) -> i64 {
     let f = match get_fd(fd) { Ok(f) => f, Err(e) => return e };
     if !file::may(&f, true) { return EINVAL; }
-    match file::node_of(&f) { Some(n) => truncate_node(&n, len), None => EINVAL }
+    match file::node_of(&f) { Some(n) if crate::mm::swap::is_area(&n) => -26, Some(n) => truncate_node(&n, len), None => EINVAL }
 }
 
 // ------------------------------------------------------------ descriptors

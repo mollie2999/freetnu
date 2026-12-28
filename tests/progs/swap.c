@@ -2,6 +2,7 @@
 //   swap fill MB PROCS     PROCS programs with MB each, checked twice, with
 //                          fork, mremap, mprotect, madvise and mlock in between
 //   swap hold MB           fill, say READY, wait for a signal, check
+//   swap held FILE         a swap file is not changed by who had it open before
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -11,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/swap.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #define PG 4096ul
@@ -72,9 +74,32 @@ static int one(size_t mb, uint64_t seed) {
 	munmap(to, (n + 256) * PG);
 	return bad != 0;
 }
+static int busy(const char *what, long r) {
+	if (r == -1 && errno == ETXTBSY) return 0;
+	printf("held: %s: %ld (%s)\n", what, r, strerror(errno));
+	return 1;
+}
+static int held(const char *file) {
+	int fd = open(file, O_RDWR), bad = 0;
+	off_t size = lseek(fd, 0, SEEK_END);
+	if (fd < 0 || swapon(file, 0)) { perror(file); return 1; }
+	bad += busy("ftruncate to 0", ftruncate(fd, 0));
+	bad += busy("ftruncate to more", ftruncate(fd, size + 4096));
+	bad += busy("write", write(fd, "x", 1));
+	bad += busy("pwrite", pwrite(fd, "x", 1, 8192));
+	bad += busy("fallocate", fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 4096, 8192));
+	bad += busy("truncate", truncate(file, 0));
+	bad += busy("open", open(file, O_RDWR));
+	if (lseek(fd, 0, SEEK_END) != size) { printf("held: the size is another\n"); bad++; }
+	if (swapoff(file)) { perror("swapoff"); bad++; }
+	if (pwrite(fd, "x", 1, size) != 1 || ftruncate(fd, size)) { perror("held: afterwards"); bad++; }
+	printf("held: %s\n", bad ? "BAD" : "ok");
+	return bad != 0;
+}
 int main(int c, char **v) {
 	setvbuf(stdout, 0, _IOLBF, 0);
 	if (c < 3) return 2;
+	if (!strcmp(v[1], "held")) return held(v[2]);
 	size_t mb = atoi(v[2]);
 	if (!strcmp(v[1], "hold")) {
 		signal(SIGUSR1, sig);
