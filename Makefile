@@ -8,6 +8,10 @@ EDITION   ?= minimal
 ISO       := build/freetnu.iso
 # pinned: installed systems keep this limine-bios.sys, and OTA updates must match it
 LIMINE_TAG := v9.6.7-binary
+# for UEFI, and on the ISO: it finds its drive on more computers (Fast Boot, drives that take no large
+# reads, Ventoy without UEFI). An installed system that starts by UEFI needs nothing of the other.
+LIMINE_NEW := v12.12.0
+LIMINE_SUM := 112c67884dcd7c9d3c2305fa039776915ac1bd7d3eb971cb3e744ebb9218ad30
 KERNEL    := kernel/target/x86_64-unknown-none/release/freetnu
 QEMU_ARGS := -M q35 -m $(QEMU_MEM) -cdrom $(ISO) -serial stdio -no-reboot \
              -device qemu-xhci -device usb-kbd
@@ -19,6 +23,16 @@ all: iso
 third_party/limine/limine:
 	git clone https://github.com/limine-bootloader/limine --branch=$(LIMINE_TAG) --depth=1 third_party/limine
 	$(MAKE) -C third_party/limine
+
+third_party/limine/new/limine: third_party/limine/limine
+	mkdir -p third_party/limine/new
+	curl -fsSL --retry 5 -o third_party/limine/new.tar.xz https://github.com/limine-bootloader/limine/releases/download/$(LIMINE_NEW)/limine-binary.tar.xz
+	python3 -c 'import hashlib,sys; sys.exit(hashlib.sha256(open("third_party/limine/new.tar.xz","rb").read()).hexdigest() != "$(LIMINE_SUM)")'
+	tar xf third_party/limine/new.tar.xz -C third_party/limine/new --strip-components=1
+	$(MAKE) -C third_party/limine/new
+	touch $@
+
+limine: third_party/limine/new/limine
 
 kernel:
 	cd kernel && cargo build --release
@@ -33,10 +47,10 @@ kmods: kernel
 	python3 tools/mkwlan.py --kernel $(KERNEL) --out build/kmods
 	python3 tools/mkfbsd.py --kernel $(KERNEL) --out build/kmods
 
-rootfs: userland kmods
+rootfs: userland kmods limine
 	FREETNU_EDITION=$(EDITION) python3 tools/build_rootfs.py
 
-iso: third_party/limine/limine kernel rootfs
+iso: limine kernel rootfs
 	tools/mkiso.sh
 
 # OpenSSH (on at boot), nginx and server tools preinstalled
@@ -49,7 +63,7 @@ iso-desktop:
 
 # 64-bit ARM (UEFI) -> build/FreeTNU-<ver>-aarch64-<edition>.iso; needs rustup's
 # rust-src and the target aarch64-unknown-none
-iso-arm: third_party/limine/limine
+iso-arm: limine
 	tools/karm.sh
 	cd userland && cargo build --release --target aarch64-unknown-none
 	FREETNU_ARCH=aarch64 FREETNU_EDITION=$(EDITION) python3 tools/build_rootfs.py

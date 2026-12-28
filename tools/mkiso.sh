@@ -4,7 +4,8 @@
 set -eu
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BUILD="$ROOT/build"
-LIMINE="$ROOT/third_party/limine"
+# (the one for UEFI and for the ISO, see the Makefile)
+LIMINE="$ROOT/third_party/limine/new"
 ISO_ROOT="$BUILD/iso_root"
 ARCH="${FREETNU_ARCH:-x86_64}"
 case "$ARCH" in

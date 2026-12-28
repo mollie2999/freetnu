@@ -469,8 +469,11 @@ def install_limine():
     dst = f"{STAGE}/usr/share/limine"
     os.makedirs(dst, exist_ok=True)
     for f in ["BOOTX64.EFI", "BOOTIA32.EFI", "limine-bios.sys"] if PC else ["BOOTAA64.EFI"]:
-        if os.path.exists(os.path.join(lim, f)):
-            shutil.copy(os.path.join(lim, f), os.path.join(dst, f))
+        # (the newer one for UEFI, see the Makefile)
+        for d in [os.path.join(lim, "new")] * f.endswith(".EFI") + [lim]:
+            if os.path.exists(os.path.join(d, f)):
+                shutil.copy(os.path.join(d, f), os.path.join(dst, f))
+                break
     if not PC: return
     tool = os.path.join(lim, "limine-linux")
     if not os.path.exists(tool) and shutil.which("zig"):
