@@ -1440,6 +1440,9 @@ fn sys_readlinkat(dirfd: i64, p: u64, buf: u64, len: u64) -> i64 {
         match get_fd_path(dirfd as u64) { Ok(f) => match &f.lock().kind { FileKind::Node(n) => n.clone(), _ => return ENOENT }, Err(e) => return e }
     } else { match upath_at(dirfd, p, false).and_then(|a| a.node()) { Ok(n) => n, Err(e) => return e } };
     let t = match &n.inner.lock().kind { Kind::Symlink(t) => t.clone(), _ => return if empty { ENOENT } else { EINVAL } };
+    // only links of /proc/PID can be empty: not for the caller, or a task of the
+    // kernel, which runs no file
+    if t.is_empty() { return if capable(crate::proc::cred::CAP_SYS_PTRACE) { ENOENT } else { EACCES }; }
     let k = t.len().min(len as usize);
     match put_bytes(buf, &t.as_bytes()[..k]) { Ok(()) => k as i64, Err(e) => e }
 }

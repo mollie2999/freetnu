@@ -636,6 +636,15 @@ static void user_files(void) {
         YES(f = open(b, O_RDONLY));
         close(f);
     }
+    // nor what it runs and where
+    static const char *links[] = { "exe", "cwd", "root" };
+    for (int i = 0; i < 3; i++) {
+        struct stat st;
+        sprintf(b, "/proc/1/%s", links[i]);
+        YES(lstat(b, &st));
+        NO(readlink(b, b, sizeof b), EACCES);
+        sprintf(b, "/proc/self/%s", links[i]); IS(readlink(b, b, sizeof b) > 0);
+    }
     static const char *opened[] = { "stat", "status", "cmdline", "statm", "comm", "limits", "cgroup" };
     for (int i = 0; i < 7; i++) { sprintf(b, "/proc/1/%s", opened[i]); f = open(b, O_RDONLY); is(f >= 0 && read(f, b + 64, 1000) > 0, opened[i]); close(f); }
     // nor does a file opened before show the program that came after
@@ -659,6 +668,7 @@ static void user_files(void) {
     YES(syscall(SYS_get_robust_list, getpid(), &head, &n));
 }
 static void files(void) {
+    { char t[128]; IS(readlink("/proc/1/exe", t, sizeof t) > 0); IS(readlink("/proc/1/cwd", t, sizeof t) > 0); }
     char b[64]; int f, g;
     put(BITS, "x", 04755);
     as(1000, user_files);
