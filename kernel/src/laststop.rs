@@ -7,12 +7,14 @@
 //! reads that. If the computer had stopped within two minutes, it starts without what
 //! a computer can do without: first without the driver of the graphics card, sound
 //! and the deep ways to save power, then also without the code in the firmware's
-//! tables, the network cards and all processors but one. If that does not help, or
-//! if nothing can be written down, the page with the reason stays.
+//! tables and all processors but one, and only then without the network cards too:
+//! without a network nobody can ask for help or fetch a better version. If that does
+//! not help, or if nothing can be written down, the page with the reason stays.
 //!
 //! A careful start that went well is followed by an ordinary one, in case it was
 //! a chance; when that stops too, this version of the kernel goes on being careful
-//! here. Another version begins anew, and so does `careful=0` on the command line.
+//! here. Another version begins anew, and so does `careful=0` on the command line, or
+//! a 0 written to /proc/sys/kernel/careful.
 use crate::drivers::efi;
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -22,7 +24,7 @@ use spin::{Mutex, Once};
 const NAME: &str = "FreeTNULastStop";
 /// Milliseconds: who has come this far has started (`careful.after=SECONDS`).
 fn early() -> u64 { crate::cmdline_arg("careful.after").and_then(|v| v.parse().ok()).unwrap_or(120u64) * 1000 }
-const MOST: u32 = 2;
+const MOST: u32 = 3;
 const VERSION: &str = crate::RELEASE;
 
 /// `kind`: 's' it stopped, 'k' stay as careful as `level`, 't' try it the ordinary way.
@@ -67,9 +69,9 @@ pub fn read() {
     if level > 0 {
         LEVEL.store(level, Relaxed);
         let aml = level > 1 || r.why.contains("while: ACPI");
-        let more = format!("careful={} gfx=safe snd=off cstate=1 nocpufreq d3=off d3cold=off gpu.rest=off astra.gl=0{}{}", level, if aml { " acpi.aml=0" } else { "" }, if level > 1 { " nosmp nobsd sci=off" } else { "" });
+        let more = format!("careful={} gfx=safe snd=off cstate=1 nocpufreq d3=off d3cold=off gpu.rest=off astra.gl=0{}{}", level, if aml { " acpi.aml=0" } else { "" }, match level { 0 | 1 => "", 2 => " nosmp sci=off", _ => " nosmp nobsd sci=off" });
         crate::klog!("laststop: this start is a careful one: {}", more);
-        crate::guard::tell(format!("careful start {}: without graphics driver, sound{}", level, if level > 1 { ", network, battery and touchpad" } else if aml { ", battery and touchpad" } else { "" }));
+        crate::guard::tell(format!("careful start {}: without graphics driver, sound{}", level, match level { 3.. => ", network, battery and touchpad", _ if aml => ", battery and touchpad", _ => "" }));
         MORE.call_once(|| more);
     }
     *LAST.lock() = Some(r);
@@ -89,6 +91,18 @@ pub fn stopped(why: &[String]) -> bool {
     let r = Record { kind: 's', level: level(), tries, up, version: VERSION.to_string(), why: w };
     let kept = efi::set_own(NAME, text(&r).as_bytes());
     up >= early() || kept && level() < MOST
+}
+
+/// /proc/sys/kernel/careful: how careful this start is. Written, 0 makes the next one
+/// an ordinary one whatever was remembered (somebody misses what was left out).
+pub fn level_read() -> String { format!("{}\n", level()) }
+pub fn level_write(d: &[u8]) -> i64 {
+    if d.trim_ascii() != b"0" { return -22; }
+    if LAST.lock().is_none() { return d.len() as i64; }
+    if !efi::set_own(NAME, &[]) { return -5; }
+    *LAST.lock() = None;
+    crate::klog!("laststop: the next start is an ordinary one, as asked for");
+    d.len() as i64
 }
 
 /// The computer has been up for a while: what the next start should do.

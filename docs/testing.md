@@ -333,7 +333,8 @@ they are told to, firmware that names no ports, and more. It needs a QEMU built
 with `tests/qemu/devices/ahci-old.patch`.
 
 `python3 tests/qemu/laststop/run.py ISO KERNEL` stops the kernel on purpose while
-it starts: the next start has to be a careful one.
+it starts: the next start has to be a careful one, and only the third careful one
+goes without the network cards.
 
 `tests/qemu/powercut.py ISO [KIND...]` kills the machine in the middle of
 writing, on a disk slowed down to 20 MB/s (SATA, NVMe, virtio-blk and USB unless

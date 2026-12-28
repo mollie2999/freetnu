@@ -67,18 +67,24 @@ def once():
     check("once-6", start("once-6", "careful=0", "all is well again"), "seen", never=("careful one",))
     check("once-7", start("once-7", "", UP), "seen", never=("laststop:",))
 def always():
-    """Nothing helps: the third page stays."""
+    """Nothing helps: the fourth page stays."""
     fresh()
-    check("always-1", start("always-1", "crash=3", None), "restart")
-    check("always-2", start("always-2", "crash=3", None), "restart", "careful=1")
-    check("always-3", start("always-3", "crash=3", None, limit=45), "time", "careful=2", "nosmp")
-    check("always-4", start("always-4", "crash=3", None, limit=45), "time", "careful=2")
+    check("always-1", start("always-1", "crash=4", None), "restart")
+    check("always-2", start("always-2", "crash=4", None), "restart", "careful=1")
+    check("always-3", start("always-3", "crash=4", None), "restart", "careful=2", "nosmp", never=("nobsd",))
+    check("always-4", start("always-4", "crash=4", None, limit=45), "time", "careful=3", "nobsd")
+    check("always-5", start("always-5", "crash=4", None, limit=45), "time", "careful=3")
 def level2():
-    """Only the most careful start works."""
+    """The second careful start works, and it has a network."""
     fresh()
     check("level2-1", start("level2-1", "crash=2", None), "restart")
     check("level2-2", start("level2-2", "crash=2", None), "restart", "careful=1")
-    check("level2-3", start("level2-3", "crash=2", "the next start is an ordinary one"), "seen", "careful=2", UP)
+    check("level2-3", start("level2-3", "crash=2", "the next start is an ordinary one"), "seen", "careful=2", UP, never=("nobsd",))
+def level3():
+    """Only the most careful start works."""
+    fresh()
+    for i, w in enumerate(((), ("careful=1",), ("careful=2",))): check(f"level3-{i + 1}", start(f"level3-{i + 1}", "crash=3", None), "restart", *w)
+    check("level3-4", start("level3-4", "crash=3", "the next start is an ordinary one"), "seen", "careful=3", "nobsd", UP)
 def bios():
     """No firmware that remembers: the page stays at once."""
     check("bios", start("bios", "crash=1", None, vars=False, limit=60), "time", "crash= on the command line")
@@ -97,7 +103,7 @@ def damaged():
 
 try:
     build()
-    for f in (once, always, level2, bios, firmware, damaged):
+    for f in (once, always, level2, level3, bios, firmware, damaged):
         if not only or f.__name__ in only: f()
 finally: shutil.rmtree(T)
 sys.exit(bad)
