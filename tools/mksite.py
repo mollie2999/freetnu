@@ -167,7 +167,7 @@ def main():
     shutil.copytree(os.path.join(ROOT, "site"), OUT)
     os.makedirs(f"{OUT}/img")
     shutil.copy(os.path.join(ROOT, "docs/screenshots/kde-installer.png"), f"{OUT}/img/")
-    facts = {"VERSION": v, "DL": f"{REPO}/releases/download/{rel['tag_name']}", "REPO": REPO, "SITE": SITE, "FOOTER": FOOTER, "PACKAGES": packages(), "PAGES": str(manual()), "CHAPTERS": str(handbook()),
+    facts = {"VERSION": v, "TAG": rel["tag_name"], "DL": f"{REPO}/releases/download/{rel['tag_name']}", "REPO": REPO, "SITE": SITE, "FOOTER": FOOTER, "PACKAGES": packages(), "PAGES": str(manual()), "CHAPTERS": str(handbook()),
              "SIZE_KDE": size(rel, "x86_64-kde-desktop"), "SIZE_SERVER": size(rel, "x86_64-server"), "SIZE_MINIMAL": size(rel, "x86_64-minimal")}
     p = f"{OUT}/index.html"
     t = re.sub(r"@([A-Z_]+)@", lambda m: facts[m[1]], open(p, encoding="utf-8").read())
