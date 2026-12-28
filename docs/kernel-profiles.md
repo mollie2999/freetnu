@@ -55,7 +55,7 @@ Measured in QEMU (four emulated CPUs, `tests/progs/latency.c`, median):
 | a sleep ends too late by | 0.2 ms | 0.2 ms | 0.3 ms |
 | a message to another program and back | 0.1 ms | 0.2 ms | 0.3 ms |
 
-(Before 0.6.1: 1 ms, 7 ms and 7 ms; 0.1 ms, 11 ms and 42 ms.) The emulated machine
+(Before 0.7.0: 1 ms, 7 ms and 7 ms; 0.1 ms, 11 ms and 42 ms.) The emulated machine
 is slow and the figures vary; the order is what counts. `/proc/sched_debug` says
 how long tasks that woke up waited for a processor on a real one
 (`woken_waited_us`: how many up to so many microseconds; `longest_us` since it was

@@ -183,7 +183,7 @@
 - [x] 64-bit ARM: a kernel stack that runs out is told on a stack kept for that
 
 - [x] Wireless drivers written for Linux run unchanged, as images (`linuxwlan`):
-  rtw88, rtw89, ath9k, ath10k, mt76, since 0.6.1 iwlwifi (Wi-Fi 7) and brcmsmac
+  rtw88, rtw89, ath9k, ath10k, mt76, since 0.7.0 iwlwifi (Wi-Fi 7) and brcmsmac
   (permissive licences only; `docs/wifi.md`)
 - [x] Interrupts that get lost are noticed, and the device is polled
 - [x] Phones that share their network: RNDIS, CDC, NCM, iPhone; adapters that

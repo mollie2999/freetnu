@@ -1,5 +1,5 @@
 # A request for an interrupt that is gone before the CPU has asked whose it was (IRQ 15, "spurious"): the wire of the Wi-Fi card
-# (devices/dev-testrtl.c, intx=2) is touched five times a second. Its real interrupts have to go on arriving; before 0.6.1 none from
+# (devices/dev-testrtl.c, intx=2) is touched five times a second. Its real interrupts have to go on arriving; before 0.7.0 none from
 # IRQ 8 to 15 came again after the first such touch, and the card was only asked ten times a second.
 #   QEMU=.../qemu-system-x86_64 QS_PORT=4850 tests/qemu/run.sh build/freetnu.iso tests/qemu/spurious.txt -nic none -netdev user,id=n -device testrtl,chip=8821ae,netdev=n,intx=2
 WAIT login:
