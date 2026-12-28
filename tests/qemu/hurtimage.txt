@@ -1,5 +1,6 @@
 # The root image was read badly by the firmware (boot option hurtimage=): the damaged parts are
 # taken from the stick again, and the system is whole.   ISO: FREETNU_GZIP=1 FREETNU_CMDLINE=hurtimage=2
+# (hurtimage=head: its beginning; hurtimage=head:3 also spoils every third read of the stick)
 WAIT login:
 SEND root\n
 WAIT assword

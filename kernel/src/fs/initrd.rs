@@ -131,7 +131,7 @@ pub fn gunzip(gz: &'static [u8]) -> Result<Unpacked, String> {
     let mut known = walk(gz.len(), &mut |at, b| { b.copy_from_slice(&gz[at..at + b.len()]); true });
     if let (Err(at), false) = (&known, plain) {
         crate::klog!("\x1b[33minitramfs: the image is damaged in memory at {:#x} of {:#x}: looking for it on the stick or disc\x1b[0m", at, gz.len());
-        known = walk(gz.len(), &mut |at, b| super::medium::read(at as u64, b));
+        known = walk(gz.len(), &mut |at, b| super::medium::surely(at as u64, b));
         if let Err(at) = known { return Err(super::medium::compare(gz, at)); }
     }
     if let Ok((parts, size, index, n)) = known {

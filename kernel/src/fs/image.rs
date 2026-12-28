@@ -35,10 +35,18 @@ impl Part {
             crate::klog!("\x1b[33minitramfs: part {} of the root image came out right the second time\x1b[0m", n);
             return Ok(());
         }
-        let good = super::medium::again(raw, self.data, self.end + 8)?;
         let body = self.end - self.data;
-        self.crc = u32::from_le_bytes([good[body], good[body + 1], good[body + 2], good[body + 3]]);
-        if !self.unpack(&good[..body], to, st) { return Err(String::from("on the stick it is damaged too")); }
+        // (what comes from the stick may be bad once and good the next time)
+        let mut tries = 0;
+        let good = loop {
+            let r = super::medium::again(raw, self.data, self.end + 8);
+            if let Ok(good) = &r {
+                self.crc = u32::from_le_bytes([good[body], good[body + 1], good[body + 2], good[body + 3]]);
+                if self.unpack(&good[..body], to, st) { break r?; }
+            }
+            tries += 1;
+            if tries == 4 { r?; return Err(String::from("on the stick it is damaged too")); }
+        };
         let at = raw[self.data..].as_ptr() as *mut u8;
         for (i, b) in good.iter().enumerate() { unsafe { at.add(i).write_volatile(*b); } }
         let lost = good.iter().enumerate().filter(|(i, b)| unsafe { at.add(*i).read_volatile() } != **b).count();
