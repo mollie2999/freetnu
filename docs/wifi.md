@@ -43,7 +43,10 @@ sockets work on `wlan0` as on a cable. Every wireless interface is `wlanN`.
 Supported: open networks, WPA2-Personal and WPA3-Personal (CCMP), with
 protected management frames, and networks of companies and universities that ask
 for a user name (802.1X/EAP, with CCMP; not the 192-bit mode of WPA3).
-Not yet: OWE. Refused: WEP, and WPA1/TKIP.
+Networks without a password that encrypt nevertheless (Enhanced Open, OWE) are
+used like open ones, with every card that can do WPA3: `wifi status` says
+`security OWE`. If an open network names a hidden twin that has it, the twin is
+taken; if that does not work, the open one. Refused: WEP, and WPA1/TKIP.
 
 ### Networks that ask for a user name (802.1X)
 

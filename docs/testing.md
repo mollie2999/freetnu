@@ -292,7 +292,9 @@ there the whole machine stands still, whatever the kernel does.
 - `wlansim` on the kernel command line (boot menu: "WiFi test radio") gives
   `wlan0` with simulated open, WPA2 and WPA3 access points; see `docs/wifi.md`
   and `tests/qemu/wifi.txt`. With `wlaneap` too there is an access point that asks for a user name:
-  `tests/eap/disk.py` makes the server for it, `tests/qemu/eap.txt` is the test.
+  `tests/eap/disk.py` makes the server for it, `tests/qemu/eap.txt` is the test. With `wlanowe` there are
+  networks of the kind Enhanced Open (`tests/qemu/owe.txt`), with `wlanroam` two access points of one
+  network, the first of which gets weak (`tests/qemu/roam.txt`).
 - `/proc/wlandevs`, `/proc/partitions`, `/proc/rootimage`, `/proc/pci` show
   what the drivers found.
 

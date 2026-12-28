@@ -98,15 +98,15 @@ impl Rsn {
 
 /// How this station proves who it is.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Akm { Open, Psk, Psk256, Sae, /* 802.1X: a user name, or a certificate */ Eap, Eap256 }
+pub enum Akm { Open, Psk, Psk256, Sae, /* 802.1X: a user name, or a certificate */ Eap, Eap256, /* no password, but encrypted */ Owe }
 
 impl Akm {
     /// The version in the key frames: which MIC they carry.
-    pub(crate) fn version(self) -> u16 { match self { Akm::Sae => 0, Akm::Psk256 | Akm::Eap256 => 3, _ => 2 } }
+    pub(crate) fn version(self) -> u16 { match self { Akm::Sae | Akm::Owe => 0, Akm::Psk256 | Akm::Eap256 => 3, _ => 2 } }
     pub(crate) fn mic(self, kck: &[u8], m: &[u8]) -> [u8; 16] {
-        if self.version() == 2 { crypto::hmac_sha1(kck, &[m])[..16].try_into().unwrap() } else { crypto::cmac(kck[..16].try_into().unwrap(), &[m]) }
+        if self == Akm::Owe { crypto::hmac_sha256(kck, &[m])[..16].try_into().unwrap() } else if self.version() == 2 { crypto::hmac_sha1(kck, &[m])[..16].try_into().unwrap() } else { crypto::cmac(kck[..16].try_into().unwrap(), &[m]) }
     }
-    pub(crate) fn name(self) -> &'static str { match self { Akm::Open => "open", Akm::Psk | Akm::Psk256 => "WPA2", Akm::Sae => "WPA3", Akm::Eap | Akm::Eap256 => "WPA2-EAP" } }
+    pub(crate) fn name(self) -> &'static str { match self { Akm::Open => "open", Akm::Psk | Akm::Psk256 => "WPA2", Akm::Sae => "WPA3", Akm::Eap | Akm::Eap256 => "WPA2-EAP", Akm::Owe => "OWE" } }
 }
 
 pub struct Vap {
@@ -962,7 +962,7 @@ pub fn status(n: &NetState, idx: u32) -> String {
     let _ = writeln!(s, "state: {:?}", v.state);
     if v.refused != 0 && v.state != State::Run { let _ = writeln!(s, "refused: {}", v.refused); }
     if v.old { let _ = writeln!(s, "wpa3: not with this driver"); }
-    if let Some(b) = &v.bss { let _ = writeln!(s, "ssid: {}\nbssid: {}\nchannel: {}\nsecurity: {}\nsignal: {} dBm", b.ssid, super::addr::fmt_mac(&b.bssid), b.channel, if v.akm == Akm::Eap { "WPA2-EAP (CCMP)" } else if v.akm == Akm::Eap256 { "WPA2-EAP-SHA256 (CCMP)" } else if b.rsn { match v.akm { Akm::Sae => "WPA3-SAE (CCMP)", Akm::Psk256 => "WPA2-PSK-SHA256 (CCMP)", _ => "WPA2-PSK (CCMP)" } } else if b.privacy { "WEP (unsupported)" } else { "open" }, v.rssi); }
+    if let Some(b) = &v.bss { let _ = writeln!(s, "ssid: {}\nbssid: {}\nchannel: {}\nsecurity: {}\nsignal: {} dBm", b.ssid, super::addr::fmt_mac(&b.bssid), b.channel, if v.akm == Akm::Owe { "OWE (CCMP, no password)" } else if v.akm == Akm::Eap { "WPA2-EAP (CCMP)" } else if v.akm == Akm::Eap256 { "WPA2-EAP-SHA256 (CCMP)" } else if b.rsn { match v.akm { Akm::Sae => "WPA3-SAE (CCMP)", Akm::Psk256 => "WPA2-PSK-SHA256 (CCMP)", _ => "WPA2-PSK (CCMP)" } } else if b.privacy { "WEP (unsupported)" } else { "open" }, v.rssi); }
     let r = &v.rx;
     if r.data != 0 { let _ = writeln!(s, "rx: {} data frames, {} delivered; dropped: {} no key, {} wrong key id, {} decrypt failed, {} replayed, {} unencrypted, {} not LLC; {} A-MSDU",
         r.data, r.ok, r.no_key, r.keyid, r.decrypt, r.replay, r.clear, r.llc, r.amsdu); }

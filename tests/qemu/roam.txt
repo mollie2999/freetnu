@@ -1,0 +1,20 @@
+# Two access points of one network: the first gets weak, and the station goes over to the other while the connection is in use. With
+# the simulated card of the layer for Linux's drivers: kernel options `wlansim=linux wlanroam`, with wlansimflags=2 for a card that
+# looks around by itself, without for one that has to leave the channel for it (docs/testing.md, no network card):
+#   QS_PORT=4860 tests/qemu/run.sh ISO tests/qemu/roam.txt -nic none
+WAIT login:
+SEND root\n
+WAIT assword
+SEND freetnu\n
+WAIT #
+SEND wifi connect FreeTNU-Roam freetnu-wifi --no-save; wifi status | tee /tmp/s; grep -q "02:7e:57:a0:02:01" /tmp/s && echo "the strong one: o""k"\n
+WAIT the strong one: ok
+SEND ping -i 0.2 -c 200 192.168.85.1 > /tmp/p; tail -3 /tmp/p; wifi status | tee /tmp/s; grep -q "02:7e:57:a0:02:02" /tmp/s && echo "the other one: o""k"\n
+WAIT the other one: ok
+SEND grep -q " [0-5]% packet loss" /tmp/p && echo "without a gap: o""k"; dmesg | grep -c "data on channel"\n
+WAIT without a gap: ok
+SEND wifi scan > /tmp/s; cat /tmp/s; ping -c 2 192.168.85.1 | grep -q " 0% packet loss" && echo "after a scan: o""k"; dmesg | grep "wlsim: \|wlan0\|roam" | tail; dmesg | grep -q "data on channel" || echo "only at home: o""k"\n
+WAIT after a scan: ok
+WAIT only at home: ok
+SEND poweroff\n
+SLEEP 2

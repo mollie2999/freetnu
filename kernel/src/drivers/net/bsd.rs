@@ -47,8 +47,8 @@ impl Node {
     fn bss(&self) -> Bss {
         let ssid = String::from_utf8_lossy(&self.ssid[..(self.ssid_len as usize).min(32)]).into_owned();
         let has = |bit: u8| self.rsn & bit != 0;
-        let other = if has(2 | 4) { "" } else if has(8) { "WPA2-EAP" } else if has(16) { "other" } else if has(1) { "WPA" } else { "" };
-        let sec = Rsn { psk: has(2), sae: has(4), eap: has(8), ..Rsn::default() };
+        let other = if has(2 | 4) { "" } else if has(32) { "OWE" } else if has(8) { "WPA2-EAP" } else if has(16) { "other" } else if has(1) { "WPA" } else { "" };
+        let sec = Rsn { psk: has(2), sae: has(4), eap: has(8), owe: has(32), ..Rsn::default() };
         Bss { bssid: self.bssid, ssid, channel: self.channel, rssi: self.dbm, rsn: has(2 | 4), other, privacy: self.privacy != 0, seen: net::now_ms(), beacon_int: self.intval, freq: self.freq, cap: self.capinfo, sec, ie: self.ie[..(self.ie_len as usize).min(95)].to_vec(), rsnx: Vec::new() }
     }
 }
@@ -57,7 +57,7 @@ impl Station for Bsd {
     fn state(&self) -> Seen {
         let mut n = NO_NODE;
         let st = match unsafe { freetnu_wlan_state(self.fi, &mut n) } { 1 => State::Scan, 2 => State::Auth, 3 => State::Assoc, 4 => State::Run, 5 => State::Handshake, _ => State::Init };
-        let akm = match n.akm { 4 => Akm::Sae, 6 => Akm::Psk256, 2 => Akm::Psk, 8 => Akm::Eap, 12 => Akm::Eap256, _ => Akm::Open };
+        let akm = match n.akm { 4 => Akm::Sae, 6 => Akm::Psk256, 2 => Akm::Psk, 8 => Akm::Eap, 12 => Akm::Eap256, 32 => Akm::Owe, _ => Akm::Open };
         Seen { state: st, bss: if n.intval != 0 { Some(n.bss()) } else { None }, akm, refused: n.refused as u32, wpa3: n.mfp != 0, scans: n.scans, assocs: n.assocs }
     }
     fn nodes(&self) -> Vec<Bss> {

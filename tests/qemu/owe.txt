@@ -1,0 +1,27 @@
+# Networks without a password that encrypt nevertheless (Enhanced Open, OWE): one that has only that, an open one that names its hidden
+# twin, and one whose twin does not work, which is then used as an open network. Kernel options `wlansim wlanowe` (or `wlansim=linux wlanowe`), no network card:
+#   QS_PORT=4860 tests/qemu/run.sh ISO tests/qemu/owe.txt -nic none
+WAIT login:
+SEND root\n
+WAIT assword
+SEND freetnu\n
+WAIT #
+SEND there() { ping -c 3 192.168.$1.1 | grep -q " 0% packet loss" && echo "$2: o""k"; }; sees() { grep -q "$1" /tmp/s && echo "$2: o""k"; }\n
+SEND wifi scan > /tmp/s; cat /tmp/s; grep "FreeTNU-OWE" /tmp/s | grep -q "OWE  *$" && echo "scan: o""k"\n
+WAIT scan: ok
+SEND wifi connect FreeTNU-OWE --no-save; wifi status | tee /tmp/s; there 82 owe; sees "security OWE" "owe is said"\n
+WAIT owe: ok
+WAIT owe is said: ok
+SEND dmesg | grep wlsim: | tail -5; wifi connect FreeTNU-Cafe --no-save; wifi status | tee /tmp/s\n
+SEND if grep -q wlanowe=broken /proc/cmdline; then there 83 cafe; sees "security open" "cafe is said"; else there 84 cafe; sees "security OWE" "cafe is said"; fi\n
+SEND sees "to .*FreeTNU-Cafe" "its name"\n
+WAIT cafe: ok
+WAIT cafe is said: ok
+WAIT its name: ok
+SEND ifconfig wlan0 down; sleep 1; ifconfig wlan0 up; sleep 9; wifi status | tee /tmp/s; sees "to .*FreeTNU-Cafe" "again"\n
+WAIT again: ok
+SEND wifi connect FreeTNU-Open --no-save; there 78 open; wifi connect FreeTNU-WPA3 freetnu-wifi --no-save; there 79 wpa3; dmesg | grep wlsim: | tail\n
+WAIT open: ok
+WAIT wpa3: ok
+SEND poweroff\n
+SLEEP 2

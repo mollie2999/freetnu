@@ -261,7 +261,7 @@ fn refresh(st: &mut St) {
             let mut ids = Vec::new();
             for (bssid, ch, rssi, sec, ssid) in seen {
                 // ("WPA2-PSK (CCMP)": of the network we are on, if the last scan missed it)
-                let sec = if sec.starts_with("WPA2-PSK") { String::from("WPA2") } else if sec.starts_with("WPA3-") { String::from("WPA3") } else { sec };
+                let sec = if sec.starts_with("WPA2-PSK") { String::from("WPA2") } else if sec.starts_with("WPA3-") { String::from("WPA3") } else if sec.starts_with("OWE") { String::from("OWE") } else { sec };
                 match st.aps.iter_mut().find(|a| a.bssid.eq_ignore_ascii_case(&bssid)) {
                     Some(a) => { a.ch = ch; a.rssi = rssi; a.sec = sec; if !ssid.is_empty() { a.ssid = ssid; } a.seen = now; ids.push(a.id); }
                     None => { st.next_ap += 1; st.aps.push(Ap { id: st.next_ap, bssid, ssid, ch, rssi, sec, seen: now }); ids.push(st.next_ap); }
@@ -399,6 +399,7 @@ fn conn_settings(st: &St, c: &Conn, secrets: bool) -> Val {
                 ("autoconnect", Val::B(true)), ("permissions", Val::A("s".into(), vec![]))]));
             let mut w = vec![("ssid", ay(c.ssid.as_bytes())), ("mode", s("infrastructure"))];
             let secured = !c.psk.is_empty() || st.aps.iter().any(|a| a.ssid == c.ssid && a.sec != "open");
+            let owe = c.psk.is_empty() && st.aps.iter().any(|a| a.ssid == c.ssid) && !st.aps.iter().any(|a| a.ssid == c.ssid && !matches!(a.sec.as_str(), "open" | "OWE"));
             if secured { w.push(("security", s("802-11-wireless-security"))); }
             g.push(("802-11-wireless", w));
             if secured {
@@ -419,7 +420,7 @@ fn conn_settings(st: &St, c: &Conn, secrets: bool) -> Val {
                     g.push(("ipv6", vec![("method", s("ignore"))]));
                     return asasv(g);
                 }
-                let mut sec = vec![("key-mgmt", s(if sae { "sae" } else { "wpa-psk" })), ("auth-alg", s("open")), ("psk-flags", Val::U(0))];
+                let mut sec = vec![("key-mgmt", s(if owe { "owe" } else if sae { "sae" } else { "wpa-psk" })), ("auth-alg", s("open")), ("psk-flags", Val::U(0))];
                 if secrets && !c.psk.is_empty() { sec.push(("psk", s(&c.psk))); }
                 g.push(("802-11-wireless-security", sec));
             }
@@ -811,7 +812,7 @@ fn add_conn(st: &mut St, ssid: &str, psk: Option<String>, uuid: Option<&str>, sa
 
 fn needs_psk(st: &St, c: &Conn) -> bool {
     if c.psk.starts_with(EAP) { return field(&c.psk, "identity").is_empty() || field(&c.psk, "password").is_empty() && field(&c.psk, "key").is_empty(); }
-    c.wired.is_none() && c.psk.is_empty() && st.aps.iter().any(|a| a.ssid == c.ssid && a.sec != "open")
+    c.wired.is_none() && c.psk.is_empty() && st.aps.iter().any(|a| a.ssid == c.ssid && !matches!(a.sec.as_str(), "open" | "OWE"))
 }
 
 // ------------------------------------------------------------------ requests

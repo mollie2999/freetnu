@@ -353,7 +353,8 @@ fn connect_locked(dev: &str, ssid: &str, pass: Option<&str>, save: bool, dhcp: b
         let sec = s.as_ref().and_then(|s| s.scan.iter().find(|n| n.ssid == ssid).map(|n| n.sec.clone()));
         match sec.as_deref() {
             None => { eprintln!("wifi: '{}' is not in range (try 'wifi scan')", ssid); return 1; }
-            Some("open") => {}
+            // (OWE: encrypted, but it asks for nothing)
+            Some("open" | "OWE") => {}
             Some(s) if s.contains("EAP") => {
                 if !tnu::io::is_tty(0) { eprintln!("wifi: '{}' asks who you are: wifi connect '{}' --identity <name> --stdin", ssid, ssid); return 1; }
                 print!("User name for '{}': ", ssid);
@@ -388,6 +389,11 @@ fn connect_locked(dev: &str, ssid: &str, pass: Option<&str>, save: bool, dhcp: b
         let mut l = s.scan.iter().filter(|n| n.ssid == ssid).peekable();
         if !s.wpa3.is_empty() && l.peek().is_some() && l.all(|n| n.sec == "WPA3") {
             eprintln!("wifi: '{}' only takes WPA3, which the driver of this card cannot do yet (a network set to WPA2/WPA3 works)", ssid);
+            return 1;
+        }
+        let mut l = s.scan.iter().filter(|n| n.ssid == ssid).peekable();
+        if !s.wpa3.is_empty() && l.peek().is_some() && l.all(|n| n.sec == "OWE") {
+            eprintln!("wifi: '{}' is an encrypted network without a password (OWE), which the driver of this card cannot do yet", ssid);
             return 1;
         }
     }

@@ -325,6 +325,56 @@ impl Sae {
     }
 }
 
+/// Diffie and Hellman's way to a key for networks without a passphrase
+/// (Enhanced Open, OWE, RFC 8110), on the same curve: each side sends the x of
+/// a point that it makes anew for every association.
+pub mod owe {
+    use super::*;
+    const G: [u8; 64] = [0x6b, 0x17, 0xd1, 0xf2, 0xe1, 0x2c, 0x42, 0x47, 0xf8, 0xbc, 0xe6, 0xe5, 0x63, 0xa4, 0x40, 0xf2, 0x77, 0x03, 0x7d, 0x81, 0x2d, 0xeb, 0x33, 0xa0, 0xf4, 0xa1, 0x39, 0x45, 0xd8, 0x98, 0xc2, 0x96,
+        0x4f, 0xe3, 0x42, 0xe2, 0xfe, 0x1a, 0x7f, 0x9b, 0x8e, 0xe7, 0xeb, 0x4a, 0x7c, 0x0f, 0x9e, 0x16, 0x2b, 0xce, 0x33, 0x57, 0x6b, 0x31, 0x5e, 0xce, 0xcb, 0xb6, 0x40, 0x68, 0x37, 0xbf, 0x51, 0xf5];
+
+    /// What to send for this secret number, if it may be used.
+    pub fn public(secret: &[u8; 32]) -> Option<[u8; 32]> {
+        let k = load(secret);
+        if sub4(&k, &N.m).1 == 0 || is_zero(&k) != 0 { return None; }
+        Point::parse(&G)?.mul(&k).bytes().map(|b| b[..32].try_into().unwrap())
+    }
+    /// The key (PMK). `sta` and `ap`: what the two sides have sent.
+    pub fn key(secret: &[u8; 32], sta: &[u8; 32], ap: &[u8; 32], of_ap: bool) -> Option<[u8; 32]> {
+        let x = load(if of_ap { sta } else { ap });
+        if sub4(&x, &P.m).1 == 0 { return None; }
+        // which of the two points with this x does not matter: the x of the product is the same
+        let x = P.enter(&x);
+        let (y, ok) = sqrt(&curve(&x));
+        if ok == 0 { return None; }
+        let z = Point { x, y, z: ONE }.mul(&load(secret)).bytes()?;
+        let mut salt = sta.to_vec(); salt.extend_from_slice(ap); salt.extend_from_slice(&GROUP);
+        let prk = hmac_sha256(&salt, &[&z[..32]]);
+        Some(hmac_sha256(&prk, &[b"OWE Key Generation", &[1]]))
+    }
+    /// A new secret number, and what to send for it.
+    pub fn new() -> ([u8; 32], [u8; 32]) {
+        loop { let mut s = [0; 32]; crate::fs::file::random_bytes(&mut s); if let Some(p) = public(&s) { return (s, p); } }
+    }
+}
+
+/// For the association request (compat/bsd/freetnu/if_wlan.c). 0: done.
+#[no_mangle]
+pub extern "C" fn freetnu_owe_new(secret: *mut u8, public: *mut u8) -> i32 {
+    if !trusted() { return -1; }
+    let (s, p) = owe::new();
+    unsafe { core::ptr::copy_nonoverlapping(s.as_ptr(), secret, 32); core::ptr::copy_nonoverlapping(p.as_ptr(), public, 32); }
+    0
+}
+/// ... and for its answer.
+#[no_mangle]
+pub extern "C" fn freetnu_owe_key(secret: *const u8, own: *const u8, ap: *const u8, pmk: *mut u8) -> i32 {
+    let get = |p: *const u8| unsafe { *(p as *const [u8; 32]) };
+    let Some(k) = owe::key(&get(secret), &get(own), &get(ap), false) else { return -1 };
+    unsafe { core::ptr::copy_nonoverlapping(k.as_ptr(), pmk, 32); }
+    0
+}
+
 /// Does the arithmetic give what the standard says? Looked at once, before the
 /// first network that needs it.
 pub fn trusted() -> bool {
@@ -338,7 +388,7 @@ pub fn trusted() -> bool {
     SEEN.load(Relaxed) == 1
 }
 
-/// The vectors of IEEE 802.11-2020, annex J.10, as hostapd's tests have them.
+/// The vectors of IEEE 802.11-2020, annex J.10, as hostapd's tests have them, and one for OWE.
 pub fn selftest() -> bool {
     fn hex<const L: usize>(s: &str) -> [u8; L] { let mut r = [0; L]; for i in 0..L { r[i] = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).unwrap_or(0); } r }
     let peer: [u8; 98] = hex("1300591b96f3397fb945100848e7b550543b6720d88337ee93fc49fd6df7e08b5223e71b9bb048d3873f20556953a96c91536fd8ee6ca9b4a68a148b056a909be03e83ae208f60f8ef5537858074db06687032399862999b511e0a1552a5fea317c2");
@@ -354,5 +404,11 @@ pub fn selftest() -> bool {
         let p = hash(b"mekmitasdigoat", b"psk4internet", b"byteme", &hex("00095b66ec1e"), &hex("000b6bd90246"))?;
         Some(p.bytes()? == hex::<64>("c93049b9e64000f848201649e999f2b5c22dea69b5632c9df4d633b8aa1f6c1e73634e94b53d82e7383a8d258199d9dc1a5ee8269d060382ccbf33e614ff59a0"))
     };
-    one() == Some(true) && two() == Some(true)
+    // NIST's first vector for ECDH on this curve; the key after it by RFC 8110, worked out apart from this code
+    let three = || -> Option<bool> {
+        let (d, ap) = (hex("7d7dc5f71eb29ddaf80d6214632eeae03d9058af1fb6d22ed80badb62bc1a534"), hex("700c48f77f56584c5cc632ca65640db91b6bacce3a4df6b42ce7cc838833d287"));
+        let own = owe::public(&d)?;
+        Some(own == hex::<32>("ead218590119e8876b29146ff89ca61770c4edbbf97d38ce385ed281d8a6b230") && owe::key(&d, &own, &ap, false)? == hex::<32>("3e17dadb20064a950b19d5738e2a648bdd2d194a5768e8e0506e6001715ca8b4"))
+    };
+    one() == Some(true) && two() == Some(true) && three() == Some(true)
 }

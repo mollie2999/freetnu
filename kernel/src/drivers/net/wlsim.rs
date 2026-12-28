@@ -16,8 +16,16 @@
 //! With the option `wlaneap` there is a fifth, "FreeTNU-EAP" (channel 9, net
 //! 81), like that of a company: who comes in is for a server to say. The
 //! access point and the server talk over the interface `ap0` (Port, below).
+//!
+//! With `wlanowe` there are networks without a password that encrypt
+//! nevertheless: "FreeTNU-OWE" (channel 5, net 82) has only that, and
+//! "FreeTNU-Cafe" (channel 7, net 83) is open and names its hidden twin, which
+//! has it (net 84). `wlanowe=broken`: the twin sends no public key.
+//!
+//! With `wlanroam` there are two access points of "FreeTNU-Roam" (WPA2, net 85,
+//! channels 2 and 10); the first gets weak 8 s after the station has joined it.
 use crate::net::iface::NetDriver;
-use crate::net::wlan::{self, crypto, sae::Sae, Akm, WlanDriver};
+use crate::net::wlan::{self, crypto, sae::{owe, Sae}, Akm, WlanDriver};
 use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -34,6 +42,7 @@ struct Ap {
     both: bool,
     /// asks a server (802.1X)
     eap: bool,
+    owe: Owe,
     net: u8, // 192.168.<net>.0/24
     pmk: [u8; 32],
     gtk: [u8; 16],
@@ -42,7 +51,16 @@ struct Ap {
     sta: Option<Sta>,
     seq: u16,
     last_beacon: u64,
+    /// 1 and 2: of the network with two access points; when the first is weak
+    roam: u8,
+    weak_at: u64,
 }
+
+/// Enhanced Open: `Twin` is hidden, `Names` is the open network that says so.
+#[derive(Clone, Copy, PartialEq)]
+enum Owe { No, Yes, Twin, Names }
+const ROAM: [u8; 6] = [0x02, 0x7e, 0x57, 0xa0, 0x02, 0];
+const TWIN: ([u8; 6], &str) = ([0x02, 0x7e, 0x57, 0xa0, 0x01, 0x07], "_owe.FreeTNU-Cafe");
 
 #[derive(Clone)]
 struct Sta {
@@ -128,13 +146,25 @@ pub fn attach() -> (WlSim, [u8; 6]) {
     let (mut gtk, mut igtk) = ([0u8; 16], [0u8; 16]);
     gtk.copy_from_slice(&r[16..32]); igtk.copy_from_slice(&r[32..48]);
     let mut aps = alloc::vec![
-        Ap { bssid: [0x02, 0x7e, 0x57, 0xa0, 0x00, 0x06], ssid: "FreeTNU-WPA2", channel: 6, rsn: true, sae: false, both: false, eap: false, net: 77, pmk, gtk, igtk, ipn: 0, sta: None, seq: 0, last_beacon: 0 },
-        Ap { bssid: [0x02, 0x7e, 0x57, 0xa0, 0x00, 0x0b], ssid: "FreeTNU-Open", channel: 11, rsn: false, sae: false, both: false, eap: false, net: 78, pmk: [0; 32], gtk: [0; 16], igtk, ipn: 0, sta: None, seq: 0, last_beacon: 0 },
-        Ap { bssid: [0x02, 0x7e, 0x57, 0xa0, 0x00, 0x01], ssid: "FreeTNU-WPA3", channel: 1, rsn: true, sae: true, both: false, eap: false, net: 79, pmk: [0; 32], gtk, igtk, ipn: 0, sta: None, seq: 0, last_beacon: 0 },
-        Ap { bssid: [0x02, 0x7e, 0x57, 0xa0, 0x00, 0x03], ssid: "FreeTNU-Mixed", channel: 3, rsn: true, sae: true, both: true, eap: false, net: 80, pmk: mixed, gtk, igtk, ipn: 0, sta: None, seq: 0, last_beacon: 0 },
+        Ap { bssid: [0x02, 0x7e, 0x57, 0xa0, 0x00, 0x06], ssid: "FreeTNU-WPA2", channel: 6, rsn: true, sae: false, both: false, eap: false, owe: Owe::No, net: 77, pmk, gtk, igtk, ipn: 0, sta: None, seq: 0, last_beacon: 0, roam: 0, weak_at: 0 },
+        Ap { bssid: [0x02, 0x7e, 0x57, 0xa0, 0x00, 0x0b], ssid: "FreeTNU-Open", channel: 11, rsn: false, sae: false, both: false, eap: false, owe: Owe::No, net: 78, pmk: [0; 32], gtk: [0; 16], igtk, ipn: 0, sta: None, seq: 0, last_beacon: 0, roam: 0, weak_at: 0 },
+        Ap { bssid: [0x02, 0x7e, 0x57, 0xa0, 0x00, 0x01], ssid: "FreeTNU-WPA3", channel: 1, rsn: true, sae: true, both: false, eap: false, owe: Owe::No, net: 79, pmk: [0; 32], gtk, igtk, ipn: 0, sta: None, seq: 0, last_beacon: 0, roam: 0, weak_at: 0 },
+        Ap { bssid: [0x02, 0x7e, 0x57, 0xa0, 0x00, 0x03], ssid: "FreeTNU-Mixed", channel: 3, rsn: true, sae: true, both: true, eap: false, owe: Owe::No, net: 80, pmk: mixed, gtk, igtk, ipn: 0, sta: None, seq: 0, last_beacon: 0, roam: 0, weak_at: 0 },
     ];
     if crate::cmdline_arg("wlaneap").is_some() {
-        aps.push(Ap { bssid: EAP_BSSID, ssid: "FreeTNU-EAP", channel: 9, rsn: true, sae: false, both: false, eap: true, net: 81, pmk: [0; 32], gtk, igtk, ipn: 0, sta: None, seq: 0, last_beacon: 0 });
+        aps.push(Ap { bssid: EAP_BSSID, ssid: "FreeTNU-EAP", channel: 9, rsn: true, sae: false, both: false, eap: true, owe: Owe::No, net: 81, pmk: [0; 32], gtk, igtk, ipn: 0, sta: None, seq: 0, last_beacon: 0, roam: 0, weak_at: 0 });
+    }
+    if crate::cmdline_arg("wlanowe").is_some() {
+        for (bssid, ssid, channel, net, owe) in [([0x02, 0x7e, 0x57, 0xa0, 0x00, 0x05], "FreeTNU-OWE", 5, 82, Owe::Yes), ([0x02, 0x7e, 0x57, 0xa0, 0x00, 0x07], "FreeTNU-Cafe", 7, 83, Owe::Names), (TWIN.0, TWIN.1, 7, 84, Owe::Twin)] {
+            aps.push(Ap { bssid, ssid, channel, rsn: owe != Owe::Names, sae: false, both: false, eap: false, owe, net, pmk: [0; 32], gtk, igtk, ipn: 0, sta: None, seq: 0, last_beacon: 0, roam: 0, weak_at: 0 });
+        }
+    }
+    if crate::cmdline_arg("wlanroam").is_some() {
+        let mut roam = [0u8; 32];
+        crypto::pbkdf2_sha1(PASSPHRASE.as_bytes(), b"FreeTNU-Roam", 4096, &mut roam);
+        for (i, channel) in [(1u8, 2), (2, 10)] {
+            aps.push(Ap { bssid: [ROAM[0], ROAM[1], ROAM[2], ROAM[3], ROAM[4], i], ssid: "FreeTNU-Roam", channel, rsn: true, sae: false, both: false, eap: false, owe: Owe::No, net: 85, pmk: roam, gtk, igtk, ipn: 0, sta: None, seq: 0, last_beacon: 0, roam: i, weak_at: 0 });
+        }
     }
     (WlSim { mac, channel: 1, aps, rx: VecDeque::new() }, mac)
 }
@@ -185,8 +215,14 @@ impl Ap {
     fn ip(&self) -> [u8; 4] { [192, 168, self.net, 1] }
     fn lease(&self) -> [u8; 4] { [192, 168, self.net, 100] }
 
+    /// Who the machines behind it are: the same behind both of one network.
+    fn gateway(&self) -> [u8; 6] { if self.roam != 0 { ROAM } else { self.bssid } }
+    fn dbm(&self) -> i32 { match self.roam { 0 => -48, 1 if self.weak_at != 0 && crate::net::now_ms() > self.weak_at => -84, 1 => -42, _ => -52 } }
+    fn has_owe(&self) -> bool { matches!(self.owe, Owe::Yes | Owe::Twin) }
+
     /// The RSN element, and RSNX where hash to element is known.
     fn ie(&self) -> Vec<u8> {
+        if self.has_owe() { return alloc::vec![0x30, 26, 1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac, 18, 0xc0, 0, 0, 0, 0x00, 0x0f, 0xac, 6]; }
         // 802.1X, also with SHA-256; protected management frames if one likes
         if self.eap { return alloc::vec![0x30, 24, 1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac, 4, 2, 0, 0x00, 0x0f, 0xac, 1, 0x00, 0x0f, 0xac, 5, 0, 0]; }
         if !self.sae { return RSN_IE.to_vec(); }
@@ -244,11 +280,15 @@ impl Ap {
         b.extend_from_slice(&100u16.to_le_bytes());
         let cap: u16 = 0x0001 | if self.rsn { 0x0010 } else { 0 } | 0x0400;
         b.extend_from_slice(&cap.to_le_bytes());
-        b.push(0); b.push(self.ssid.len() as u8); b.extend_from_slice(self.ssid.as_bytes());
+        let ssid = if self.owe == Owe::Twin && !probe { "" } else { self.ssid };
+        b.push(0); b.push(ssid.len() as u8); b.extend_from_slice(ssid.as_bytes());
         b.extend_from_slice(&[1, 8, 0x82, 0x84, 0x8b, 0x96, 0x0c, 0x12, 0x18, 0x24]);
         b.extend_from_slice(&[3, 1, self.channel]);
         if self.rsn { b.extend_from_slice(&self.ie()); b.extend_from_slice(&ht_ies(self.channel)); }
-        let _ = probe;
+        if self.owe == Owe::Names {
+            b.extend_from_slice(&[0xdd, 11 + TWIN.1.len() as u8, 0x50, 0x6f, 0x9a, 0x1c]); b.extend_from_slice(&TWIN.0);
+            b.push(TWIN.1.len() as u8); b.extend_from_slice(TWIN.1.as_bytes());
+        }
         b
     }
 
@@ -341,7 +381,7 @@ impl Ap {
             let mut kd = self.ie();
             kd.extend_from_slice(&[0xdd, 22, 0x00, 0x0f, 0xac, 0x01, 0x01, 0x00]);
             kd.extend_from_slice(&self.gtk);
-            if self.sae { kd.extend_from_slice(&[0xdd, 28, 0x00, 0x0f, 0xac, 0x09, 4, 0]); kd.extend_from_slice(&self.ipn.to_le_bytes()[..6]); kd.extend_from_slice(&self.igtk); }
+            if self.sae || self.has_owe() { kd.extend_from_slice(&[0xdd, 28, 0x00, 0x0f, 0xac, 0x09, 4, 0]); kd.extend_from_slice(&self.ipn.to_le_bytes()[..6]); kd.extend_from_slice(&self.igtk); }
             if kd.len() % 8 != 0 { kd.push(0xdd); while kd.len() % 8 != 0 { kd.push(0); } }
             let mut kek = [0u8; 16];
             kek.copy_from_slice(&ptk[16..32]);
@@ -369,7 +409,7 @@ impl Ap {
             0x0806 if p.len() >= 28 && p[7] == 1 && p[24..28] == me => {
                 let mut r = p[..28].to_vec();
                 r[7] = 2;
-                r[8..14].copy_from_slice(&self.bssid); r[14..18].copy_from_slice(&me);
+                r[8..14].copy_from_slice(&self.gateway()); r[14..18].copy_from_slice(&me);
                 r[18..24].copy_from_slice(&sta); r[24..28].copy_from_slice(&p[14..18]);
                 Some((0x0806, r))
             }
@@ -456,7 +496,7 @@ impl WlSim {
                 for ap in self.aps.iter_mut().filter(|a| a.channel == ch) {
                     let mut ssid = "";
                     for (id, d) in wlan::ies(&f[24..]) { if id == 0 { ssid = core::str::from_utf8(d).unwrap_or(""); } }
-                    if !ssid.is_empty() && ssid != ap.ssid { continue; }
+                    if !ssid.is_empty() && ssid != ap.ssid || ssid.is_empty() && ap.owe == Owe::Twin { continue; }
                     let bssid = ap.bssid;
                     let mut r = hdr(0x0050, &a2, &bssid, &bssid, &mut ap.seq);
                     r.extend_from_slice(&ap.mgmt_body(true));
@@ -488,6 +528,7 @@ impl WlSim {
                 if let Some(k) = self.ap_on_channel(Some(&a1)) {
                     let ap = &mut self.aps[k];
                     if ap.sta.as_ref().map(|s| s.mac != a2 || s.state == 0).unwrap_or(true) { return; }
+                    if ap.roam != 0 && ap.weak_at == 0 { ap.weak_at = crate::net::now_ms() + 8000; }
                     let bssid = ap.bssid;
                     let mut r = hdr(if sub == 0 { 0x0010 } else { 0x0030 }, &a2, &bssid, &bssid, &mut ap.seq);
                     r.extend_from_slice(&[0x01, 0x04, 0, 0, 0x01, 0xc0]); // cap, status 0, AID 1
@@ -495,6 +536,14 @@ impl WlSim {
                     let ht = ap.rsn && wlan::ies(f.get(if sub == 0 { 28 } else { 34 }..).unwrap_or(&[])).iter().any(|(id, _)| *id == 45);
                     if ht { r.extend_from_slice(&ht_ies(ap.channel)); }
                     if let Some(s) = ap.sta.as_mut() { s.ht = ht; }
+                    if ap.has_owe() {
+                        let theirs = wlan::ies(f.get(if sub == 0 { 28 } else { 34 }..).unwrap_or(&[])).iter().find(|(id, d)| *id == 255 && d.len() == 35 && d[..3] == [32, 19, 0]).map(|(_, d)| <[u8; 32]>::try_from(&d[3..]).unwrap());
+                        let (secret, ours) = owe::new();
+                        let Some(k) = theirs.and_then(|t| owe::key(&secret, &t, &ours, true)) else { crate::klog!("wlsim: {}: no public key in the association request", ap.ssid); return };
+                        ap.pmk = k;
+                        if let Some(s) = ap.sta.as_mut() { s.akm = Akm::Owe; }
+                        if !(ap.owe == Owe::Twin && crate::cmdline_arg("wlanowe") == Some("broken")) { r.extend_from_slice(&[255, 35, 32, 19, 0]); r.extend_from_slice(&ours); }
+                    }
                     out.push_back(r);
                     crate::klog!("wlsim: {}: station {} associated", ap.ssid, crate::net::addr::fmt_mac(&a2));
                     if ap.rsn {
@@ -511,7 +560,7 @@ impl WlSim {
             (0, 10) | (0, 12) | (0, 13) => { // disassoc / deauth / action from the station
                 let Some(ap) = self.aps.iter_mut().find(|a| a.bssid == a1) else { return };
                 let Some(s) = ap.sta.as_mut().filter(|s| s.mac == a2) else { return };
-                let sealed = s.akm == Akm::Sae && s.state == 3;
+                let sealed = matches!(s.akm, Akm::Sae | Akm::Owe) && s.state == 3;
                 let body = if fc & 0x4000 != 0 && s.ptk.is_some() && f.len() > 40 {
                     let c = &f[24..32];
                     let pn = c[0] as u64 | (c[1] as u64) << 8 | (c[4] as u64) << 16 | (c[5] as u64) << 24;
@@ -531,6 +580,7 @@ impl WlSim {
             }
             (2, _) if fc & 0x0300 == 0x0100 => { // ToDS data
                 let Some(k) = self.aps.iter().position(|a| a.bssid == a1) else { return };
+                if self.aps[k].channel != self.channel { crate::klog!("wlsim: {}: data on channel {}", self.aps[k].ssid, self.channel); return; }
                 let ap = &mut self.aps[k];
                 let Some(sta) = ap.sta.clone() else { return };
                 if sta.mac != a2 { return; }
@@ -562,8 +612,8 @@ impl WlSim {
                             tk.copy_from_slice(&s.ptk.unwrap()[32..48]);
                             Some((tk, pn))
                         } else { None };
-                        let bssid = ap.bssid;
-                        let r = ap.data_frame(&a2, &bssid, llc, key);
+                        let from = ap.gateway();
+                        let r = ap.data_frame(&a2, &from, llc, key);
                         out.push_back(r);
                     }
                 }
@@ -654,10 +704,13 @@ pub extern "C" fn freetnu_wlsim_tx(p: *const u8, len: usize) {
 }
 /// The next frame in the air, 0: none.
 #[no_mangle]
-pub extern "C" fn freetnu_wlsim_rx(p: *mut u8, max: usize) -> usize {
-    let Some(f) = AIR.lock().as_mut().and_then(|a| a.receive()) else { return 0 };
+pub extern "C" fn freetnu_wlsim_rx(p: *mut u8, max: usize, dbm: *mut i32) -> usize {
+    let mut air = AIR.lock();
+    let Some(a) = air.as_mut() else { return 0 };
+    let Some(f) = a.receive() else { return 0 };
     let n = f.len().min(max);
-    unsafe { core::ptr::copy_nonoverlapping(f.as_ptr(), p, n); }
+    let from = a.aps.iter().find(|a| f.len() >= 16 && f[10..16] == a.bssid);
+    unsafe { *dbm = from.map(|a| a.dbm()).unwrap_or(-48); core::ptr::copy_nonoverlapping(f.as_ptr(), p, n); }
     n
 }
 #[no_mangle]
