@@ -82,18 +82,24 @@ pub fn write_byte(b: u8) {
     }
     put(b);
 }
+/// How often in a row there was no room for a character. After fifty
+/// nobody waits any more, until there is room again: the other end of a virtual
+/// machine's line may be open and not read, and every line of text took seconds.
+static STUCK: AtomicU8 = AtomicU8::new(0);
+/// Waits until the port has room. (false: it has none, the character is lost)
+fn room(ready: impl Fn() -> bool) -> bool {
+    let most = if STUCK.load(Ordering::Relaxed) < 50 { 100_000 } else { 1 };
+    for _ in 0..most { if ready() { if STUCK.load(Ordering::Relaxed) != 0 { STUCK.store(0, Ordering::Relaxed); } return true; } }
+    if most > 1 { STUCK.fetch_add(1, Ordering::Relaxed); }
+    false
+}
 fn put(b: u8) {
     let (at, step) = (AT.load(Ordering::Relaxed), STEP.load(Ordering::Relaxed) as u64);
-    let mut guard = 0;
     unsafe {
-        if at == 0 {
-            while inb(COM1 + 5) & 0x20 == 0 && guard < 100_000 { guard += 1; }
-            outb(COM1, b);
-            return;
-        }
+        if at == 0 { if room(|| inb(COM1 + 5) & 0x20 != 0) { outb(COM1, b); } return; }
         let (data, state, bit, busy) = if PL011.load(Ordering::Relaxed) { (at, at + 0x18, 0x20, true) } else { (at, at + 5 * step, 0x20, false) };
         let get = || if step == 4 { mmio_read(state as *const u32) } else { mmio_read(state as *const u8) as u32 };
-        while (get() & bit != 0) == busy && guard < 100_000 { guard += 1; }
+        if !room(|| (get() & bit != 0) != busy) { return; }
         if step == 4 { mmio_write(data as *mut u32, b as u32) } else { mmio_write(data as *mut u8, b) }
     }
 }
