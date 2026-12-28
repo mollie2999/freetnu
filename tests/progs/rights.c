@@ -700,10 +700,240 @@ static void files(void) {
     YES(unlink(D "/m/new2"));
     YES(syscall(SYS_fchmod, f, 0600));
     close(f);
-    // and below, by its own name, it can be changed
+    // and below, not through the overlay, it can be changed: by its own name, by
+    // one it was mounted on, and by a descriptor whose name is another by now
     YES(chmod(D "/low/one", 0600));
+    YES(mount(D "/low/one", D "/one", 0, MS_BIND, 0));
+    YES(chmod(D "/one", 0640));
+    YES(f = open(D "/one", O_RDWR));
+    close(f);
+    YES(umount(D "/one"));
+    YES(f = open(D "/low/one", O_RDWR));
+    YES(rename(D "/low/one", D "/low/one.1"));
+    YES(syscall(SYS_fchmod, f, 0644)); YES(syscall(SYS_fchown, f, 5, 5)); YES(futimens(f, 0));
+    sprintf(b, "/proc/self/fd/%d", f);
+    YES(g = open(b, O_RDWR));
+    close(f); close(g);
+    IS(mode_of(D "/low/one.1") == 0644);
     YES(umount(D "/m"));
     system("rm -rf " D);
+}
+
+// ------------------------------------------------------------ names that lead somewhere else
+
+static int how(int at, const char *path, uint64_t flags, uint64_t resolve) {
+    uint64_t h[3] = { flags, 0, resolve };
+    return syscall(437, at, path, h, sizeof h);
+}
+/// This program, by descriptor or path: 7 it runs as an ordinary user, 8 as root, 9 it does not.
+static int runs_as(int fd, const char *path) {
+    char *v[] = { me, "euid", 0 };
+    int st;
+    pid_t c = fork();
+    if (!c) { syscall(SYS_execveat, fd, path, v, environ, *path ? 0 : AT_EMPTY_PATH); _exit(errno == EACCES ? 9 : 10); }
+    return waitpid(c, &st, 0) == c && WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+}
+static void copy(const char *to, int mode) {
+    static char b[1 << 16];
+    int f = open(me, O_RDONLY), g = open(to, O_CREAT | O_WRONLY | O_TRUNC, 0700), n;
+    while ((n = read(f, b, sizeof b)) > 0) if (write(g, b, n) != n) exit(1);
+    fchmod(g, mode); close(f); close(g);
+}
+/// `name` in `dir` is another file from now on, and the old one is NAME.old.
+static void swapped(const char *dir, const char *name, const char *to) {
+    char a[128], b[128];
+    sprintf(a, "%s/%s", dir, name); sprintf(b, "%s/%s.old", dir, name);
+    YES(rename(a, b)); YES(symlink(to, a));
+}
+#define W D "/w"
+static int confined;
+static void user_names(void) {
+    char b[128], c[128]; struct stat st; struct statfs sf; int d, f, g; void *m;
+    prctl(PR_SET_DUMPABLE, 1);
+    // the flags of a mount count by whatever way one comes to its files
+    YES(d = open(D "/m/d", O_RDONLY | O_DIRECTORY));
+    static const int rules[] = { 1, 2, 4, 8, 16 };
+    for (int i = 0; i < 5; i++) {
+        NO(how(d, "zero", O_RDWR, rules[i]), EACCES);
+        YES(f = how(d, "su", O_RDONLY, rules[i]));
+        IS(runs_as(f, "") == 7);
+        close(f);
+    }
+    NO(openat(d, "zero", O_RDWR), EACCES);
+    IS(runs_as(d, "su") == 7);
+    YES(chdir(D "/m/d"));
+    NO(how(AT_FDCWD, "zero", O_RDWR, 8), EACCES);
+    NO(how(AT_FDCWD, "../d/zero", O_RDWR, 4), EACCES);
+    YES(f = how(AT_FDCWD, "./su", O_RDONLY, 8));
+    IS(runs_as(f, "") == 7);
+    close(f);
+    chdir("/"); close(d);
+    YES(d = open(D "/x/d", O_RDONLY | O_DIRECTORY));
+    YES(f = how(d, "prog", O_RDONLY, 8));
+    NO(mmap(0, 4096, PROT_READ | PROT_EXEC, MAP_PRIVATE, f, 0), EPERM);
+    IS(runs_as(f, "") == 9);
+    close(f); close(d);
+    // also when their names are another file's by now
+    YES(f = open(D "/m/d/zero", O_PATH));
+    swapped(D "/m/d", "zero", W "/other");
+    sprintf(b, "/proc/self/fd/%d", f);
+    NO(open(b, O_RDWR), EACCES);
+    close(f);
+    YES(f = open(D "/m/d/su", O_RDONLY));
+    swapped(D "/m/d", "su", W "/other");
+    sprintf(b, "/proc/self/fd/%d", f);
+    IS(runs_as(f, "") == 7);
+    IS(runs_as(AT_FDCWD, b) == 7);
+    close(f);
+    pid_t p = fork();
+    if (!p) { execl(D "/m/d/su.old", me, "pause", (char *)0); _exit(1); }
+    usleep(300000);
+    sprintf(b, "/proc/%d/exe", p);
+    IS(runs_as(AT_FDCWD, b) == 7);
+    kill(p, SIGKILL); waitpid(p, 0, 0);
+    YES(f = open(D "/x/d/prog", O_RDONLY));
+    YES(m = mmap(0, 4096, PROT_READ, MAP_SHARED, f, 0));
+    swapped(D "/x/d", "prog", W "/other");
+    NO(mmap(0, 4096, PROT_READ | PROT_EXEC, MAP_PRIVATE, f, 0), EPERM);
+    NO(mprotect(m, 4096, PROT_READ | PROT_EXEC), EACCES);
+    IS(!fstatfs(f, &sf) && sf.f_flags & 8);
+    munmap(m, 4096); close(f);
+    YES(f = open(D "/r/f", O_RDONLY));
+    swapped(W "/r", "f", W "/other");
+    NO(fchmod(f, 0600), EROFS);
+    sprintf(b, "/proc/self/fd/%d", f);
+    NO(open(b, O_RDWR), EROFS);
+    close(f);
+    // a working directory is the directory and not its name
+    NO(open(D "/c/pub/f", O_RDONLY), EACCES);
+    YES(mkdir(W "/a", 0755)); put(W "/a/own", "own", 0644);
+    YES(chdir(W "/a"));
+    swapped(W, "a", D "/c/pub");
+    NO(open("f", O_RDONLY), ENOENT);
+    NO(open("sub/g", O_RDONLY), ENOENT);
+    NO(open("./f", O_RDONLY), ENOENT);
+    NO(open("../a/f", O_RDONLY), EACCES);
+    NO(how(AT_FDCWD, "f", O_RDONLY, 4), ENOENT);
+    NO(how(AT_FDCWD, "f", O_RDONLY, 8), ENOENT);
+    NO(open("/proc/self/cwd/f", O_RDONLY), ENOENT);
+    NO(syscall(428, AT_FDCWD, "f", 0), ENOENT);
+    NO(stat("f", &st), ENOENT);
+    NO(access("f", F_OK), ENOENT);
+    NO(reach("s", SOCK_STREAM), ENOENT);
+    NO(unlink("open/x"), ENOENT);
+    NO(rename("open/x", "x"), ENOENT);
+    NO(chdir("sub"), ENOENT);
+    IS(holds("own", "own"));
+    IS(holds("/proc/self/cwd/own", "own"));
+    IS(holds("../a.old/own", "own"));
+    YES(mkdir("new", 0755));
+    YES(stat(W "/a.old/new", &st));
+    YES(f = syscall(428, AT_FDCWD, "new", 0));
+    YES(g = openat(f, "../own", O_RDONLY));
+    close(f); close(g);
+    YES(chdir("new")); YES(chdir(".."));
+    IS(holds("own", "own"));
+    if (!confined) IS(getcwd(c, sizeof c) && !strcmp(c, W "/a.old"));
+    YES(rmdir("new"));
+    // the same for the descriptor of one
+    YES(mkdir(W "/v", 0755)); put(W "/v/own", "own", 0644);
+    YES(d = open(W "/v", O_RDONLY | O_DIRECTORY));
+    swapped(W, "v", D "/c/pub");
+    NO(openat(d, "f", O_RDONLY), ENOENT);
+    NO(openat(d, "sub/g", O_RDONLY), ENOENT);
+    NO(how(d, "f", O_RDONLY, 8), ENOENT);
+    NO(how(d, "f", O_RDONLY, 2), ENOENT);
+    NO(syscall(428, d, "f", 0), ENOENT);
+    sprintf(b, "/proc/self/fd/%d/f", d);
+    NO(open(b, O_RDONLY), ENOENT);
+    sprintf(b, "/proc/self/fd/%d/own", d);
+    IS(holds(b, "own"));
+    YES(f = openat(d, "../v.old/own", O_RDONLY)); close(f);
+    YES(mkdirat(d, "new", 0755));
+    YES(stat(W "/v.old/new", &st));
+    YES(symlinkat("own", d, "link"));
+    YES(renameat(d, "link", d, "link2"));
+    YES(linkat(d, "own", d, "own2", 0));
+    YES(unlinkat(d, "own2", 0));
+    YES(fchmodat(d, "own", 0600, 0));
+    IS(!stat(W "/v.old/own", &st) && (st.st_mode & 0777) == 0600);
+    YES(fchdir(d));
+    IS(holds("link2", "own"));
+    close(d);
+    // one that was removed has nothing in it and gets nothing
+    YES(mkdir(W "/z", 0755)); YES(chdir(W "/z")); YES(rmdir(W "/z"));
+    NO(open("n", O_CREAT | O_WRONLY, 0600), ENOENT);
+    if (!confined) IS(!getcwd(c, sizeof c) && errno == ENOENT);
+    YES(mkdir(W "/z", 0755)); put(W "/z/n", "n", 0644);
+    NO(open("n", O_RDONLY), ENOENT);
+    chdir("/");
+    // a link to nothing is where the new file goes
+    YES(symlink("made", W "/dangling"));
+    YES(f = open(W "/dangling", O_CREAT | O_WRONLY, 0600)); close(f);
+    IS(mode_of(W "/made") == 0600);
+    NO(open(W "/dangling", O_CREAT | O_EXCL | O_WRONLY, 0600), EEXIST);
+    // in a directory for everybody only one's own links are followed
+    YES(symlink(W "/other", D "/t/mine"));
+    IS(holds(D "/t/mine", "other"));
+    NO(open(D "/t/theirs", O_RDONLY), EACCES);
+    NO(open(D "/t/theirs", O_CREAT | O_WRONLY, 0600), EACCES);
+    YES(readlink(D "/t/theirs", b, sizeof b));
+    IS(holds(D "/t/roots", "other"));
+    // the names of the directory itself remove nothing
+    YES(chdir(W "/z")); unlink("n");
+    NO(rmdir("."), EBUSY);
+    chdir("/");
+}
+static void user_names_apart(void) {
+    confined = 1;
+    user_names();
+}
+static void names_in(void (*f)(void)) {
+    system("rm -rf " D);
+    static const char *dirs[] = { "", "/m", "/x", "/w", "/w/r", "/r", "/c", "/c/pub", "/c/pub/sub", "/c/pub/open", "/t" };
+    char b[64];
+    for (int i = 0; i < 11; i++) { sprintf(b, D "%s", dirs[i]); mkdir(b, 0755); }
+    YES(mount("none", D "/m", "tmpfs", MS_NODEV | MS_NOSUID, "mode=755"));
+    YES(mount("none", D "/x", "tmpfs", MS_NODEV | MS_NOEXEC, "mode=755"));
+    YES(mount(W "/r", D "/r", 0, MS_BIND, 0));
+    YES(mount(0, D "/r", 0, MS_REMOUNT | MS_BIND | MS_RDONLY, 0));
+    mkdir(D "/m/d", 0755); mkdir(D "/x/d", 0755);
+    YES(mknod(D "/m/d/zero", S_IFCHR | 0666, 0x105)); chmod(D "/m/d/zero", 0666);
+    copy(D "/m/d/su", 04755); copy(D "/x/d/prog", 0755);
+    put(W "/other", "other", 0644); put(W "/r/f", "f", 0644);
+    put(D "/c/pub/f", "in", 0644); put(D "/c/pub/sub/g", "g", 0644); put(D "/c/pub/open/x", "x", 0666);
+    int s = bound(D "/c/pub/s", SOCK_STREAM);
+    chmod(D "/c/pub/open", 0777); chmod(D "/c", 0700);
+    static const char *own[] = { D "/m/d", D "/x/d", W, W "/r", W "/r/f" };
+    for (int i = 0; i < 5; i++) chown(own[i], 1000, 1000);
+    chmod(D "/t", 01777);
+    symlink(W "/none", D "/t/theirs"); lchown(D "/t/theirs", 1001, 1001);
+    symlink(W "/other", D "/t/roots");
+    as(1000, f);
+    // for the system it is the same: a mount goes where its directory is now
+    YES(chdir(W "/z"));
+    swapped(W, "z", D "/c/pub");
+    if (f == user_names) {
+        struct statfs sf;
+        YES(mount("none", ".", "tmpfs", MS_NODEV, 0));
+        IS(!statfs(D "/c/pub", &sf) && !(sf.f_flags & 4));
+        IS(!statfs(W "/z.old", &sf) && sf.f_flags & 4);
+        YES(umount(W "/z.old"));
+    }
+    chdir("/");
+    // somebody in it keeps a mount busy, whatever its name is
+    YES(chdir(D "/m/d")); YES(rename(D "/m/d", D "/m/e"));
+    NO(umount(D "/m"), EBUSY);
+    chdir("/");
+    close(s);
+    YES(umount(D "/m")); YES(umount(D "/x")); YES(umount(D "/r"));
+    system("rm -rf " D);
+}
+static void names_apart(void) { if (unshare(CLONE_NEWNS)) exit(1); names_in(user_names_apart); }
+static void names(void) {
+    names_in(user_names);
+    // and in a mount namespace, where another walk finds the way
+    as(0, names_apart);
 }
 
 // ------------------------------------------------------------ sizes and lengths
@@ -757,6 +987,40 @@ static void far_on(const char *dir) {
         is(holds(b, "good"), "the disk works");
         unlink(b);
     }
+}
+/// A long vector call must not keep the other processors out of the kernel, and
+/// a deadly signal ends it. `what`: 0 preadv, 1 pwritev, 2 process_vm_readv,
+/// 3 process_vm_writev. Counted, not timed, as a busy host makes everything
+/// slow: how many small calls are done during a long one.
+static void in_turns(int what) {
+    static const char *names[] = { "preadv", "pwritev", "process_vm_readv", "process_vm_writev" };
+    static struct iovec v[1024], w[1024];
+    const long part = what < 2 ? 64 << 10 : 1 << 20;
+    int f = open("/tmp/rights.t", O_CREAT | O_RDWR | O_TRUNC, 0600);
+    char *m = mmap(0, part, 3, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0), *n = mmap(0, part, 3, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    memset(m, 1, part); memset(n, 2, part);
+    if (what == 0) ftruncate(f, 1024 * part);
+    for (int i = 0; i < 1024; i++) { v[i] = (struct iovec){ m, part }; w[i] = (struct iovec){ n, part }; }
+    // odd: in the long call
+    volatile long *seq = mmap(0, 4096, 3, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    pid_t c = fork();
+    if (!c) for (;;) {
+        ++*seq;
+        long r = what == 0 ? preadv(f, v, 1024, 0) : what == 1 ? pwritev(f, v, 1024, 0)
+            : syscall(what == 2 ? SYS_process_vm_readv : SYS_process_vm_writev, getpid(), v, 1024L, w, 1024L, 0L);
+        if (r != 1024 * part) _exit(3);
+        ++*seq;
+    }
+    while (!*seq) usleep(1000);
+    long during = 0, t = ms();
+    while (*seq < 8 && ms() - t < 30000) { long q = *seq; fcntl(f, F_GETFL); during += q & 1 && *seq == q; }
+    long calls = (*seq + 1) / 2;
+    IS(waitpid(c, 0, WNOHANG) == 0);
+    kill(c, SIGKILL); waitpid(c, 0, 0);
+    printf("  %s: %ld small calls during %ld long ones\n", names[what], during, calls);
+    is(calls > 0 && during > 20 * calls, "the others get their turn");
+    munmap(m, part); munmap(n, part); munmap((void *)seq, 4096);
+    close(f); unlink("/tmp/rights.t");
 }
 static void sizes(void) {
     char *m, *big; unsigned char v[16]; int p[2], s[2], f; long t, r;
@@ -856,16 +1120,18 @@ static void sizes(void) {
     close(f); close(p[0]); close(p[1]);
     free(many);
     far_on("/mnt/p"); far_on("/tmp");
+    for (int i = 0; i < 4; i++) in_turns(i);
 }
 
 static const struct { const char *name; void (*f)(void); } SECTIONS[] = {
     { "descriptors", descriptors }, { "mappings", mappings }, { "paths", paths },
-    { "files", files }, { "sizes", sizes },
+    { "files", files }, { "names", names }, { "sizes", sizes },
 };
 
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "nothing")) return 0;
     if (argc == 2 && !strcmp(argv[1], "pause")) { sleep(30); return 0; }
+    if (argc == 2 && !strcmp(argv[1], "euid")) return geteuid() ? 7 : 8;
     if (readlink("/proc/self/exe", me, sizeof me - 1) < 0) return 1;
     signal(SIGPIPE, SIG_IGN);
     for (unsigned i = 0; i < sizeof SECTIONS / sizeof *SECTIONS; i++) {
