@@ -3,7 +3,7 @@ use super::image::{self, Part};
 use super::vfs::{self, Kind};
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 fn octal(f: &[u8]) -> u64 {
     let mut v = 0u64;
@@ -120,18 +120,31 @@ pub enum Unpacked {
 /// A gzip file may be a row of members (pigz, FreeTNU's own gzip): they unpack
 /// to one image. Is there an index among them (tools/pgzip.py), then only that
 /// is unpacked here, and fs::image reads the rest when it is needed.
-pub fn gunzip(gz: &[u8]) -> Result<Unpacked, &'static str> {
-    if member(gz).is_none() { return Err("not a gzip file"); }
+///
+/// Each member has the sum of what is in it. What the firmware has read badly is
+/// read again from the stick by our own drivers (fs::medium).
+pub fn gunzip(gz: &'static [u8]) -> Result<Unpacked, String> {
     // members that say how long they are give the size without unpacking; else
     // the trailer has it, if this is a single member
-    let known = walk(gz);
+    let plain = matches!(member(gz), Some((_, None, _)));
+    let mut known = walk(gz.len(), &mut |at, b| { b.copy_from_slice(&gz[at..at + b.len()]); true });
+    if known.is_none() && !plain {
+        crate::klog!("\x1b[33minitramfs: the image is damaged in memory: looking for it on the stick or disc\x1b[0m");
+        known = walk(gz.len(), &mut |at, b| super::medium::read(at as u64, b));
+        if known.is_none() { return Err(match super::medium::name() { Some(on) => alloc::format!("corrupt gzip data, and {} has the same", on), None => String::from("corrupt gzip data, and the stick was not found again") }); }
+    }
     if let Some((parts, size, index, n)) = known {
         if !index.is_empty() {
-            let (a, n) = together(gz, &index, n)?;
+            let (a, n) = together(gz, index, n)?;
             return Ok(Unpacked::Packed(parts, size, (a, n, pages(n))));
         }
-        if parts.len() > 1 { let (a, n) = together(gz, &parts, size)?; return Ok(Unpacked::Whole(a, n)); }
+        if parts.len() > 1 { let (a, n) = together(gz, parts, size)?; return Ok(Unpacked::Whole(a, n)); }
     }
+    if !plain { return Err(String::from("not a gzip file")); }
+    alone(gz).map_err(String::from)
+}
+/// A single member, or several that do not say how long they are.
+fn alone(gz: &[u8]) -> Result<Unpacked, &'static str> {
     let mut size = u32::from_le_bytes(gz[gz.len() - 4..].try_into().unwrap()) as u64;
     for pass in 0..2 {
         let pages = pages(size);
@@ -168,15 +181,25 @@ fn member(d: &[u8]) -> Option<(usize, Option<usize>, bool)> {
     Some((p, all, index))
 }
 
-/// The members of the contents and of the index, each with their length.
-fn walk(gz: &[u8]) -> Option<(Vec<Part>, u64, Vec<Part>, u64)> {
+/// The members of the contents and of the index, each with their length. The
+/// file is `size` bytes long and read with `get`: a little for each member.
+fn walk(size: usize, get: &mut dyn FnMut(usize, &mut [u8]) -> bool) -> Option<(Vec<Part>, u64, Vec<Part>, u64)> {
+    // the end of one member (sum, length) and the beginning of the next
+    const END: usize = 8;
+    let mut b = [0u8; END + 512];
     let (mut at, mut sum, mut lists) = (0, [0usize; 2], [Vec::new(), Vec::new()]);
-    while at < gz.len() && gz[at] != 0 {
-        let (head, n, index) = member(&gz[at..])?;
-        let n = n.filter(|n| *n >= head + 8)?;
-        let len = u32::from_le_bytes(gz.get(at + n - 4..at + n)?.try_into().ok()?) as usize;
-        let k = index as usize;
-        lists[k].push(Part { data: at + head, end: at + n - 8, to: sum[k], len });
+    if !get(0, &mut b[END..END + size.min(512)]) { return None; }
+    while at < size && b[END] != 0 {
+        let (head, n, index) = member(&b[END..END + (size - at).min(512)])?;
+        let n = n.filter(|n| *n >= head + 8 && *n <= size - at)?;
+        let (from, k) = (at + n - END, index as usize);
+        b.fill(0);
+        if !get(from, &mut b[..(size - from).min(END + 512)]) { return None; }
+        let word = |i: usize| u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
+        let (crc, len) = (word(0), word(4) as usize);
+        // (no deflate packs more than 1032 to 1)
+        if len > n * 1032 { return None; }
+        lists[k].push(Part { data: at + head, end: from, to: sum[k], len, crc });
         sum[k] += len;
         at += n;
     }
@@ -185,14 +208,12 @@ fn walk(gz: &[u8]) -> Option<(Vec<Part>, u64, Vec<Part>, u64)> {
 }
 
 /// What the processors share while they unpack the members side by side.
-struct Shared { gz: *const u8, out: *mut u8, parts: *const Part, states: *mut miniz_oxide::inflate::core::DecompressorOxide }
+struct Shared { gz: *const u8, out: *mut u8, parts: *const Part, states: *mut miniz_oxide::inflate::core::DecompressorOxide, bad: *const AtomicBool }
 static SHARED: AtomicU64 = AtomicU64::new(0);
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 static PARTS: AtomicUsize = AtomicUsize::new(0);
-static BAD: AtomicUsize = AtomicUsize::new(0);
 
 fn unpack_parts(cpu: usize) {
-    use miniz_oxide::inflate::core::{decompress, inflate_flags::*};
     loop {
         let i = NEXT.fetch_add(1, Ordering::SeqCst);
         if i >= PARTS.load(Ordering::SeqCst) { return; }
@@ -200,24 +221,29 @@ fn unpack_parts(cpu: usize) {
         let s = unsafe { &*(SHARED.load(Ordering::SeqCst) as *const Shared) };
         let (p, st) = unsafe { (&*s.parts.add(i), &mut *s.states.add(cpu)) };
         let (from, to) = unsafe { (core::slice::from_raw_parts(s.gz.add(p.data), p.end - p.data), core::slice::from_raw_parts_mut(s.out.add(p.to), p.len)) };
-        st.init();
-        let (r, _, n) = decompress(st, from, to, 0, TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF);
-        if r != miniz_oxide::inflate::TINFLStatus::Done || n != p.len { BAD.fetch_add(1, Ordering::SeqCst); }
+        if !p.unpack(from, to, st) { unsafe { (*s.bad.add(i)).store(true, Ordering::SeqCst); } }
     }
 }
 
-fn together(gz: &[u8], parts: &[Part], size: u64) -> Result<(u64, u64), &'static str> {
+fn together(gz: &'static [u8], mut parts: Vec<Part>, size: u64) -> Result<(u64, u64), String> {
     let pages = pages(size);
-    let base = crate::mm::paging::vmap_alloc(pages).ok_or("not enough memory to unpack the root image")?;
+    let base = crate::mm::paging::vmap_alloc(pages).ok_or_else(|| String::from("not enough memory to unpack the root image"))?;
     let mut states: Vec<_> = (0..crate::arch::smp::MAX_CPUS).map(|_| miniz_oxide::inflate::core::DecompressorOxide::new()).collect();
-    let shared = Shared { gz: gz.as_ptr(), out: base as *mut u8, parts: parts.as_ptr(), states: states.as_mut_ptr() };
+    let bad: Vec<AtomicBool> = parts.iter().map(|_| AtomicBool::new(false)).collect();
+    let shared = Shared { gz: gz.as_ptr(), out: base as *mut u8, parts: parts.as_ptr(), states: states.as_mut_ptr(), bad: bad.as_ptr() };
     SHARED.store(&shared as *const Shared as u64, Ordering::SeqCst);
-    BAD.store(0, Ordering::SeqCst);
     NEXT.store(0, Ordering::SeqCst);
     PARTS.store(parts.len(), Ordering::SeqCst);
     crate::arch::smp::everybody(unpack_parts);
     PARTS.store(0, Ordering::SeqCst);
-    if BAD.load(Ordering::SeqCst) != 0 { crate::mm::paging::vmap_free(base, pages); return Err("corrupt gzip data"); }
+    let (all, wrong) = (parts.len(), bad.iter().filter(|b| b.load(Ordering::SeqCst)).count());
+    for (i, p) in parts.iter_mut().enumerate().filter(|(i, _)| bad[*i].load(Ordering::SeqCst)) {
+        let to = unsafe { core::slice::from_raw_parts_mut((base as *mut u8).add(p.to), p.len) };
+        if let Err(e) = p.mend(i, gz, to, &mut states[0]) {
+            crate::mm::paging::vmap_free(base, pages);
+            return Err(alloc::format!("corrupt gzip data in {} of {} parts: {}", wrong, all, e));
+        }
+    }
     Ok((base, size))
 }
 

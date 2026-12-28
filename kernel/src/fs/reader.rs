@@ -104,26 +104,30 @@ impl DiskFs for ReadOnly {
 
 /// CRC-32C as both formats use it.
 pub fn crc32c(data: &[u8]) -> u32 { !crc32c_on(!0, data) }
+/// The sum in gzip files.
+pub fn crc32(data: &[u8]) -> u32 { static T: [[u32; 256]; 8] = crc_table(0xEDB8_8320); !crc_on(&T, !0, data) }
 
-pub fn crc32c_on(mut c: u32, data: &[u8]) -> u32 {
-    const fn table() -> [[u32; 256]; 8] {
-        let mut t = [[0u32; 256]; 8];
-        let mut i = 0;
-        while i < 256 {
-            let (mut c, mut k) = (i as u32, 0);
-            while k < 8 { c = if c & 1 != 0 { c >> 1 ^ 0x82F6_3B78 } else { c >> 1 }; k += 1; }
-            t[0][i] = c;
-            i += 1;
-        }
-        let mut n = 1;
-        while n < 8 {
-            let mut i = 0;
-            while i < 256 { let c = t[n - 1][i]; t[n][i] = c >> 8 ^ t[0][(c & 0xff) as usize]; i += 1; }
-            n += 1;
-        }
-        t
+const fn crc_table(poly: u32) -> [[u32; 256]; 8] {
+    let mut t = [[0u32; 256]; 8];
+    let mut i = 0;
+    while i < 256 {
+        let (mut c, mut k) = (i as u32, 0);
+        while k < 8 { c = if c & 1 != 0 { c >> 1 ^ poly } else { c >> 1 }; k += 1; }
+        t[0][i] = c;
+        i += 1;
     }
-    static T: [[u32; 256]; 8] = table();
+    let mut n = 1;
+    while n < 8 {
+        let mut i = 0;
+        while i < 256 { let c = t[n - 1][i]; t[n][i] = c >> 8 ^ t[0][(c & 0xff) as usize]; i += 1; }
+        n += 1;
+    }
+    t
+}
+pub fn crc32c_on(c: u32, data: &[u8]) -> u32 { static T: [[u32; 256]; 8] = crc_table(0x82F6_3B78); crc_on(&T, c, data) }
+
+#[allow(non_snake_case)]
+fn crc_on(T: &[[u32; 256]; 8], mut c: u32, data: &[u8]) -> u32 {
     let mut w = data.chunks_exact(8);
     for b in &mut w {
         let a = c ^ u32::from_le_bytes([b[0], b[1], b[2], b[3]]);

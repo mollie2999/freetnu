@@ -212,6 +212,7 @@ fn wait_read() -> bool { for _ in 0..100_000 { if unsafe { inb(0x64) } & 1 != 0 
 /// time that a program can look: /proc/driver/escape.
 static ESCAPE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 fn escape() { ESCAPE.store(crate::arch::pit::uptime_ms() + 1, Ordering::Relaxed); }
+pub fn escape_seen() -> bool { ESCAPE.load(Ordering::Relaxed) != 0 }
 pub fn escaped() -> alloc::string::String { match ESCAPE.load(Ordering::Relaxed) { 0 => alloc::string::String::new(), t => alloc::format!("{}\n", t - 1) } }
 
 pub fn init() -> bool {

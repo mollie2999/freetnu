@@ -71,7 +71,14 @@ const INFO: &str = "\x1b[1;36m INFO \x1b[0m";
 
 /// How far the start is, for the line below the picture (option `splash`).
 fn far(percent: usize) { let _ = fs::write("/proc/sys/kernel/splash", format!("{}", percent).as_bytes()); }
-fn status(tag: &str, msg: &str) { println!("[{}] {}", tag, msg); }
+/// (behind the picture nobody sees the console: whoever asks for the messages of the kernel gets these too)
+fn status(tag: &str, msg: &str) {
+    println!("[{}] {}", tag, msg);
+    use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
+    static BEHIND: AtomicU8 = AtomicU8::new(2);
+    if BEHIND.load(Relaxed) == 2 { BEHIND.store(fs::read_to_string("/proc/cmdline").is_ok_and(|c| c.split_whitespace().any(|w| w == "splash")) as u8, Relaxed); }
+    if BEHIND.load(Relaxed) == 1 { let _ = fs::write("/dev/kmsg", format!("bootd: {}\n", msg).as_bytes()); }
+}
 
 /// Why a service failed, as far as the last line of its log tells.
 fn last_words(u: &Unit) -> String {

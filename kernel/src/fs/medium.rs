@@ -1,0 +1,101 @@
+//! The stick or disc this system was started from, read once more.
+//!
+//! The boot loader reads the root image with the drivers of the firmware, and
+//! there are computers on which what arrives in memory is not what is on the
+//! stick: every stick is "damaged" there, however often it is written. Our own
+//! drivers run by the time the image is unpacked. So whoever finds a part of it
+//! damaged (its sum is wrong) looks for the stick, takes the part from there,
+//! and says what was different: that tells a bad stick from a bad reading.
+use super::volume::{self, Pieces};
+use crate::drivers::block;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use spin::Mutex;
+
+struct Found { dev: usize, on: String, at: Pieces }
+/// The path of the file the boot loader read, and where it put it.
+static WHAT: Mutex<Option<(String, &'static [u8])>> = Mutex::new(None);
+static FOUND: Mutex<Option<Found>> = Mutex::new(None);
+/// Devices looked at in vain.
+static SEEN: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+/// The system has started: nobody waits for a stick any more.
+static UP: AtomicBool = AtomicBool::new(false);
+/// Parts that came from the stick, and what was wrong with the first.
+static MENDED: AtomicUsize = AtomicUsize::new(0);
+static FIRST: Mutex<String> = Mutex::new(String::new());
+
+pub fn set(path: &str, raw: &'static [u8]) { *WHAT.lock() = Some((String::from(path), raw)); }
+pub fn up() { UP.store(true, Ordering::Relaxed); }
+
+fn look() -> Option<Found> {
+    let (path, raw) = WHAT.lock().as_ref().map(|w| (w.0.clone(), w.1))?;
+    let all: Vec<usize> = { let b = block::BLKS.lock(); (0..b.len()).filter(|i| b[*i].count != 0).collect() };
+    for dev in all {
+        if SEEN.lock().contains(&dev) { continue; }
+        if let Some((on, at)) = volume::find_file(dev, &path, raw.len() as u64) {
+            // it is the same file if it says the same in most places
+            let same = (0..16).filter(|i| {
+                let off = (raw.len() as u64 - 64) / 16 * i;
+                let mut b = [0u8; 64];
+                volume::read_pieces(dev, &at, off, &mut b) && b[..] == raw[off as usize..off as usize + 64]
+            }).count();
+            if same >= 8 { return Some(Found { dev, on, at }); }
+            crate::klog!("initramfs: {} is another image ({} of 16 samples are the same)", on, same);
+        }
+        SEEN.lock().push(dev);
+    }
+    None
+}
+
+/// Where the image was found: "sda" or "sda1 (astraOS.iso)".
+pub fn name() -> Option<String> {
+    if let Some(f) = FOUND.lock().as_ref() { return Some(f.on.clone()); }
+    let f = if UP.load(Ordering::Relaxed) { look() } else { crate::drivers::xhci::wait_for(look) }?;
+    let n = f.on.clone();
+    crate::klog!("initramfs: the image is on {}: what is damaged is read again from there", n);
+    *FOUND.lock() = Some(f);
+    Some(n)
+}
+
+/// Read the file on the stick.
+pub fn read(off: u64, buf: &mut [u8]) -> bool {
+    if name().is_none() { return false; }
+    let (dev, at) = match FOUND.lock().as_ref() { Some(f) => (f.dev, f.at.clone()), None => return false };
+    volume::read_pieces(dev, &at, off, buf)
+}
+
+/// `raw[from..to]` as it is on the stick; Err: why there is nothing better
+/// than what is in memory.
+pub fn again(raw: &[u8], from: usize, to: usize) -> Result<Vec<u8>, String> {
+    let mut b = Vec::new();
+    if b.try_reserve_exact(to - from).is_err() { return Err(String::from("no memory to read it again")); }
+    b.resize(to - from, 0);
+    let Some(on) = name() else { return Err(String::from("the stick was not found again")) };
+    if !read(from as u64, &mut b) { return Err(format!("{} cannot be read there", on)); }
+    let old = &raw[from..to];
+    let n = old.iter().zip(&b).filter(|(x, y)| x != y).count();
+    if n == 0 { return Err(format!("the same is on {} itself", on)); }
+    let i = old.iter().zip(&b).position(|(x, y)| x != y).unwrap_or(0);
+    let k = (i + 8).min(b.len());
+    let at = (old.as_ptr() as u64 + i as u64).wrapping_sub(crate::mm::hhdm());
+    let what = format!("{} of {} bytes were wrong from {:#x} on (byte {:#x} of the image): {:02x?} instead of {:02x?}", n, b.len(), at, from + i, &old[i..k], &b[i..k]);
+    if MENDED.fetch_add(1, Ordering::Relaxed) == 0 { *FIRST.lock() = what.clone(); }
+    crate::klog!("\x1b[33minitramfs: the firmware read {} badly: {}\x1b[0m", on, what);
+    Ok(b)
+}
+
+/// For /proc/bootimage.
+pub fn status() -> String {
+    match MENDED.load(Ordering::Relaxed) { 0 => String::new(), n => format!("read again {}\nfirst {}\n", n, FIRST.lock()) }
+}
+
+/// For tests (boot option hurtimage=N): spoil N places of the image, as such a firmware does.
+pub fn hurt(raw: &'static [u8]) {
+    let Some(n) = crate::cmdline_arg("hurtimage") else { return };
+    let mut places: Vec<usize> = Vec::new();
+    if n == "head" { places.extend([0, raw.len() / 3]); } else { let n = n.parse::<usize>().unwrap_or(0); places.extend((0..n).map(|i| raw.len() / (n + 1) * (i + 1))); places.push(raw.len() - 6_000); }
+    for p in &places { for i in 0..512.min(raw.len() - p) { unsafe { core::ptr::write_volatile(raw.as_ptr().add(p + i) as *mut u8, 0x5a); } } }
+    crate::klog!("initramfs: TEST: spoiled at {:x?}", places);
+}

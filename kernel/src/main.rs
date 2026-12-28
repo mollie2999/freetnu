@@ -409,10 +409,14 @@ extern "C" fn kmain() -> ! {
             if i == 0 { crate::fs::persist::BOOT_FILES.lock()[1] = (f.address as u64, f.size); }
             if root_loaded { found_initrd = true; continue; }
             let raw: &'static [u8] = unsafe { core::slice::from_raw_parts(f.address, f.size as usize) };
+            if i == 0 { fs::medium::set(limine::cstr(f.path), raw); fs::medium::hurt(raw); }
             let mut data = raw;
             let mut bodies = if i == 0 { Bodies::Lazy } else { Bodies::Copy };
             let mut index = None;
-            if data.len() > 2 && data[0] == 0x1f && data[1] == 0x8b {
+            // (neither gzip nor tar: its beginning was read badly, perhaps)
+            let packed = |d: &[u8]| d[0] == 0x1f && d[1] == 0x8b;
+            let mut first = [0u8; 2];
+            if data.len() > 512 && (packed(data) || &data[257..262] != b"ustar" && fs::medium::read(0, &mut first) && packed(&first)) {
                 let t0 = crate::arch::pit::uptime_us();
                 match fs::initrd::gunzip(data) {
                     Ok(Unpacked::Whole(a, n)) => {
@@ -453,7 +457,7 @@ extern "C" fn kmain() -> ! {
     let init = cmdline_arg("init").unwrap_or("/sbin/bootd");
     klog!("Run {} as init process", init);
     match proc::spawn_init(init, &[init]) {
-        Ok(pid) => { klog!("init: started PID {}", pid); laststop::test(); kthread::init(); drivers::block::start(); time::refine(); laststop::start(); }
+        Ok(pid) => { klog!("init: started PID {}", pid); laststop::test(); fs::medium::up(); kthread::init(); drivers::block::start(); time::refine(); laststop::start(); }
         Err(e) => {
             // (also with a quiet boot: this must not end in silence)
             let cannot = drivers::bsod::cannot;
@@ -461,7 +465,8 @@ extern "C" fn kmain() -> ! {
             if let Some(e) = why {
                 let (tf, _) = mm::pmm::stats();
                 let why = alloc::format!("the live system cannot start: {} ({} MiB of memory; the desktop edition needs 4 GB, installed 2)", e, tf / 256);
-                if e.contains("memory") { cannot("This computer has too little memory to start the system from here.", "4 GB are needed. Once it is installed, 2 GB are enough.", why); }
+                if e.starts_with("not enough memory") { cannot("This computer has too little memory to start the system from here.", "4 GB are needed. Once it is installed, 2 GB are enough.", why); }
+                if why.contains("not found again") || why.contains("cannot be read") { cannot("The system could not be read from this stick or disc.", "Try another USB port of the computer, then write the stick again.", why); }
                 cannot("The system on this stick or disc is damaged.", "Write it again, or use another stick.", why);
             }
             cannot("The system on this computer is damaged and cannot start.", "Start from the installation stick to repair it.", alloc::format!("no working init found (error {}): try the boot option init=", e));
