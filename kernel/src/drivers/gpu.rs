@@ -229,6 +229,9 @@ fn load_display_driver() -> Result<(), i64> {
     })
 }
 
+/// Driver images that have to do with displays.
+pub fn is_image(name: &str) -> bool { name.starts_with("nvidia") || ["drm", "bochs", "virtio_gpu", "amdgpu", "radeon", "nouveau", "i915", "xe"].contains(&name) }
+
 /// The driver failed while it started: the display controllers are kept from
 /// interrupting and from reaching memory, and nobody drives them. `nvidia`:
 /// it was NVIDIA's driver, the display of another GPU goes on.

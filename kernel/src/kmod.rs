@@ -666,7 +666,8 @@ pub fn give_up(what: &str, rip: u64) -> bool {
     let failed = at.map_or(false, |i| images[i].state != State::Live);
     if !start && !failed { return false; }
     let place = at.map(|i| format!("{}+{:#x}", images[i].name, rip - images[i].base)).unwrap_or_else(|| format!("{:#x}", rip));
-    let wlan = images.last().map_or(false, |i| crate::drivers::wlan::FROM_LINUX.contains(&i.name.as_str()));
+    // (a network card's driver that fails takes no display down)
+    let screen = images.last().map_or(false, |i| crate::drivers::gpu::is_image(&i.name));
     let nvidia = images.last().map_or(false, |i| i.name.starts_with("nvidia"));
     let whose = images.last().filter(|_| start).map(|i| (i.name.clone(), i.base, i.base + i.pages * PAGE));
     if start { if let Some(i) = images.last_mut() { i.state = State::Failed(-5); } }
@@ -678,7 +679,7 @@ pub fn give_up(what: &str, rip: u64) -> bool {
         // (first: what it still has to do would find its card with somebody else)
         extern "C" { fn freetnu_config_forget(lo: u64, hi: u64); }
         unsafe { freetnu_config_forget(lo, hi); }
-        if wlan { crate::drivers::wlan::give_up(&name); } else { crate::drivers::gpu::give_up(nvidia); }
+        if screen { crate::drivers::gpu::give_up(nvidia); } else { crate::drivers::wlan::give_up(&name); }
     }
     true
 }
