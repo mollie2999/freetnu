@@ -150,8 +150,50 @@ static void words(void) {
     pid_t c = AFTER(30, semctl(sem, 0, IPC_RMID)); OK(semop(sem, &dn, 1) == -1 && errno == EIDRM, "%d", errno); waitpid(c, 0, 0);
 }
 
+/* A signal, or the end, for a program that computes on another processor: it
+ * does not wait for a clock tick there. */
+static volatile ns_t *came;
+static void on_usr1(int s) { (void)s; *came = now(); }
+static int less(const void *a, const void *b) { ns_t x = *(ns_t *)a, y = *(ns_t *)b; return (x > y) - (x < y); }
+static void *waits(void *a) { sigset_t s; sigemptyset(&s); sigaddset(&s, SIGUSR2); struct timespec q = ts(2000 * MS); *(int *)a = sigtimedwait(&s, 0, &q); return 0; }
+static void signals(void) {
+    came = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    int many = sysconf(_SC_NPROCESSORS_ONLN) > 1;
+    ns_t l[41];
+    signal(SIGUSR1, on_usr1);
+    sigset_t s, o; sigemptyset(&s); sigaddset(&s, SIGUSR1); sigprocmask(SIG_UNBLOCK, &s, 0);
+    pid_t c = fork(); if (!c) for (;;) ;
+    usleep(20000);
+    for (int i = 0; i < 41; i++) {
+        *came = 0;
+        ns_t t = now(); kill(c, SIGUSR1);
+        for (int k = 0; k < 500 && !*came; k++) usleep(1000);
+        l[i] = *came ? *came - t : 500 * MS;
+        usleep(700 + i * 90);
+    }
+    qsort(l, 41, sizeof *l, less);
+    printf("a signal for a program that computes: p50 %.0f us, max %.0f us\n", l[20] / 1e3, l[40] / 1e3);
+    OK(!many || l[20] < MS / 2, "a signal comes after %lld ns", l[20]);
+    kill(c, SIGKILL); waitpid(c, 0, 0);
+    for (int i = 0; i < 21; i++) {
+        c = fork(); if (!c) for (;;) ;
+        usleep(5000 + i * 90);
+        ns_t t = now(); kill(c, SIGKILL); waitpid(c, 0, 0); l[i] = now() - t;
+    }
+    qsort(l, 21, sizeof *l, less);
+    printf("the end of a program that computes: p50 %.0f us, max %.0f us\n", l[10] / 1e3, l[20] / 1e3);
+    OK(!many || l[10] < 2 * MS, "gone after %lld ns", l[10]);
+    /* a signal that every thread has blocked is for the one that waits for it */
+    sigemptyset(&s); sigaddset(&s, SIGUSR2); sigprocmask(SIG_BLOCK, &s, &o);
+    int got = 0; pthread_t th; pthread_create(&th, 0, waits, &got);
+    usleep(20000);
+    ns_t t = now(); kill(getpid(), SIGUSR2); pthread_join(th, 0); t = now() - t;
+    OK(got == SIGUSR2 && t < 300 * MS, "sigtimedwait in a thread: %d after %lld ns", got, t);
+    sigprocmask(SIG_SETMASK, &o, 0);
+}
+
 int main(int n, char **v) {
     setvbuf(stdout, 0, _IOLBF, 0);
-    sleeps(); slack(); timers(); words(); if (!getuid()) clocks();
+    sleeps(); slack(); timers(); words(); signals(); if (!getuid()) clocks();
     puts(bad ? "TIMES-BAD" : "TIMES-OK"); return bad != 0;
 }

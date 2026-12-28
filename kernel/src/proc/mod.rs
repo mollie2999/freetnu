@@ -525,6 +525,13 @@ fn exit_signals(procs: &mut BTreeMap<u32, Process>, mut todo: Vec<(u32, signal::
     }
 }
 
+/// There is news for `p` (a signal, its end): if it computes on another
+/// processor, that one looks now and not at its next tick.
+pub fn nudge(p: &Process) {
+    let on = p.on_cpu as usize;
+    if on != 0 && on - 1 != crate::arch::smp::id() { crate::arch::smp::call(on - 1); }
+}
+
 /// The end of one task; signals to send for it go to `todo`.
 fn exit_one(procs: &mut BTreeMap<u32, Process>, pid: u32, status: i32, todo: &mut Vec<(u32, signal::Info)>) {
     let Some(p) = procs.get_mut(&pid) else { return };
@@ -540,6 +547,7 @@ fn exit_one(procs: &mut BTreeMap<u32, Process>, pid: u32, status: i32, todo: &mu
     }
     if p.kill.take().is_some() { KILLS.fetch_sub(1, Ordering::Relaxed); }
     p.state = State::Zombie(status);
+    nudge(p);
     if p.uring.waiting() { crate::syscall::uring::leave(p, true); }
     // whoever waits for it, or for a file it had
     event();

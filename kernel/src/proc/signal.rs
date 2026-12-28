@@ -164,15 +164,17 @@ pub fn action_ignores(sig: u32, handler: u64) -> bool { handler == SIG_IGN || ha
 pub fn send_locked(procs: &mut BTreeMap<u32, Process>, pid: u32, sig: u32) -> bool { send_info(procs, pid, Info::new(sig, SI_KERNEL)) }
 
 /// The thread that takes a signal sent to its process: the first one that has
-/// not blocked it, else the first one that lives.
+/// not blocked it or waits for it, else the first one that lives.
 pub fn receiver(procs: &BTreeMap<u32, Process>, tgid: u32, sig: u32) -> u32 {
     let bit = 1u64 << (sig.max(1) - 1);
     let lives = |q: &&Process| !matches!(q.state, super::State::Zombie(_)) && q.done.is_none();
-    if procs.get(&tgid).as_ref().is_some_and(|q| lives(q) && q.sig.mask & bit == 0) { return tgid; }
+    // (sigwait takes one that is blocked)
+    let takes = |q: &Process| q.sig.mask & bit == 0 || matches!(q.state, super::State::Blocked(super::Block::Signal(set, _)) if set & bit != 0);
+    if procs.get(&tgid).as_ref().is_some_and(|q| lives(q) && takes(q)) { return tgid; }
     // (threads have higher numbers than the first one, unless they wrapped)
     let mut any = None;
     for q in procs.values().filter(|q| q.tgid == tgid).filter(lives) {
-        if q.sig.mask & bit == 0 { return q.pid; }
+        if takes(q) { return q.pid; }
         any = any.or(Some(q.pid));
     }
     if procs.get(&tgid).as_ref().is_some_and(lives) { tgid } else { any.unwrap_or(tgid) }
@@ -193,7 +195,7 @@ fn tell_parent(procs: &mut BTreeMap<u32, Process>, tgid: u32, status: i32) {
 
 /// Job control: every thread of the process stops, wherever it is.
 fn stop_group(procs: &mut BTreeMap<u32, Process>, tgid: u32, sig: u32) {
-    for p in procs.values_mut() { if p.tgid == tgid && p.trace.is_none() && !matches!(p.state, super::State::Zombie(_)) { p.stop = sig as u8; } }
+    for p in procs.values_mut() { if p.tgid == tgid && p.trace.is_none() && !matches!(p.state, super::State::Zombie(_)) { p.stop = sig as u8; super::nudge(p); } }
     if crate::ptrace::any() {
         let traced: Vec<u32> = procs.values().filter(|p| p.tgid == tgid && p.trace.is_some() && !matches!(p.state, super::State::Zombie(_))).map(|p| p.pid).collect();
         for t in traced { crate::ptrace::group_stop(procs, t, sig); }
@@ -256,8 +258,10 @@ pub fn send_info(procs: &mut BTreeMap<u32, Process>, pid: u32, info: Info) -> bo
     let bit = 1u64 << (sig - 1);
     // an ordinary signal is pending once, with what was said first
     if (p.sig.pending & bit == 0 || sig >= 32) && p.sig.queue.len() < QUEUE_MAX { p.sig.queue.push(info); }
+    let new = p.sig.pending & bit == 0;
     p.sig.pending |= bit;
     super::mark(p.pid);
+    if new && !blocked { super::nudge(p); }
     crate::fs::anonfd::signal_sent(tgid, sig);
     true
 }
