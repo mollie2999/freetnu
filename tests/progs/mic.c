@@ -92,11 +92,14 @@ int main(int argc, char **argv)
 	if (r) goto end;
 	a = now(); r = record(fd, 48000); double took = now() - a;
 	snprintf(t, sizeof t, "(%d frames in %.3f s)", r, took); check("one second of sound takes a second", r == 48000 && took > 0.95 && took < 1.1, t);
-	judge("first recording", 24000, 48000);
-	if (quick) goto end;
+	if (quick) { judge("first recording", 24000, 48000); goto end; }
 
-	int one = 1, zero = 0;
-	r = ioctl(fd, SNDRV_PCM_IOCTL_PAUSE, one); usleep(300000); r |= ioctl(fd, SNDRV_PCM_IOCTL_PAUSE, zero);
+	/* (paused at once: what judge() works out can take longer than the buffer lasts) */
+	int one = 1, zero = 0, e;
+	r = ioctl(fd, SNDRV_PCM_IOCTL_PAUSE, one); e = r ? errno : 0;
+	judge("first recording", 24000, 48000); usleep(300000);
+	if (ioctl(fd, SNDRV_PCM_IOCTL_PAUSE, zero)) { r = -1; if (!e) e = errno; }
+	if (r) printf("     (pause: %s)\n", strerror(e));
 	a = now(); int q = record(fd, 24000); took = now() - a;
 	snprintf(t, sizeof t, "(%d, %d frames in %.3f s)", r, q, took); check("pause and resume", !r && q == 24000 && took > 0.35, t);
 	judge("after the pause", 9600, 24000);
