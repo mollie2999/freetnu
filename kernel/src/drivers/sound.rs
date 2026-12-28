@@ -577,6 +577,9 @@ fn avail(p: &Pcm) -> u64 {
     // more than a buffer behind: an underrun the stop threshold let run on
     if a > p.buffer && p.boundary - a < p.buffer { 0 } else { a }
 }
+/// More waits unread than the buffer holds: an overrun, or a program that has
+/// set its own pointer somewhere.
+fn overrun(p: &Pcm) -> bool { p.c == 1 && avail(p) > p.buffer }
 /// frames queued for the hardware
 fn queued(p: &Pcm) -> u64 { if p.c == 1 { avail(p) } else { p.buffer.saturating_sub(avail(p)) } }
 
@@ -630,6 +633,13 @@ pub fn free() {
     unsafe { HDA.force_unlock(); PCM.force_unlock(); CAP.force_unlock(); REPORT.force_unlock(); }
 }
 
+/// After the failure of a program (guard.rs).
+pub fn let_go() {
+    use crate::guard::unlock;
+    unlock(&HDA); unlock(&PCM); unlock(&CAP); unlock(&TIMERS);
+    for c in &CTLS { unlock(c); }
+}
+
 pub fn tick() {
     super::uaudio::tick();
     if !PRESENT.load(Ordering::Relaxed) { return; }
@@ -639,7 +649,10 @@ pub fn tick() {
     if let Some(mut p) = CAP.try_lock() { update(h, &mut p); }
 }
 
-impl Pcm { pub fn in_use(&self) -> bool { self.state != ST_OPEN } }
+impl Pcm {
+    pub fn in_use(&self) -> bool { self.state != ST_OPEN }
+    pub fn used_by(&self, key: usize) -> bool { self.users.contains(&key) }
+}
 /// Before the computer sleeps: as after an underrun, which programs know how to go on from.
 pub fn halt(h: &dyn Back, p: &mut Pcm) { if p.state == ST_RUNNING { stop(h, p, ST_XRUN); } else if p.state == ST_PREPARED { p.state = ST_XRUN; } }
 
@@ -850,6 +863,25 @@ pub fn minor(dev: u8) -> u32 {
 
 pub enum Ioctl { Done(i64), Block(u64) }
 
+/// Sound on its way between a program's memory and the ring. The memory is
+/// touched while nothing is locked, for that may wait for a disk: a write that
+/// finds room asks for so many bytes with `want` and is called again with them.
+#[derive(Default)]
+pub struct Data { bytes: Vec<u8>, want: usize }
+
+/// The size of the structure that a request works with, as far as it is used
+/// here; a program that says less gets no answer. (PAUSE has no structure.)
+fn least(magic: u64, nr: u32) -> usize {
+    match (magic, nr) {
+        (0x55, 0x01) => 376, (0x55, 0x10) => 24, (0x55, 0x11 | 0x17 | 0x18) => 272, (0x55, 0x12 | 0x13) => 1224,
+        (0x55, 0x14 | 0x15 | 0x19) => 64, (0x55, 0x1a..=0x1c) => 8, (0x55, 0x31) => 288, (0x55, 0x00 | 0x16 | 0x30) => 4,
+        (0x41, 0x00) => 4, (0x41, 0x01) => 288, (0x41, 0x10 | 0x11) => 544, (0x41, 0x13) => 72, (0x41, 0x20 | 0x24) => 80, (0x41, 0x21 | 0x46 | 0x49) => 8,
+        (0x41, 0x23) => 88, (0x41, 0x32 | 0x50 | 0x51) => 24,
+        (0x54, 0x00 | 0x02 | 0xa4) => 4, (0x54, 0x01 | 0x10) => 20, (0x54, 0x11) => 168, (0x54, 0x12) => 20, (0x54, 0x14) => 32,
+        _ => 0,
+    }
+}
+
 /// /dev/snd/controlC0
 fn control(key: usize, nr: u32, b: &mut [u8], arg: u64) -> i64 {
     if let Some(r) = control_elems(0, key, nr, b, arg) { return r; }
@@ -868,7 +900,7 @@ fn control(key: usize, nr: u32, b: &mut [u8], arg: u64) -> i64 {
             0
         }
         0x30 => { // PCM_NEXT_DEVICE
-            let cur = i32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+            let cur = rd_u32(b, 0) as i32;
             wr_u32(b, 0, if cur < 0 { 0 } else { u32::MAX });
             0
         }
@@ -888,13 +920,14 @@ fn control(key: usize, nr: u32, b: &mut [u8], arg: u64) -> i64 {
 }
 
 /// /dev/snd/pcmC0D0p. `key` identifies the open file, `nonblock` its O_NONBLOCK.
-fn pcm(dev: u8, key: usize, nr: u32, b: &mut [u8], nonblock: bool, append: bool) -> Ioctl {
+fn pcm(dev: u8, key: usize, nr: u32, b: &mut [u8], data: &mut Data, nonblock: bool, append: bool) -> Ioctl {
     let mut hg = HDA.lock();
     let Some(h) = hg.as_mut() else { return Ioctl::Done(-19) };
-    pcm_on(h, &mut pcm_of(dev).lock(), key, nr, b, nonblock, append)
+    crate::guard::test("snd-request");
+    pcm_on(h, &mut pcm_of(dev).lock(), key, nr, b, data, nonblock, append)
 }
 
-pub fn pcm_on(h: &mut dyn Back, p: &mut Pcm, key: usize, nr: u32, b: &mut [u8], nonblock: bool, append: bool) -> Ioctl {
+pub fn pcm_on(h: &mut dyn Back, p: &mut Pcm, key: usize, nr: u32, b: &mut [u8], data: &mut Data, nonblock: bool, append: bool) -> Ioctl {
     use Ioctl::Done;
     let c = p.c;
     if !h.has(c) { return Done(-19); }
@@ -938,10 +971,12 @@ pub fn pcm_on(h: &mut dyn Back, p: &mut Pcm, key: usize, nr: u32, b: &mut [u8], 
         }
         0x13 => { // SW_PARAMS
             if !configured { return Done(-77); }
+            let bnd = rd_u64(b, 64);
+            // (pointers are added up, so it has to stay far below what fits)
+            if bnd > i64::MAX as u64 / 2 { return Done(-22); }
             p.avail_min = rd_u64(b, 16).max(1);
             p.start_th = rd_u64(b, 32);
             p.stop_th = rd_u64(b, 40);
-            let bnd = rd_u64(b, 64);
             if bnd >= p.buffer && bnd % p.buffer == 0 {
                 p.hw %= bnd; p.appl %= bnd; p.boundary = bnd;
             } else { wr_u64(b, 64, p.boundary); }
@@ -974,6 +1009,7 @@ pub fn pcm_on(h: &mut dyn Back, p: &mut Pcm, key: usize, nr: u32, b: &mut [u8], 
                     let av = (p.hw + p.buffer + p.boundary - p.appl) % p.boundary;
                     if av >= p.stop_th && p.stop_th < p.boundary { stop(h, p, ST_XRUN); }
                 }
+                if overrun(p) && p.stop_th < p.boundary && matches!(p.state, ST_PREPARED | ST_RUNNING | ST_PAUSED) { stop(h, p, ST_XRUN); }
             }
             if flags & 4 == 0 { let am = rd_u64(b, 80); if am > 0 { p.avail_min = am; } }
             wr_u32(b, 8, p.state as u32);
@@ -1060,17 +1096,17 @@ pub fn pcm_on(h: &mut dyn Back, p: &mut Pcm, key: usize, nr: u32, b: &mut [u8], 
                 ST_RUNNING | ST_PAUSED => {}
                 _ => return Done(-77),
             }
-            let (ptr, frames) = (rd_u64(b, 8), rd_u64(b, 16));
-            let n = frames.min(avail(p));
+            if overrun(p) && p.stop_th < p.boundary { stop(h, p, ST_XRUN); return Done(-32); }
+            let frames = rd_u64(b, 16);
+            let n = frames.min(avail(p)).min(p.buffer);
             if n == 0 {
                 if frames == 0 { wr_u64(b, 0, 0); return Done(0); }
                 if nonblock { return Done(-11); }
                 return Ioctl::Block(crate::arch::pit::uptime_ms() + 5);
             }
-            let mut data = alloc::vec![0u8; (n * FRAME) as usize];
+            data.bytes = alloc::vec![0u8; (n * FRAME) as usize];
             let size = (p.buffer * FRAME) as usize;
-            h.ring_read(((p.appl % p.buffer) * FRAME) as usize, size, &mut data);
-            if let Err(e) = crate::syscall::put_bytes(ptr, &data) { return Done(e); }
+            h.ring_read(((p.appl % p.buffer) * FRAME) as usize, size, &mut data.bytes);
             p.appl = (p.appl + n) % p.boundary;
             wr_u64(b, 0, n);
             Done(0)
@@ -1081,17 +1117,18 @@ pub fn pcm_on(h: &mut dyn Back, p: &mut Pcm, key: usize, nr: u32, b: &mut [u8], 
                 ST_PREPARED | ST_RUNNING | ST_PAUSED => {}
                 _ => return Done(-77),
             }
-            let (ptr, frames) = (rd_u64(b, 8), rd_u64(b, 16));
-            let n = frames.min(avail(p));
+            let frames = rd_u64(b, 16);
+            let n = frames.min(avail(p)).min(p.buffer);
             if n == 0 {
                 if frames == 0 { wr_u64(b, 0, 0); return Done(0); }
                 if nonblock { return Done(-11); }
                 return Ioctl::Block(0);
             }
-            let bytes = (n * FRAME) as usize;
-            let data = match crate::syscall::uslice(ptr, bytes) { Ok(s) => s.to_vec(), Err(e) => return Done(e) };
+            if data.bytes.is_empty() { data.want = (n * FRAME) as usize; return Done(0); }
+            // (another thread may have written in the meantime)
+            let n = n.min(data.bytes.len() as u64 / FRAME);
             let size = (p.buffer * FRAME) as usize;
-            h.ring_write(((p.appl % p.buffer) * FRAME) as usize, size, &data);
+            h.ring_write(((p.appl % p.buffer) * FRAME) as usize, size, &data.bytes[..(n * FRAME) as usize]);
             p.appl = (p.appl + n) % p.boundary;
             wr_u64(b, 0, n);
             if p.state == ST_PREPARED && queued(p) >= p.start_th.max(1).min(p.buffer) { start(h, p); }
@@ -1110,16 +1147,23 @@ pub fn ioctl(dev: u8, key: usize, req: u64, arg: u64, nonblock: bool, append: bo
     let nr = (req & 0xFF) as u32;
     let size = ((req >> 16) & 0x3FFF) as usize;
     // (PAUSE is declared with a pointer but takes its argument by value)
+    if size < least(magic, nr) { return Ioctl::Done(-22); }
     let mut b = if magic == 0x41 && nr == 0x45 { (arg as u32).to_le_bytes().to_vec() } else if size > 0 { match crate::syscall::uslice(arg, size) { Ok(s) => s.to_vec(), Err(e) => return Ioctl::Done(e) } } else { Vec::new() };
     if DEBUG.load(Ordering::Relaxed) { crate::klog!("sound: ioctl dev {} {:#x} size {}", dev, req, size); }
-    let r = match (dev, magic) {
-        (16.., 0x55) => Ioctl::Done(super::uaudio::control(card, key, nr, &mut b, arg)),
-        (16.., 0x41) => super::uaudio::pcm(card, dev & 15, key, nr, &mut b, nonblock, append),
-        (0, 0x55) => Ioctl::Done(control(key, nr, &mut b, arg)),
-        (1 | 3, 0x41) => pcm(dev, key, nr, &mut b, nonblock, append),
-        (2, 0x54) => Ioctl::Done(timer_ioctl(key, nr, &mut b)),
-        _ => Ioctl::Done(-25),
+    let mut data = Data::default();
+    let r = loop {
+        let r = match (dev, magic) {
+            (16.., 0x55) if dev & 15 == 0 => Ioctl::Done(super::uaudio::control(card, key, nr, &mut b, arg)),
+            (16.., 0x41) if dev & 15 != 0 => super::uaudio::pcm(card, dev & 15, key, nr, &mut b, &mut data, nonblock, append),
+            (0, 0x55) => Ioctl::Done(control(key, nr, &mut b, arg)),
+            (1 | 3, 0x41) => pcm(dev, key, nr, &mut b, &mut data, nonblock, append),
+            (2, 0x54) => Ioctl::Done(timer_ioctl(key, nr, &mut b)),
+            _ => Ioctl::Done(-25),
+        };
+        if data.want == 0 { break r; }
+        data = match crate::syscall::uslice(rd_u64(&b, 8), data.want) { Ok(s) => Data { bytes: s.to_vec(), want: 0 }, Err(e) => return Ioctl::Done(e) };
     };
+    if magic == 0x41 && nr == 0x51 && !data.bytes.is_empty() { if let Err(e) = crate::syscall::put_bytes(rd_u64(&b, 8), &data.bytes) { return Ioctl::Done(e); } }
     if DEBUG.load(Ordering::Relaxed) { crate::klog!("sound: -> {}", match r { Ioctl::Done(v) => v, Ioctl::Block(_) => 1000 }); }
     if dev == 1 || dev == 3 {
         // the last ioctls, for /proc/driver/sound (blocked ones as 1000)
@@ -1185,9 +1229,10 @@ pub fn left(p: &mut Pcm, key: usize) -> bool {
 
 /// mmap of the PCM: the DMA buffer (offset 0). The status and control pages
 /// (0x80000000, 0x81000000) are not offered: alsa-lib then uses SYNC_PTR.
-pub fn mmap_obj(dev: u8, off: u64) -> Option<alloc::sync::Arc<ShmObj>> {
-    if dev >= 16 { return if off == 0 { super::uaudio::ring(dev >> 4, dev & 15) } else { None }; }
-    if (dev != 1 && dev != 3) || off != 0 { return None; }
+/// Only for a file that uses the stream: the ring holds what others play and record.
+pub fn mmap_obj(dev: u8, key: usize, off: u64) -> Option<alloc::sync::Arc<ShmObj>> {
+    if dev >= 16 { return if off == 0 { super::uaudio::ring(dev >> 4, dev & 15, key) } else { None }; }
+    if (dev != 1 && dev != 3) || off != 0 || !pcm_of(dev).lock().used_by(key) { return None; }
     HDA.lock().as_ref().map(|h| if dev == 3 { h.cring.clone() } else { h.ring.clone() })
 }
 
@@ -1240,15 +1285,17 @@ fn notify(c: &mut Ctls, mask: u32, id: &[u8; 64]) {
 }
 
 fn elem_info(e: &Elem, b: &mut [u8]) {
+    // the name of the item asked for (enumerated.item)
+    let want = rd_u32(b, 84);
     for x in &mut b[64..] { *x = 0; }
     b[0..64].copy_from_slice(&e.id);
     wr_u32(b, 64, e.typ as u32); wr_u32(b, 68, e.access); wr_u32(b, 72, e.count); wr_u32(b, 76, e.owner as u32);
     match e.typ {
         T_INTEGER | T_INTEGER64 => { wr_u64(b, 80, e.min as u64); wr_u64(b, 88, e.max as u64); wr_u64(b, 96, e.step as u64); }
         T_ENUMERATED => {
+            let want = want.min(e.nitems.saturating_sub(1));
             wr_u32(b, 80, e.nitems);
-            // the name of the item asked for (enumerated.item)
-            let want = rd_u32(b, 84);
+            wr_u32(b, 84, want);
             let name = e.items.split(|c| *c == 0).nth(want as usize).unwrap_or(&[]);
             for (i, c) in name.iter().take(63).enumerate() { b[88 + i] = *c; }
         }
@@ -1256,18 +1303,26 @@ fn elem_info(e: &Elem, b: &mut [u8]) {
     }
 }
 
+/// (`ioctl` has seen to it that `b` holds the whole structure)
 pub fn control_elems(card: u8, key: usize, nr: u32, b: &mut [u8], arg: u64) -> Option<i64> {
+    // what lies elsewhere in the program's memory is read before anything is
+    // locked and written after it: touching it may wait for a disk
+    let given = match nr {
+        0x17 | 0x18 if rd_u32(b, 64) as i32 == T_ENUMERATED => (rd_u64(b, 152), rd_u32(b, 160) as usize, 64 * 1024),
+        0x1b | 0x1c => (arg.wrapping_add(8), rd_u32(b, 4) as usize, 4096),
+        _ => (0, 0, 0),
+    };
+    if given.1 > given.2 { return Some(-22); }
+    let mut given = match crate::syscall::uslice(given.0, given.1) { Ok(s) => s.to_vec(), Err(e) => return Some(e) };
     let mut c = ctls(card).lock();
     Some(match nr {
         0x10 => { // ELEM_LIST { offset, space, used, count, pids }
             let (off, space, ptr) = (rd_u32(b, 0) as usize, rd_u32(b, 4) as usize, rd_u64(b, 16));
             let n = c.elems.len();
-            let mut used = 0;
-            for e in c.elems.iter().skip(off).take(space) {
-                if crate::syscall::put_bytes(ptr + used as u64 * 64, &e.id).is_err() { return Some(-14); }
-                used += 1;
-            }
-            wr_u32(b, 8, used as u32); wr_u32(b, 12, n as u32);
+            let ids: Vec<u8> = c.elems.iter().skip(off).take(space).flat_map(|e| e.id).collect();
+            drop(c);
+            if let Err(e) = crate::syscall::put_bytes(ptr, &ids) { return Some(e); }
+            wr_u32(b, 8, ids.len() as u32 / 64); wr_u32(b, 12, n as u32);
             0
         }
         0x11 => { // ELEM_INFO
@@ -1332,9 +1387,8 @@ pub fn control_elems(card: u8, key: usize, nr: u32, b: &mut [u8], arg: u64) -> O
             let (mut items, mut nitems) = (Vec::new(), 0);
             if typ == T_ENUMERATED {
                 nitems = rd_u32(b, 80);
-                let (np, nl) = (rd_u64(b, 152), rd_u32(b, 160) as usize);
-                if nitems == 0 || nl > 64 * 1024 { return Some(-22); }
-                items = match crate::syscall::uslice(np, nl) { Ok(s) => s.to_vec(), Err(e) => return Some(e) };
+                if nitems == 0 { return Some(-22); }
+                items = core::mem::take(&mut given);
             }
             if (typ == T_INTEGER || typ == T_INTEGER64) && min > max { return Some(-22); }
             let mut id = [0u8; 64];
@@ -1364,15 +1418,14 @@ pub fn control_elems(card: u8, key: usize, nr: u32, b: &mut [u8], arg: u64) -> O
             let (numid, len) = (rd_u32(b, 0), rd_u32(b, 4) as usize);
             let Some(i) = c.elems.iter().position(|e| rd_u32(&e.id, 0) == numid) else { return Some(-2) };
             if nr == 0x1a {
-                let t = &c.elems[i].tlv;
+                let t = c.elems[i].tlv.clone();
+                drop(c);
                 if t.is_empty() { return Some(-6); }
                 if len < t.len() { return Some(-12); }
-                if let Err(e) = crate::syscall::put_bytes(arg + 8, t) { return Some(e); }
+                if let Err(e) = crate::syscall::put_bytes(arg.wrapping_add(8), &t) { return Some(e); }
             } else {
-                if len > 4096 { return Some(-22); }
-                let data = match crate::syscall::uslice(arg + 8, len) { Ok(s) => s.to_vec(), Err(e) => return Some(e) };
-                let changed = c.elems[i].tlv != data;
-                c.elems[i].tlv = data;
+                let changed = c.elems[i].tlv != given;
+                c.elems[i].tlv = given;
                 let id = c.elems[i].id;
                 if changed { notify(&mut c, EV_INFO, &id); }
             }
@@ -1615,6 +1668,7 @@ fn probe(d: PciDevice, log: &mut String) -> Result<Hda, String> {
     let rd = |o: u8| pci::read32(d.bus, d.dev, d.func, o);
     let was = power_up(&d);
     let bar0 = rd(0x10);
+    if bar0 & 1 != 0 { return Err(String::from("its registers are in I/O space")); }
     let mut phys = (bar0 & !0xF) as u64;
     if bar0 & 0x6 == 0x4 { phys |= (rd(0x14) as u64) << 32; }
     let _ = writeln!(log, "{:02x}:{:02x}.{} [{:04x}:{:04x}] class {:02x}{:02x}, D{}, registers at {:#x}", d.bus, d.dev, d.func, d.vendor, d.device, d.class, d.subclass, was, phys);
@@ -1673,7 +1727,9 @@ pub fn resume() {
 pub fn init() {
     DEBUG.store(crate::cmdline_arg("snd.debug") == Some("1"), Ordering::Relaxed);
     let devs: Vec<PciDevice> = pci::DEVICES.lock().iter()
-        .filter(|d| d.class == 0x04 && (d.subclass == 0x03 || (d.vendor == 0x8086 && (d.subclass == 0x01 || d.subclass == 0x80))))
+        // (Intel's with a signal processor call themselves 80 or 01. The AC'97
+        // chips before them are 01 too: those have their registers in I/O space)
+        .filter(|d| d.class == 0x04 && (d.subclass == 0x03 || (d.vendor == 0x8086 && (d.subclass == 0x01 || d.subclass == 0x80) && pci::read32(d.bus, d.dev, d.func, 0x10) & 1 == 0)))
         .copied().collect();
     let mut log = String::new();
     // (there also when nothing is found: it says why)
@@ -1737,13 +1793,13 @@ fn files() {
     let file = |p: &str, t: &str| { let _ = vfs::create(p, Kind::File(Vec::from(t.as_bytes())), 0o444, 0, 0); };
     let link = |p: &str, t: &str| { let _ = vfs::create(p, Kind::Symlink(String::from(t)), 0o777, 0, 0); };
     let _ = vfs::mkdir_p("/dev/snd", 0o755, 0, 0);
-    // group audio; usable by every user (as logind's seat ACLs give the desktop user)
-    let _ = vfs::create("/dev/snd/controlC0", Kind::Dev(Device::Snd(0)), 0o666, 0, 18);
-    let _ = vfs::create("/dev/snd/pcmC0D0p", Kind::Dev(Device::Snd(1)), 0o666, 0, 18);
-    let _ = vfs::create("/dev/snd/timer", Kind::Dev(Device::Snd(2)), 0o666, 0, 18);
+    // group audio and nobody else: there is a microphone behind it
+    let _ = vfs::create("/dev/snd/controlC0", Kind::Dev(Device::Snd(0)), 0o660, 0, 18);
+    let _ = vfs::create("/dev/snd/pcmC0D0p", Kind::Dev(Device::Snd(1)), 0o660, 0, 18);
+    let _ = vfs::create("/dev/snd/timer", Kind::Dev(Device::Snd(2)), 0o660, 0, 18);
     let h = HDA.lock();
     let Some(h) = h.as_ref() else { return };
-    if h.has_capture() { let _ = vfs::create("/dev/snd/pcmC0D0c", Kind::Dev(Device::Snd(3)), 0o666, 0, 18); }
+    if h.has_capture() { let _ = vfs::create("/dev/snd/pcmC0D0c", Kind::Dev(Device::Snd(3)), 0o660, 0, 18); }
     let card = format!("/sys/devices/pci0000:00/0000:{:02x}:{:02x}.{}/sound/card0", h.pci.bus, h.pci.dev, h.pci.func);
     let _ = vfs::mkdir_p("/sys/class/sound", 0o755, 0, 0);
     let _ = vfs::mkdir_p("/sys/dev/char", 0o755, 0, 0);

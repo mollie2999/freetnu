@@ -383,11 +383,7 @@ impl Port {
     /// 1-4:1.0/ttyUSB0/tty/ttyUSB0, and 1-4:1.0/tty/ttyACM0.
     fn describe(&self) {
         let name = self.name();
-        let iface = super::xhci::place_of(self.uid).and_then(|(bus, num)| super::usbsysfs::dir_of(bus, num)).and_then(|d| {
-            let end = format!(".{}", self.iface);
-            let n = vfs::lookup(&d, true).ok()?;
-            vfs::entries(&n).into_iter().map(|e| e.0).find(|e| e.contains(':') && e.ends_with(&end)).map(|e| format!("{}/{}", d, e))
-        });
+        let iface = super::usbsysfs::iface_of(self.uid, self.iface as u8);
         let text = |p: String, s: &str| { let _ = vfs::create(&p, Kind::File(Vec::from(s.as_bytes())), 0o444, 0, 0); };
         let link = |p: String, to: &str| { let _ = vfs::create(&p, Kind::Symlink(String::from(to)), 0o777, 0, 0); };
         let at = match &iface {

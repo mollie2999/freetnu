@@ -1,0 +1,21 @@
+# Requests and descriptions that make no sense, for the drivers of sound cards and input devices
+# (tests/progs/devcheck.c):  -audiodev none,id=a -device intel-hda -device hda-duplex,audiodev=a
+WAIT login:
+SEND root\n
+WAIT assword
+SEND freetnu\n
+WAIT #
+SEND mkdir -p /mnt/d; mount /dev/sda /mnt/d; /mnt/d/devcheck sound; echo A"ONE"\n
+WAIT AONE
+SEND /mnt/d/devcheck hid; echo A"TWO"\n
+WAIT ATWO
+# sound cards belong to the group audio: a person's account has it, one made without groups does not
+SEND adduser -D anna; useradd eva; for u in anna eva; do su $u -c "id -Gn; if : < /dev/snd/controlC0; then echo $u hears; else echo $u stays out; fi"; done 2>&1; echo A"USERS"\n
+WAIT AUSERS
+# what an update does once for the accounts there are, and only once (it does nothing on a live system: this one says it is on a disk)
+SEND echo "/dev/sdx2 / ext4 rw 0 0" > /tmp/m; mount --bind /tmp/m /proc/mounts; tnu-update migrate; groups eva; usermod -G video eva; tnu-update migrate; groups eva; umount /proc/mounts; echo A"MIGRATED"\n
+WAIT AMIGRATED
+SEND dmesg | grep -aE "guard|panic|FAILED|more than" | tail; echo A"THREE"\n
+WAIT ATHREE
+SEND poweroff\n
+SLEEP 3

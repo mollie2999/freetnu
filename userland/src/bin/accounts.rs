@@ -256,6 +256,8 @@ fn adduser(a: &[String]) -> Res<i32> {
     n.home = o.val('h').map(String::from);
     n.shell = o.val('s').map(String::from);
     if let Some(k) = o.val('k') { n.skel = k.to_string(); }
+    // people hear sound and use the camera; services do not
+    if !n.system { n.groups = users::DEVICE_GROUPS.iter().filter(|g| users::gid_by_name(g).is_some()).map(|g| g.to_string()).collect(); }
     let ask = !n.system && !o.has('D') && !o.has('L') && tnu::io::is_tty(0);
     let name = n.name.clone();
     let (uid, home) = create(n)?;

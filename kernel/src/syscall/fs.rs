@@ -157,11 +157,11 @@ pub fn rdev_of(d: Device) -> u64 {
     let (maj, min) = match d {
         Device::Null => (1, 3), Device::Zero => (1, 5), Device::Full => (1, 7), Device::Random => (1, 8), Device::Urandom => (1, 9), Device::Kmsg => (1, 11),
         Device::Tty => (5, 0), Device::Num(n, _) => ((n >> 20) as u64, (n & 0xF_FFFF) as u64),
-        Device::Console => (5, 1), Device::Vt(n) => (4, n as u64 + 1), Device::Fb => (29, 0), Device::Kbd => (10, 150), Device::Tun => (10, 200), Device::Uhid => (10, 239), Device::Uinput => (10, 223), Device::TtyUsb(acm, n) => (if acm { 166 } else { 188 }, n as u64), Device::Rfkill => (10, 242), Device::DmControl => (10, 236),
+        Device::Console => (5, 1), Device::Vt(n) => (4, n as u64 + 1), Device::Fb => (29, 0), Device::Kbd => (10, 150), Device::Tun => (10, 200), Device::Uhid => (10, 239), Device::Uinput => (10, 223), Device::Hidraw(n) => (crate::drivers::hidraw::MAJOR as u64, n as u64), Device::TtyUsb(acm, n) => (if acm { 166 } else { 188 }, n as u64), Device::Rfkill => (10, 242), Device::DmControl => (10, 236),
         Device::Blk(b) => return crate::drivers::block::rdev(b as usize),
         Device::BootFile(_) | Device::Attr(_) | Device::Efi(_) => return 0,
         Device::Snd(d) => (116, crate::drivers::sound::minor(d) as u64),
-        Device::Usb(u) => (189, ((u >> 8) as u64).saturating_sub(1) * 128 + (u & 0xFF) as u64),
+        Device::Usb(u, _) => (189, ((u >> 8) as u64).saturating_sub(1) * 128 + (u & 0xFF) as u64),
         Device::Video(n) => (81, n as u64),
         Device::Input(i) => (13, 64 + i as u64),
         Device::Ptmx => (5, 2),
@@ -455,6 +455,9 @@ pub fn open_how(tf: &mut TrapFrame, dirfd: i64, p: u64, flags: u32, mode: u32, h
     }
     if let Some(Device::Input(n)) = dev {
         if flags & O_PATH == 0 && n as usize >= crate::drivers::evdev::FIRST { return crate::drivers::evdev::open(n as usize, node.clone(), flags & !(O_CREAT | O_EXCL | O_TRUNC)); }
+    }
+    if let Some(Device::Hidraw(n)) = dev {
+        if flags & O_PATH == 0 { return crate::drivers::hidraw::open(n as usize, node.clone(), flags & !(O_CREAT | O_EXCL | O_TRUNC)); }
     }
     if let Some(Device::Uhid) = dev {
         if flags & O_PATH == 0 { return crate::drivers::uhid::open(flags & !(O_CREAT | O_EXCL | O_TRUNC)); }
@@ -791,6 +794,7 @@ fn sys_lseek(fd: u64, off: i64, whence: u32) -> i64 {
             Kind::Dev(Device::Fb) => Ok(crate::drivers::fbdev::info().map(|i| (i.pitch * i.height) as i64).unwrap_or(0)),
             Kind::Dev(Device::Blk(b)) => Ok(crate::drivers::block::size(*b as usize) as i64),
             Kind::Dev(Device::BootFile(i)) => Ok(crate::fs::persist::boot_file(*i).len() as i64),
+            Kind::Dev(Device::Usb(..)) => if whence < 2 { Ok(0) } else { Err(EINVAL) },
             Kind::Dev(_) => Err(0),
             _ => Ok(0),
         },
@@ -1097,9 +1101,9 @@ fn sys_ioctl(tf: &mut TrapFrame, fd: u64, req: u32, arg: u64) -> i64 {
                 crate::drivers::sound::Ioctl::Block(dl) => { proc::block_current(tf, proc::Block::Files(alloc::vec![(f.clone(), 4)], dl)); 0 }
             }
         }
-        Some(Device::Usb(u)) => {
-            let (key, nonblock) = { let g = f.lock(); (&*g as *const crate::fs::file::OpenFile as usize, g.flags & O_NONBLOCK != 0) };
-            match crate::drivers::xhci::usbfs_ioctl(u, key, req as u64, arg, nonblock) {
+        Some(Device::Usb(u, uid)) => {
+            let (key, nonblock, write) = { let g = f.lock(); (&*g as *const crate::fs::file::OpenFile as usize, g.flags & O_NONBLOCK != 0, g.flags & O_ACCMODE != O_RDONLY) };
+            match crate::drivers::xhci::usbfs_ioctl(u, uid, key, req as u32 as u64, arg, nonblock, write) {
                 crate::drivers::xhci::UIoctl::Done(v) => v,
                 crate::drivers::xhci::UIoctl::Block(dl) => { proc::block_current(tf, proc::Block::Files(alloc::vec![(f.clone(), 4)], dl)); 0 }
             }

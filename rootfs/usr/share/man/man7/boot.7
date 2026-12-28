@@ -1,5 +1,5 @@
 .\" FreeTNU manual page. BSD 2-Clause license, see LICENSE in the source tree.
-.Dd December 22, 2026
+.Dd December 28, 2026
 .Dt BOOT 7
 .Os
 .Sh NAME
@@ -334,6 +334,14 @@ Do not switch on Supervisor Mode Access Prevention.
 Use one processor.
 .It Cm notscdeadline
 Do not use the TSC deadline mode of the local APIC timer.
+.It Cm nouas
+Give USB disks one command at a time.
+By default those that offer it
+.Pq USB Attached SCSI
+get several, which is faster; a disk with which that fails goes back to one by
+itself, and
+.Xr dmesg 8
+says so.
 .It Cm noxhci
 Do not start the USB (xHCI) driver.
 USB keyboards then work only as far as the firmware emulates a PS/2

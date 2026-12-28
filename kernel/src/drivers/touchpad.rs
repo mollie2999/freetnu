@@ -187,6 +187,11 @@ fn sext(v: u32, bytes: usize) -> i32 {
     match bytes { 1 => v as u8 as i8 as i32, 2 => v as u16 as i16 as i32, _ => v as i32 }
 }
 
+/// More fields than any device has: whoever sends them wants the memory.
+const FIELDS: usize = 12288;
+
+/// The fields of the reports. Empty: this is no description of anything. Every
+/// field has 1 to 32 bits, a count, and a lowest value not above its highest.
 pub(super) fn parse_descriptor(d: &[u8]) -> Vec<Field> {
     let mut out = Vec::new();
     // globals
@@ -234,14 +239,17 @@ pub(super) fn parse_descriptor(d: &[u8]) -> Vec<Field> {
                                 while u <= z && list.len() < 4096 {
                                     let p = if u > 0xFFFF { (u >> 16) as u16 } else { page };
                                     list.push((p, u as u16));
-                                    u += 1;
+                                    let Some(next) = u.checked_add(1) else { break };
+                                    u = next;
                                 }
                             }
                         }
                         let in_finger = finger_stack.iter().any(|f| f.is_some());
                         let finger = finger_stack.iter().rev().flatten().next().copied();
-                        if !constant {
+                        // (the space is taken also by what makes no sense)
+                        if !constant && count > 0 && (1..=32).contains(&size) && lmin <= lmax {
                             let n = if variable { count } else { 1 };
+                            if out.len() + n > FIELDS { crate::klog!("input: a device describes more than {} fields: not used", FIELDS); return Vec::new(); }
                             for k in 0..n {
                                 let (p, u) = if variable { list.get(k).or(list.last()).copied().unwrap_or((page, 0)) } else { list.first().copied().unwrap_or((page, 0)) };
                                 out.push(Field { kind, rid, bit: base + k * size, size, count: if variable { 1 } else { count }, page: p, usage: u,
@@ -269,15 +277,15 @@ pub(super) fn parse_descriptor(d: &[u8]) -> Vec<Field> {
             1 => match tag { // global
                 0x0 => page = v as u16,
                 0x1 => lmin = sext(v, sz),
-                0x2 => lmax = if lmin < 0 { sext(v, sz) } else { v as i32 },
+                0x2 => lmax = if lmin < 0 { sext(v, sz) } else { v.min(i32::MAX as u32) as i32 },
                 0x3 => pmin = sext(v, sz),
-                0x4 => pmax = if pmin < 0 { sext(v, sz) } else { v as i32 },
+                0x4 => pmax = if pmin < 0 { sext(v, sz) } else { v.min(i32::MAX as u32) as i32 },
                 0x5 => exp = { let e = v as i32 & 0xF; if e > 7 { e - 16 } else { e } },
                 0x6 => unit = v,
                 0x7 => size = v as usize,
                 0x8 => { rid = v as u8; }
                 0x9 => count = v as usize,
-                0xA => stack.push((page, lmin, lmax, pmin, pmax, exp, unit, size, count, rid)),
+                0xA => if stack.len() < 64 { stack.push((page, lmin, lmax, pmin, pmax, exp, unit, size, count, rid)) },
                 0xB => if let Some(t) = stack.pop() { (page, lmin, lmax, pmin, pmax, exp, unit, size, count, rid) = t; },
                 _ => {}
             },
@@ -290,22 +298,20 @@ pub(super) fn parse_descriptor(d: &[u8]) -> Vec<Field> {
             _ => {}
         }
     }
-    // a usage range given with 1-2 byte values carries the page in the high half: normalise
-    for f in out.iter_mut() { let _ = f; }
     out
 }
 
 /// Units per millimetre of an axis, from its physical size (0: not known).
 pub(super) fn res(f: &Field) -> i32 {
     // centimetres or inches, and their exponent
-    let span = (f.pmax - f.pmin) as i64;
+    let span = f.pmax as i64 - f.pmin as i64;
     if span <= 0 { return 0; }
     let mut mm = span as f64 * if f.unit & 0xF == 3 { 25.4 } else { 10.0 };
     let mut e = f.exp;
     while e < 0 { mm /= 10.0; e += 1; }
     while e > 0 { mm *= 10.0; e -= 1; }
     if mm < 10.0 { return 0; }
-    ((f.lmax - f.lmin) as f64 / mm) as i32
+    ((f.lmax as i64 - f.lmin as i64) as f64 / mm) as i32
 }
 
 /// Are the reports of this keyboard those of the boot protocol: eight modifiers, a byte, a list of six keys?
@@ -356,13 +362,13 @@ fn set_bits(r: &mut [u8], bit: usize, size: usize, v: u32) {
 
 pub(super) fn value(f: &Field, r: &[u8]) -> i32 {
     let v = get_bits(r, f.bit, f.size);
-    if f.lmin < 0 && f.size < 32 && v & (1 << (f.size - 1)) != 0 { (v | !((1u32 << f.size) - 1)) as i32 } else { v as i32 }
+    if f.lmin < 0 && (1..32).contains(&f.size) && v & (1 << (f.size - 1)) != 0 { (v | !((1u32 << f.size) - 1)) as i32 } else { v as i32 }
 }
 
 /// The usages a report says are on: a bit that is set, or a list of numbers.
 pub(super) fn usages(f: &Field, r: &[u8]) -> Vec<i32> {
     if f.variable { return if value(f, r) != 0 { alloc::vec![f.usage as i32] } else { Vec::new() }; }
-    (0..f.count.min(64)).map(|i| get_bits(r, f.bit + i * f.size, f.size) as i32).filter(|v| *v != 0 && *v >= f.lmin && *v <= f.lmax).map(|v| f.usage as i32 + v - f.lmin).collect()
+    (0..f.count.min(64)).map(|i| get_bits(r, f.bit + i * f.size, f.size) as i32).filter(|v| *v != 0 && *v >= f.lmin && *v <= f.lmax).map(|v| (v - f.lmin).saturating_add(f.usage as i32)).collect()
 }
 
 // ------------------------------------------------------------------ the device
@@ -814,7 +820,7 @@ fn setup(path: &str, hid: &str, slow: bool, second: bool) -> Result<Pad, String>
     let own = super::hiddev::wanted(&pad.fields) && !pad.fields.iter().any(|f| f.top == (0x0D, 0x05));
     if own || second && pointer || pad.fields.iter().any(|f| f.kind == Kind::Input && f.top == (1, 6)) && !pointer {
         if let Some((rid, set)) = super::hiddev::touch_mode(&pad.fields) { if let Err(e) = pad.set_feature(rid, &set) { note(&format!("touch screen mode: {}", e)); } }
-        let who = super::hiddev::Who { name: format!("{}:00 {:04X}:{:04X}", hid, pad.vid, pad.pid), phys: format!("i2c-{}:00", hid), id: [0x18, pad.vid, pad.pid, 0x100] };
+        let who = super::hiddev::Who { name: format!("{}:00 {:04X}:{:04X}", hid, pad.vid, pad.pid), phys: format!("i2c-{}:00", hid), id: [0x18, pad.vid, pad.pid, 0x100], uniq: String::new(), tell: None };
         // (after a sleep it keeps the device files it has)
         if second && known(path) { return Ok(pad); }
         let input: Vec<Field> = pad.fields.iter().filter(|f| f.kind == Kind::Input).cloned().collect();
@@ -829,7 +835,7 @@ fn setup(path: &str, hid: &str, slow: bool, second: bool) -> Result<Pad, String>
     // a Precision Touchpad: an input report with fingers inside a touch pad collection
     let ptp_rid = pad.fields.iter().find(|f| f.kind == Kind::Input && f.top == (0x0D, 0x05) && f.in_finger && f.page == 0x01 && f.usage == 0x30).map(|f| f.rid);
     if let Some(rid) = ptp_rid {
-        let fingers = pad.fields.iter().filter(|f| f.kind == Kind::Input && f.rid == rid && f.page == 0x0D && f.usage == 0x42).count().max(1);
+        let fingers = pad.fields.iter().filter(|f| f.kind == Kind::Input && f.rid == rid && f.page == 0x0D && f.usage == 0x42).count().clamp(1, 64);
         pad.ptp = Some((rid, fingers));
         pad.read_ptp_features();
         match pad.set_ptp_mode().or_else(|_| { pause(20); pad.set_ptp_mode() }).or_else(|_| { pause(300); pad.set_ptp_mode() }) {
@@ -871,14 +877,14 @@ fn handle(p: &mut Pad, r: &[u8]) {
 /// X/Y, wheel, AC pan, buttons.
 /// `own`: the buttons held on this device.
 pub(super) fn pointer_report(fields: &[Field], rid: u8, data: &[u8], own: &mut u8) {
-    let (mut dx, mut dy, mut wheel, mut hwheel, mut btn, mut any, mut told) = (0, 0, 0, 0, 0u8, false, false);
+    let (mut dx, mut dy, mut wheel, mut hwheel, mut btn, mut any, mut told) = (0i32, 0i32, 0, 0, 0u8, false, false);
     let (mut ax, mut ay) = (None, None);
     for f in fields.iter().filter(|f| f.kind == Kind::Input && f.rid == rid && f.variable && f.top.0 != 0x0D) {
         let v = value(f, data);
         match (f.page, f.usage) {
             // (some have a direction twice, for old systems and new ones: one of them is nothing)
-            (1, 0x30) if f.relative => { dx += v; any = true; }
-            (1, 0x31) if f.relative => { dy += v; any = true; }
+            (1, 0x30) if f.relative => { dx = v.saturating_add(dx); any = true; }
+            (1, 0x31) if f.relative => { dy = v.saturating_add(dy); any = true; }
             (1, 0x30) => { ax = Some(scale_abs(f, v)); any = true; }
             (1, 0x31) => { ay = Some(scale_abs(f, v)); any = true; }
             (1, 0x38) => { wheel = v; any = true; }
@@ -923,7 +929,7 @@ fn ptp_report(p: &mut Pad, rid: u8, data: &[u8]) {
     match count {
         Some(c) if c > 0 => {
             p.pending.clear();
-            p.expect = c;
+            p.expect = c.min(64);
         }
         _ => {}
     }

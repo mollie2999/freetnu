@@ -1,0 +1,30 @@
+# Disks that take several commands at a time (kernel/src/drivers/xhci/uas.rs), at SuperSpeed and, a second
+# one, at high speed, where they get one at a time:
+#   -device qemu-xhci,id=x -device usb-uas,id=u,bus=x.0 -device scsi-hd,bus=u.0,drive=d1 (ext4)
+#   -device qemu-xhci,id=y,p3=0 -device usb-uas,id=v,bus=y.0 -device scsi-hd,bus=v.0,drive=d2 (ext4)
+#   -device usb-uas,id=w,bus=x.0 -device scsi-hd,bus=w.0,drive=d3 (empty, and slow: throttling.bps-total=...)
+WAIT login:
+SEND root\n
+WAIT assword
+SEND freetnu\n
+WAIT #
+SEND dmesg | grep -E "usb|sd[ab]:"; lsblk; cat /sys/block/sd[abc]/queue/max_sectors_kb; echo A"ONE"\n
+WAIT AONE
+# whole files, and their sums after everything that was kept has been dropped
+SEND mkdir -p /mnt/a /mnt/c; for d in a c; do umount /dev/sd$d 2>/dev/null; mount /dev/sd$d /mnt/$d; dd if=/dev/urandom of=/tmp/f bs=1M count=40 2>/dev/null; cp /tmp/f /mnt/$d/f; sync; echo 3 > /proc/sys/vm/drop_caches; cmp /tmp/f /mnt/$d/f && echo $d SA"ME"; done; echo A"TWO"\n
+WAIT ATWO
+# many small ones written while the large one is read
+SEND cd /mnt/a; for i in $(seq 1 300); do head -c $((i * 137 % 40000 + 1)) /dev/urandom > s$i; done & (cd /mnt/a; echo 3 > /proc/sys/vm/drop_caches; for k in 1 2 3; do cmp /tmp/f /mnt/c/f; cat f | md5sum; done); wait; cd /mnt/a; md5sum s* > /tmp/sums; sync; echo 3 > /proc/sys/vm/drop_caches; md5sum -c /tmp/sums 2>&1 | grep -c OK; cd /; echo A"THREE"\n
+WAIT ATHREE
+# how fast (the simulated disk is memory: nothing but the way there counts)
+SEND sync; echo 3 > /proc/sys/vm/drop_caches; for d in sda sdc; do dd if=/dev/$d of=/dev/null bs=1M count=100 2>&1 | tail -1; done; umount /mnt/a; dd if=/dev/zero of=/dev/sda bs=1M count=100 conv=fsync 2>&1 | tail -1; echo A"FOUR"\n
+WAIT AFOUR
+# pulled out while it is written
+SEND (dd if=/dev/zero of=/dev/sdb bs=1M count=120 oflag=direct; echo WRITTEN $?) & sleep 1; echo A"FIVE"\n
+WAIT AFIVE
+MON device_del w
+SLEEP 4
+SEND lsblk; dmesg | tail -5; dmesg | grep -E "guard|panic|lockup"; echo A"SIX"\n
+WAIT ASIX
+SEND poweroff\n
+SLEEP 3

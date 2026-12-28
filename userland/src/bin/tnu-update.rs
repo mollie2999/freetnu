@@ -19,7 +19,7 @@
 #![no_main]
 use tnu::prelude::*;
 extern crate alloc;
-use tnu::{diskfmt, env, fs, snap, sys, tar, time, util};
+use tnu::{diskfmt, env, fs, process, snap, sys, tar, time, util};
 
 tnu::entry!(main);
 
@@ -424,12 +424,27 @@ fn apply_overlay(entries: &[tar::Entry]) -> Result<usize, String> {
     Ok(n)
 }
 
+/// Everybody could open the sound card and the camera before 0.7; since then
+/// it takes the groups audio and video. Whoever has an account keeps both
+/// (once: what the administrator takes away later stays away).
+fn device_groups() {
+    use tnu::setup::DEVICE_GROUPS_DONE as DONE;
+    if fs::exists(DONE) { return; }
+    let groups = tnu::users::DEVICE_GROUPS.join(",");
+    for u in tnu::users::all().iter().filter(|u| (1000..60000).contains(&u.uid)) {
+        if process::run(&["usermod", "-aG", &groups, &u.name]) != 0 { eprintln!("tnu-update: {} is not in the groups {}", u.name, groups); }
+    }
+    let _ = fs::mkdir_p("/var/lib/freetnu", 0o755);
+    let _ = fs::write(DONE, b"");
+}
+
 /// What a system installed by a version before 0.5.1 needs besides new files.
 /// The hook of every update runs this from the new system, because the program
 /// that applies the update is the old one.
 fn migrate() -> i32 {
     if sys::geteuid() != 0 { eprintln!("tnu-update: must be run as root"); return 1; }
     if live() { return 0; }
+    device_groups();
     // the old program wrote the live system's texts here: how to know it
     let file = |p: &str| fs::read_to_string(&format!("/{}", p)).ok();
     if !file("etc/issue").is_some_and(|t| t.contains("sysinstall")) { return 0; }

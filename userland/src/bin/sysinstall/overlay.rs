@@ -67,6 +67,7 @@ fn base(c: &Config, o: &mut Out) -> Result<(), String> {
     // tnu-update compares /etc with this list to know what the administrator changed
     let sums = tnu::setup::installed_sums(&live(tnu::setup::ETC_SUMS), |p| Some(live(&format!("/{}", p))).filter(|t| !t.is_empty()));
     if !sums.is_empty() { o.put(tnu::setup::ETC_SUMS, &sums, 0o644)?; }
+    o.put(tnu::setup::DEVICE_GROUPS_DONE, "", 0o644)?;
     let upd: String = live("/etc/tnu-update.conf").lines().filter(|l| !l.starts_with("AutoCheck=")).map(|l| format!("{}\n", l)).collect();
     o.put("/etc/tnu-update.conf", &format!("{}AutoCheck={}\n", upd, if c.updates { "yes" } else { "no" }), 0o644)?;
     // its own identity: two machines with one id confuse DHCP servers and D-Bus

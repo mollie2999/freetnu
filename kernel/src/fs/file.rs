@@ -131,7 +131,7 @@ impl Drop for OpenFile {
                     Some(Device::Kbd) => crate::drivers::keyboard::raw_close(),
                     Some(Device::Input(i)) => crate::drivers::input::close(i as usize),
                     Some(Device::Snd(d)) => crate::drivers::sound::close(d, self as *const OpenFile as usize),
-                    Some(Device::Usb(u)) => crate::drivers::xhci::usbfs_close(u, self as *const OpenFile as usize),
+                    Some(Device::Usb(u, uid)) => crate::drivers::xhci::usbfs_close(u, uid, self as *const OpenFile as usize),
                     Some(Device::Video(n)) => crate::drivers::uvc::close(n, self as *const OpenFile as usize),
                     Some(Device::PtyM(i)) => crate::pty::master_close(i),
                     Some(Device::Pts(i)) => crate::pty::slave_close(i),
@@ -388,12 +388,12 @@ fn read_file(f: &FileRef, buf: &mut [u8]) -> Io {
                         return if d == 2 { crate::drivers::sound::timer_read(key, f, buf, flags & O_NONBLOCK != 0) }
                             else { crate::drivers::sound::control_read(d >> 4, key, f, buf, flags & O_NONBLOCK != 0) };
                     }
-                    Device::Usb(u) => {
+                    Device::Usb(u, uid) => {
                         drop(g);
-                        let n = crate::drivers::xhci::usbfs_read(u, off as u64, buf);
+                        let n = crate::drivers::xhci::usbfs_read(u, uid, off as u64, buf);
                         (Io::Done(n), n.max(0) as usize)
                     }
-                    Device::Tun | Device::Uhid | Device::Uinput | Device::TtyUsb(..) | Device::Rfkill | Device::DmControl | Device::Snd(_) | Device::Video(_) | Device::Tty | Device::Num(..) => (Io::Done(-22), 0),
+                    Device::Tun | Device::Uhid | Device::Hidraw(_) | Device::Uinput | Device::TtyUsb(..) | Device::Rfkill | Device::DmControl | Device::Snd(_) | Device::Video(_) | Device::Tty | Device::Num(..) => (Io::Done(-22), 0),
                     Device::Efi(id) => {
                         drop(g);
                         match crate::drivers::efi::read(id) {
@@ -670,7 +670,7 @@ pub fn poll(f: &FileRef) -> u16 {
                 Some(Device::Input(i)) => if crate::drivers::input::available(i as usize) { POLLIN } else { 0 },
                 Some(Device::Snd(d)) => crate::drivers::sound::poll(d, crate::drivers::drm::key_of(&of)),
                 Some(Device::Video(n)) => crate::drivers::uvc::poll(n, crate::drivers::drm::key_of(&of)),
-                Some(Device::Usb(u)) => crate::drivers::xhci::usbfs_poll(u, crate::drivers::drm::key_of(&of)),
+                Some(Device::Usb(u, uid)) => crate::drivers::xhci::usbfs_poll(u, uid, crate::drivers::drm::key_of(&of)),
                 Some(Device::PtyM(i)) => {
                     let (r, w) = crate::pty::master_poll(i);
                     (if r { POLLIN } else { 0 }) | if w { POLLOUT } else { 0 }

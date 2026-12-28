@@ -20,7 +20,9 @@ pub mod vmd;
 pub mod xhci;
 pub mod hid;
 pub mod hiddev;
+pub mod hidraw;
 pub mod evdev;
+pub mod ff;
 pub mod rfkill;
 pub mod ttyusb;
 pub mod uhid;
@@ -41,6 +43,9 @@ pub mod sof;
 pub mod power;
 pub mod sleep;
 
+/// A program was ended in the middle of a request to a driver (guard.rs): what it had locked is free
+/// for the others.
+pub fn let_go() { xhci::let_go(); sound::let_go(); uvc::let_go(); uaudio::let_go(); evdev::let_go(); hidraw::let_go(); uhid::let_go(); }
 /// sysfs-style attribute files (vfs Device::Attr): 0-299 gpu, 300-379 ACPI, 380+ laptop,
 /// 1000-1099 power, 2000-2099 /proc/sys and /proc/net/filter, 2100-2104 one file each
 pub fn attr_read(id: u16) -> alloc::string::String {

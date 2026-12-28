@@ -2,10 +2,11 @@
 //! controller, pen and touch screen (hiddev.rs), and for each device a program
 //! makes (/dev/uinput: Steam's virtual controllers, remote desktops, tools
 //! that type). Keyboards, mice and the touchpad share the fixed ones of
-//! input.rs.
+//! input.rs. What makes a controller shake is in ff.rs.
 //!
 //! Every open file has its own queue. When the device goes, readers get
 //! ENODEV, and its number is not used again soon.
+use super::ff::{self, Ff, EV_FF};
 use super::input::{self, EV_ABS, EV_KEY, EV_LED, EV_REL, EV_SW, EV_SYN};
 use crate::fs::devfile::{self, DevFile};
 use crate::syscall::{get, put_bytes};
@@ -35,12 +36,14 @@ pub struct Spec {
     pub id: [u16; 4],
     pub keys: Vec<u16>, pub rel: Vec<u16>, pub abs: Vec<Abs>, pub msc: Vec<u16>, pub sw: Vec<u16>, pub led: Vec<u16>, pub snd: Vec<u16>,
     pub props: Vec<u16>, pub repeats: bool,
+    /// force feedback: its kinds, how many effects there may be, and how the motors are told
+    pub ff: Vec<u16>, pub effects: usize, pub shake: Option<ff::Shake>,
 }
 impl Spec {
     fn events(&self) -> Vec<usize> {
         let mut v = alloc::vec![0];
         for (on, e) in [(!self.keys.is_empty(), EV_KEY), (!self.rel.is_empty(), EV_REL), (!self.abs.is_empty(), EV_ABS), (!self.msc.is_empty(), EV_MSC), (!self.sw.is_empty(), EV_SW),
-            (!self.led.is_empty(), EV_LED), (!self.snd.is_empty(), EV_SND), (self.repeats, EV_REP)] { if on { v.push(e as usize); } }
+            (!self.led.is_empty(), EV_LED), (!self.snd.is_empty(), EV_SND), (self.repeats, EV_REP), (!self.ff.is_empty(), EV_FF)] { if on { v.push(e as usize); } }
         v
     }
     /// What udev would call it.
@@ -52,9 +55,15 @@ impl Spec {
 }
 
 struct Now { down: [u64; 12], abs: Vec<i32>, sw: u64, led: u64, slots: Vec<[i32; 16]>, slot: usize, told: usize, news: bool }
-pub struct Evdev { pub num: usize, pub spec: Spec, now: Mutex<Now>, files: Mutex<Vec<Arc<Client>>>, grab: AtomicUsize, gone: AtomicBool, maker: Option<Arc<Uinput>> }
+pub struct Evdev { pub num: usize, pub spec: Spec, now: Mutex<Now>, files: Mutex<Vec<Arc<Client>>>, grab: AtomicUsize, gone: AtomicBool, maker: Option<Arc<Uinput>>, pub(super) ff: Ff }
 struct Client { id: usize, q: Mutex<VecDeque<[u8; 24]>> }
 
+/// After the failure of a program (guard.rs).
+pub fn let_go() {
+    use crate::guard::unlock;
+    unlock(&ALL); unlock(&NEWS);
+    for e in ALL.lock().iter() { unlock(&e.now); unlock(&e.files); e.ff.unlock(); if let Some(m) = &e.maker { unlock(&m.asks); unlock(&m.q); unlock(&m.dev); unlock(&m.spec); } for c in e.files.lock().iter() { unlock(&c.q); } }
+}
 static ALL: Mutex<Vec<Arc<Evdev>>> = Mutex::new(Vec::new());
 /// Devices that have come (true) or gone: their files are made and removed in
 /// process context.
@@ -66,7 +75,7 @@ static CLIENTS: AtomicUsize = AtomicUsize::new(1);
 /// A new device. None: there are too many.
 pub fn add(spec: Spec) -> Option<Arc<Evdev>> { make(spec, None) }
 fn make(mut spec: Spec, maker: Option<Arc<Uinput>>) -> Option<Arc<Evdev>> {
-    for l in [&mut spec.keys, &mut spec.rel, &mut spec.msc, &mut spec.sw, &mut spec.led, &mut spec.snd, &mut spec.props] { l.sort_unstable(); l.dedup(); }
+    for l in [&mut spec.keys, &mut spec.rel, &mut spec.msc, &mut spec.sw, &mut spec.led, &mut spec.snd, &mut spec.props, &mut spec.ff] { l.sort_unstable(); l.dedup(); }
     spec.keys.retain(|k| *k < 768);
     spec.abs.sort_by_key(|a| a.code); spec.abs.dedup_by_key(|a| a.code);
     let mut all = ALL.lock();
@@ -82,7 +91,7 @@ fn make(mut spec: Spec, maker: Option<Arc<Uinput>>) -> Option<Arc<Evdev>> {
     // an axis that has its middle at 0 begins there
     let abs = spec.abs.iter().map(|a| 0.clamp(a.min.min(a.max), a.max.max(a.min))).collect();
     let d = Arc::new(Evdev { num, now: Mutex::new(Now { down: [0; 12], abs, sw: 0, led: 0, slots: alloc::vec![empty; fingers], slot: 0, told: 0, news: false }),
-        files: Mutex::new(Vec::new()), grab: AtomicUsize::new(0), gone: AtomicBool::new(false), maker, spec });
+        files: Mutex::new(Vec::new()), grab: AtomicUsize::new(0), gone: AtomicBool::new(false), maker, ff: Ff::new(spec.ff.clone(), spec.effects, spec.shake.clone()), spec });
     all.push(d.clone());
     drop(all);
     NEWS.lock().push((d.clone(), true));
@@ -97,6 +106,7 @@ pub fn service() {
     for (d, come) in news { if come { input::describe(&d.sys()); } else { input::forget(d.num); } }
 }
 
+pub(super) fn all() -> Vec<Arc<Evdev>> { ALL.lock().clone() }
 /// /proc/bus/input/devices
 pub(super) fn list() -> Vec<input::Sys> { ALL.lock().iter().map(|d| d.sys()).collect() }
 
@@ -105,7 +115,7 @@ impl Evdev {
         let s = &self.spec;
         let v = |l: &[u16]| l.iter().map(|x| *x as usize).collect::<Vec<usize>>();
         let tag = s.tag();
-        input::Sys { d: self.num, name: s.name.clone(), phys: s.phys.clone(), id: s.id, ev: s.events(), tag_ev: s.events(), keys: v(&s.keys), rel: v(&s.rel), msc: v(&s.msc), sw: v(&s.sw), led: v(&s.led),
+        input::Sys { d: self.num, name: s.name.clone(), phys: s.phys.clone(), id: s.id, ev: s.events(), tag_ev: s.events(), keys: v(&s.keys), rel: v(&s.rel), msc: v(&s.msc), sw: v(&s.sw), led: v(&s.led), ff: v(&s.ff),
             abs: s.abs.iter().map(|a| a.code as usize).collect(), props: v(&s.props), parent: String::from("virtual"), uevent: "", tag: format!("ID_INPUT=1\nID_INPUT_{}=1", tag), gid: if tag == "JOYSTICK" { SEAT } else { 13 } }
     }
 
@@ -209,6 +219,7 @@ impl Evdev {
             0x25 => { bits(&mut out, &mut w(&s.sw)); size as i64 }
             0x31 => { bits(&mut out, &mut w(&s.led)); size as i64 }
             0x32 => { bits(&mut out, &mut w(&s.snd)); size as i64 }
+            0x35 => { bits(&mut out, &mut w(&s.ff)); size as i64 }
             0x26..=0x3F => size as i64,
             0x40..=0x7F => {
                 let code = nr - 0x40;
@@ -217,7 +228,18 @@ impl Evdev {
                 let v = if code == MT_SLOT { n.slot as i32 } else { n.abs[i] };
                 ints(&mut out, &[v, a.min, a.max, a.fuzz, a.flat, a.res]); 0
             }
-            0x84 => 0, // EVIOCGEFFECTS: none at a time
+            0x80 => {
+                // struct ff_effect, up to a pointer at its end
+                if size != 48 && size != 44 { return Err(-22); }
+                let b: [u8; 36] = get(arg)?;
+                let mut e = [0; 48];
+                e[..36].copy_from_slice(&b);
+                let id = self.upload(me, &e)?;
+                put_bytes(arg + 2, &(id as i16).to_le_bytes())?;
+                return Ok(0);
+            }
+            0x81 => { self.ff.remove(me.id, arg as i32)?; self.erased(arg as usize); return Ok(0); }
+            0x84 => { ints(&mut out, &[self.ff.most as i32]); 0 }
             0x90 => {
                 if arg == 0 { return self.grab.compare_exchange(me.id, 0, Ordering::AcqRel, Ordering::Relaxed).map(|_| 0).map_err(|_| -22); }
                 return self.grab.compare_exchange(0, me.id, Ordering::AcqRel, Ordering::Relaxed).map(|_| 0).map_err(|_| -16);
@@ -228,6 +250,18 @@ impl Evdev {
         if req >> 30 & 2 != 0 { put_bytes(arg, &out)?; }
         Ok(r)
     }
+
+    /// An effect: its number. The program behind the device is asked, if there is one.
+    fn upload(&self, me: &Client, e: &ff::Effect) -> Result<usize, i64> {
+        let (id, old) = self.ff.begin(me.id, e)?;
+        let mut e = *e;
+        e[2..4].copy_from_slice(&(id as u16).to_le_bytes());
+        let r = match &self.maker { Some(m) => m.ask(self, id, &e, &old.unwrap_or([0; 48])), None => Ok(()) };
+        self.ff.done(id, &e, old, r.is_ok());
+        r.map(|_| id)
+    }
+    /// (nobody waits until the program has heard of it)
+    fn erased(&self, id: usize) { if let Some(m) = &self.maker { m.request(Ask { id: 0, slot: id, what: ERASE, e: [0; 48], old: [0; 48], waits: false, answer: None }); } }
 }
 
 // ------------------------------------------------------------------ /dev/input/eventN
@@ -243,6 +277,7 @@ pub fn open(num: usize, node: Arc<crate::fs::vfs::Node>, flags: u32) -> i64 {
 impl Drop for File {
     fn drop(&mut self) {
         self.dev.files.lock().retain(|c| c.id != self.me.id);
+        for id in self.dev.ff.leave(self.me.id) { self.dev.erased(id); }
         let _ = self.dev.grab.compare_exchange(self.me.id, 0, Ordering::AcqRel, Ordering::Relaxed);
     }
 }
@@ -251,47 +286,91 @@ impl DevFile for File {
     fn node(&self) -> Option<Arc<crate::fs::vfs::Node>> { Some(self.node.clone()) }
     fn read(&self, buf: &mut [u8]) -> i64 {
         // a 32-bit program's have a time of two 32-bit numbers in front
-        let one = if crate::proc::with_current(|p| p.c32.on) { 16 } else { 24 };
+        let one = size();
         if buf.len() < one { return -22; }
         let mut q = self.me.q.lock();
         if q.is_empty() { return if self.dev.gone.load(Ordering::Acquire) { -19 } else { -11 }; }
         let mut n = 0;
         for o in buf.chunks_exact_mut(one) {
             let Some(e) = q.pop_front() else { break };
-            if one == 24 { o.copy_from_slice(&e); } else { o[..4].copy_from_slice(&e[..4]); o[4..8].copy_from_slice(&e[8..12]); o[8..].copy_from_slice(&e[16..]); }
+            fit(o, &e);
             n += one;
         }
         n as i64
     }
-    /// Lamps and sounds, for the program behind a device that has one.
+    /// Lamps and sounds, for the program behind a device that has one; effects, for it or the motors.
     fn write(&self, d: &[u8]) -> i64 {
-        if d.len() < 24 { return -22; }
-        for e in d.chunks_exact(24) {
+        let one = size();
+        if d.len() < one { return -22; }
+        if self.dev.gone.load(Ordering::Acquire) { return -19; }
+        for e in d.chunks_exact(one) {
             let (typ, code, v) = parse(e);
-            if matches!(typ, EV_LED | EV_SND | EV_REP) { self.dev.emit(typ, code, v); if let Some(m) = &self.dev.maker { m.q.lock().push_back(input::event(typ, code, v)); crate::proc::event(); } }
+            if typ == EV_FF && self.dev.ff.play(code, v) { if let Some(m) = &self.dev.maker { m.told(input::event(typ, code, v)); } }
+            if matches!(typ, EV_LED | EV_SND | EV_REP) { self.dev.emit(typ, code, v); if let Some(m) = &self.dev.maker { m.told(input::event(typ, code, v)); } }
         }
         self.dev.sync();
-        (d.len() / 24 * 24) as i64
+        (d.len() / one * one) as i64
     }
     fn poll(&self) -> u16 { if self.dev.gone.load(Ordering::Acquire) { 0x19 } else { !self.me.q.lock().is_empty() as u16 } }
     fn edge(&self) -> u64 { self.me.q.lock().len() as u64 }
     fn stamp(&self) -> Option<u64> { Some(self.dev.object()) }
     fn ioctl(&self, req: u64, arg: u64) -> i64 { if self.dev.gone.load(Ordering::Acquire) { return -19; } self.dev.ioctl(&self.me, req, arg).unwrap_or_else(|e| e) }
 }
-fn parse(e: &[u8]) -> (u16, u16, i32) { (u16::from_le_bytes([e[16], e[17]]), u16::from_le_bytes([e[18], e[19]]), i32::from_le_bytes([e[20], e[21], e[22], e[23]])) }
+/// How long an event is for the program that asks: the time of a 32-bit one is two 32-bit numbers.
+fn size() -> usize { if crate::proc::with_current(|p| p.c32.on) { 16 } else { 24 } }
+fn fit(o: &mut [u8], e: &[u8; 24]) { if o.len() == 24 { o.copy_from_slice(e); } else { o[..4].copy_from_slice(&e[..4]); o[4..8].copy_from_slice(&e[8..12]); o[8..].copy_from_slice(&e[16..]); } }
+/// What an event says is in its last 8 bytes.
+fn parse(e: &[u8]) -> (u16, u16, i32) { let e = &e[e.len() - 8..]; (u16::from_le_bytes([e[0], e[1]]), u16::from_le_bytes([e[2], e[3]]), i32::from_le_bytes([e[4], e[5], e[6], e[7]])) }
 
 // ------------------------------------------------------------------ /dev/uinput
 
-pub struct Uinput { spec: Mutex<Spec>, dev: Mutex<Option<Arc<Evdev>>>, q: Mutex<VecDeque<[u8; 24]>> }
+pub struct Uinput { spec: Mutex<Spec>, dev: Mutex<Option<Arc<Evdev>>>, q: Mutex<VecDeque<[u8; 24]>>, asks: Mutex<Vec<Ask>> }
+/// What the program is asked about an effect: by an event with the number of the question. It reads the
+/// question, and answers it.
+struct Ask { id: u32, slot: usize, what: u16, e: ff::Effect, old: ff::Effect, waits: bool, answer: Option<i32> }
+const EV_UINPUT: u16 = 0x101; const UPLOAD: u16 = 1; const ERASE: u16 = 2;
 struct Maker(Arc<Uinput>);
+impl Uinput {
+    /// Something for the program behind the device (the oldest goes when it does not read).
+    fn told(&self, e: [u8; 24]) {
+        { let mut q = self.q.lock(); if q.len() >= 1024 { q.pop_front(); } q.push_back(e); }
+        crate::proc::event();
+    }
+    /// The number of the question. None: too many are open.
+    fn request(&self, mut a: Ask) -> Option<u32> {
+        static NUMBER: AtomicUsize = AtomicUsize::new(1);
+        let (id, what) = (NUMBER.fetch_add(1, Ordering::Relaxed) as u32, a.what);
+        a.id = id;
+        let mut l = self.asks.lock();
+        if l.len() >= 16 { let old = l.iter().position(|a| !a.waits)?; l.remove(old); }
+        l.push(a);
+        drop(l);
+        self.told(input::event(EV_UINPUT, what, id as i32));
+        Some(id)
+    }
+    /// May the effect be written down? Until the program has said so, for 30 seconds (nothing is locked).
+    fn ask(&self, dev: &Evdev, slot: usize, e: &ff::Effect, old: &ff::Effect) -> Result<(), i64> {
+        let id = self.request(Ask { id: 0, slot, what: UPLOAD, e: *e, old: *old, waits: true, answer: None }).ok_or(-16i64)?;
+        let end = crate::arch::pit::uptime_ms() + 30_000;
+        let r = loop {
+            if let Some(v) = self.asks.lock().iter().find(|a| a.id == id).and_then(|a| a.answer) { break if v == 0 { Ok(()) } else { Err((v as i64).clamp(-4095, -1)) }; }
+            let now = crate::arch::pit::uptime_ms();
+            if dev.gone.load(Ordering::Acquire) { break Err(-19); }
+            if now >= end { break Err(-110); }
+            if crate::kthread::ksleep(self as *const Uinput as usize, (end - now).min(200), true) == crate::kthread::Wake::Interrupted { break Err(-4); }
+        };
+        self.asks.lock().retain(|a| a.id != id);
+        r
+    }
+}
 
 pub fn uinput(flags: u32) -> i64 {
     let mut s = Spec::default();
     s.id = [6, 0, 0, 0];
-    devfile::install(Arc::new(Maker(Arc::new(Uinput { spec: Mutex::new(s), dev: Mutex::new(None), q: Mutex::new(VecDeque::new()) }))), flags)
+    devfile::install(Arc::new(Maker(Arc::new(Uinput { spec: Mutex::new(s), dev: Mutex::new(None), q: Mutex::new(VecDeque::new()), asks: Mutex::new(Vec::new()) }))), flags)
 }
 impl Maker {
-    fn end(&self) { if let Some(d) = self.0.dev.lock().take() { d.remove(); service(); } }
+    fn end(&self) { let d = self.0.dev.lock().take(); if let Some(d) = d { d.remove(); self.0.asks.lock().retain(|a| a.waits); crate::kthread::kwakeup(Arc::as_ptr(&self.0) as usize); service(); } }
     fn control(&self, req: u64, arg: u64) -> Result<i64, i64> {
         if req >> 8 & 0xFF != 0x55 { return Err(-25); }
         let made = self.0.dev.lock().clone();
@@ -300,7 +379,7 @@ impl Maker {
             1 => {
                 if made.is_some() { return Err(-22); }
                 let s = self.0.spec.lock().clone();
-                if s.name.is_empty() { return Err(-22); }
+                if s.name.is_empty() || !s.ff.is_empty() && s.effects == 0 { return Err(-22); }
                 crate::klog!("uinput: {}", s.name);
                 *self.0.dev.lock() = Some(make(s, Some(self.0.clone())).ok_or(-23i64)?);
                 service();
@@ -313,12 +392,36 @@ impl Maker {
                 return Ok(n.len() as i64);
             }
             0x2D => put_bytes(arg, &5u32.to_le_bytes())?,
+            0xC8 | 0xCA => { // UI_BEGIN_FF_UPLOAD, UI_BEGIN_FF_ERASE: what is question number ...?
+                let id: u32 = get(arg)?;
+                let one = effect(nr, req)?;
+                let what = if nr == 0xC8 { UPLOAD } else { ERASE };
+                let mut b = [0u8; 104];
+                {
+                    let l = self.0.asks.lock();
+                    let a = l.iter().find(|a| a.id == id && a.what == what && a.answer.is_none()).ok_or(-22i64)?;
+                    if what == ERASE { b[8..12].copy_from_slice(&(a.slot as u32).to_le_bytes()); } else { b[8..8 + one].copy_from_slice(&a.e[..one]); b[8 + one..8 + 2 * one].copy_from_slice(&a.old[..one]); }
+                }
+                b[..4].copy_from_slice(&id.to_le_bytes());
+                put_bytes(arg, &b[..if what == ERASE { 12 } else { 8 + 2 * one }])?;
+            }
+            0xC9 | 0xCB => { // UI_END_FF_UPLOAD, UI_END_FF_ERASE: the answer
+                let [id, v]: [u32; 2] = get(arg)?;
+                effect(nr, req)?;
+                let what = if nr == 0xC9 { UPLOAD } else { ERASE };
+                let mut l = self.0.asks.lock();
+                let i = l.iter().position(|a| a.id == id && a.what == what && a.answer.is_none()).ok_or(-22i64)?;
+                if l[i].waits { l[i].answer = Some(v as i32); } else { l.remove(i); }
+                drop(l);
+                crate::kthread::kwakeup(Arc::as_ptr(&self.0) as usize);
+            }
             _ if made.is_some() => return Err(-22),
             3 => {
                 let b: [u8; 92] = get(arg)?;
                 let mut s = self.0.spec.lock();
                 for i in 0..4 { s.id[i] = u16::from_le_bytes([b[i * 2], b[i * 2 + 1]]); }
                 s.name = text(&b[8..88]);
+                s.effects = u32::from_le_bytes([b[88], b[89], b[90], b[91]]).min(ff::GAIN as u32) as usize;
                 if s.name.is_empty() { return Err(-22); }
             }
             4 => {
@@ -337,29 +440,35 @@ impl Maker {
             0x64..=0x6E => {
                 let (mut s, v) = (self.0.spec.lock(), arg as u16);
                 if arg >= [0x20, 0x300, 0x10, 0x40, 8, 0x10, 8, 0x80, 0, 0x11, 0x20][nr as usize - 0x64] { return Err(-22); }
+                let list = match nr { 0x65 => &s.keys, 0x66 => &s.rel, 0x68 => &s.msc, 0x69 => &s.led, 0x6A => &s.snd, 0x6B => &s.ff, 0x6D => &s.sw, _ => &s.props };
+                if nr != 0x64 && nr != 0x67 && list.contains(&v) { return Ok(0); }
                 match nr { 0x64 => { if v == EV_REP { s.repeats = true; } } 0x65 => s.keys.push(v), 0x66 => s.rel.push(v), 0x67 => if !s.abs.iter().any(|a| a.code == v) { s.abs.push(Abs { code: v, ..Abs::default() }); },
-                    0x68 => s.msc.push(v), 0x69 => s.led.push(v), 0x6A => s.snd.push(v), 0x6D => s.sw.push(v), 0x6E => s.props.push(v), _ => {} } // (no effects)
+                    0x68 => s.msc.push(v), 0x69 => s.led.push(v), 0x6A => s.snd.push(v), 0x6B => s.ff.push(v), 0x6D => s.sw.push(v), 0x6E => s.props.push(v), _ => {} }
             }
             _ => return Err(-22),
         }
         Ok(0)
     }
 }
+/// How long struct ff_effect is in a request about one, from the size of the request.
+fn effect(nr: u64, req: u64) -> Result<usize, i64> { match (nr, req >> 16 & 0x3FFF) { (0xC8 | 0xC9, 104) => Ok(48), (0xC8 | 0xC9, 96) => Ok(44), (0xCA | 0xCB, 12) => Ok(0), _ => Err(-22) } }
 fn text(b: &[u8]) -> String { String::from_utf8_lossy(&b[..b.iter().position(|c| *c == 0).unwrap_or(b.len())]).into_owned() }
 impl Drop for Maker { fn drop(&mut self) { self.end(); } }
 impl DevFile for Maker {
     fn label(&self) -> String { String::from("/dev/uinput") }
     fn read(&self, buf: &mut [u8]) -> i64 {
-        if buf.len() < 24 { return -22; }
+        let one = size();
+        if buf.len() < one { return -22; }
         let Some(e) = self.0.q.lock().pop_front() else { return -11 };
-        buf[..24].copy_from_slice(&e);
-        24
+        fit(&mut buf[..one], &e);
+        one as i64
     }
     fn write(&self, d: &[u8]) -> i64 {
         let made = self.0.dev.lock().clone();
         if let Some(dev) = made {
-            for e in d.chunks_exact(24) { let (t, c, v) = parse(e); dev.emit(t, c, v); }
-            return (d.len() / 24 * 24) as i64;
+            let one = size();
+            for e in d.chunks_exact(one) { let (t, c, v) = parse(e); dev.emit(t, c, v); }
+            return (d.len() / one * one) as i64;
         }
         // struct uinput_user_dev, the way before UI_DEV_SETUP
         if d.len() < 1116 { return -22; }
@@ -367,6 +476,7 @@ impl DevFile for Maker {
         let mut s = self.0.spec.lock();
         s.name = text(&d[..80]);
         for i in 0..4 { s.id[i] = u16::from_le_bytes([d[80 + i * 2], d[81 + i * 2]]); }
+        s.effects = v(88).clamp(0, ff::GAIN as i32) as usize;
         for a in s.abs.iter_mut() { let o = 92 + a.code as usize * 4; (a.max, a.min, a.fuzz, a.flat) = (v(o), v(o + 256), v(o + 512), v(o + 768)); }
         1116
     }

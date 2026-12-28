@@ -649,6 +649,8 @@ pub fn report(warnings: &[String]) -> i32 {
 }
 
 /// What /etc held as shipped: `sha256  path` per file (tools/build_rootfs.py)
+/// There when the accounts of an older version have got the groups of the sound card and the camera.
+pub const DEVICE_GROUPS_DONE: &str = "/var/lib/freetnu/device-groups";
 pub const ETC_SUMS: &str = "/usr/share/freetnu/etc.sums";
 
 /// Files of /etc that an installed system has in another form than the live

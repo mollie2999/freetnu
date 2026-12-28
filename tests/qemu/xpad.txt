@@ -1,11 +1,11 @@
-# Microsoft's game controllers (tests/qemu/devices/dev-testxpad.c; QEMU: one built with it)
+# Microsoft's game controllers (tests/qemu/devices/dev-testxpad.c; QEMU: one built with it). What their motors are told is in what QEMU prints.
 # QEMU=… tools/qemu_script.py ISO tests/qemu/xpad.txt --out build/test/xpad.log --qemu-args "-device qemu-xhci -device usb-testxpad,kind=0 -drive file=build/test/progs/progs.img,format=raw,if=ide,index=1"
 WAIT login:
 SEND root\n
 WAIT assword
 SEND freetnu\n
 WAIT #
-SEND mkdir -p /mnt/d; mount /dev/sda /mnt/d; /mnt/d/inputdev watch "FreeTNU Test Controller" 18; echo A"ONE"; dmesg | grep -E "input:|usb 1|guard"\n
+SEND mkdir -p /mnt/d; mount /dev/sda /mnt/d; /mnt/d/inputdev shake "FreeTNU Test Controller" & /mnt/d/inputdev watch "FreeTNU Test Controller" 18; echo A"ONE"; dmesg | grep -E "input:|usb 1|guard"\n
 WAIT AONE
 SLEEP 2
 SEND poweroff\n

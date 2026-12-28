@@ -7,15 +7,20 @@
 //! cable or through its receiver, and the Xbox One's and later ones (the
 //! protocol Microsoft publishes as MS-GIPUSB).
 use super::evdev::{self, Abs, Evdev, Spec};
+use super::ff::{self, Shake};
 use super::input::{ABS_MT_POSITION_X, ABS_MT_POSITION_Y, ABS_MT_SLOT, ABS_MT_TRACKING_ID, BTN_TOUCH, EV_ABS, EV_KEY};
 use super::touchpad::{self, value, Field, Kind};
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU8, Ordering};
 
-/// Who a device is: its name, where it is, and bus, vendor, product, version
+/// Who a device is: its name, where it is, bus, vendor, product, version, its serial number, and how
+/// it is sent something (a report with its number)
 #[derive(Clone, Default)]
-pub struct Who { pub name: String, pub phys: String, pub id: [u16; 4] }
+pub struct Who { pub name: String, pub phys: String, pub id: [u16; 4], pub uniq: String, pub tell: Option<Tell> }
+/// (in process context, with nothing locked: it may sleep until the message has gone)
+pub type Tell = Arc<dyn Fn(&[u8]) + Send + Sync>;
 
 const JOYSTICK: (u16, u16) = (1, 4); const GAMEPAD: (u16, u16) = (1, 5);
 const HAT0X: u16 = 0x10; const PRESSURE: u16 = 0x18; const TILT_X: u16 = 0x1A; const TILT_Y: u16 = 0x1B;
@@ -57,24 +62,39 @@ pub(super) fn parts(all: &[Field], who: &Who) -> Vec<Part> {
     }
     out
 }
+/// Its two motors, and how they are told.
+fn motors(s: &mut Spec, shake: Shake) { s.ff = ff::MOTORS.to_vec(); s.effects = 16; s.shake = Some(shake); }
+/// The message for the motors of Sony's controllers by cable: the DualShock 4's, and the DualSense's (which
+/// is told to behave like it).
+fn sony(who: &Who) -> Option<fn(u8, u8) -> Vec<u8>> {
+    match who.id {
+        [3, 0x054C, 0x05C4 | 0x09CC | 0x0BA0, _] => Some(|strong, weak| { let mut m = alloc::vec![0; 32]; m[..6].copy_from_slice(&[5, 1, 0, 0, weak, strong]); m }),
+        [3, 0x054C, 0x0CE6 | 0x0DF2, _] => Some(|strong, weak| { let mut m = alloc::vec![0; 48]; m[..5].copy_from_slice(&[2, 3, 0, weak, strong]); m }),
+        _ => None,
+    }
+}
 fn spec(who: &Who, what: &str) -> Spec { Spec { name: alloc::format!("{}{}", who.name, what), phys: who.phys.clone(), id: who.id, ..Spec::default() } }
 fn axis(code: u16, min: i32, max: i32) -> Abs {
     let span = (max as i64 - min as i64) as i32;
     Abs { code, min, max, fuzz: span >> 8, flat: span >> 4, res: 0 }
 }
 
+/// The number of the highest of the buttons in a list, counted from its first
+fn span(f: &Field) -> u16 { f.lmax.saturating_sub(f.lmin).clamp(0, 127) as u16 }
+
 fn pad(fields: Vec<Field>, who: &Who) -> Option<Part> {
     let mut s = spec(who, "");
+    if let (Some(m), Some(tell)) = (sony(who), who.tell.clone()) { motors(&mut s, Arc::new(move |strong, weak| tell(&m((strong >> 8) as u8, (weak >> 8) as u8)))); }
     let mut to: Vec<(Field, To)> = Vec::new();
     let base = if fields[0].top == GAMEPAD { 0x130 } else { 0x120 };
-    let button = |n: u16| if n <= 16 { base + n - 1 } else { (0x2C0 + n - 17).min(0x2FF) };
+    let button = |n: u16| if n <= 16 { base + n - 1 } else { 0x2C0 + (n - 17).min(0x3F) };
     let mut hats = 0;
     for f in &fields {
         // axes in the order Linux gives them; one that is taken gets the next free one
         let mut free = |s: &mut Spec, mut c: u16| { while s.abs.iter().any(|a| a.code == c) { c += 1; if c >= HAT0X { return None; } } s.abs.push(axis(c, f.lmin, f.lmax)); Some(To::Axis(c)) };
         let t = match (f.page, f.usage) {
             (9, n) if f.variable && n > 0 => Some(To::Key(button(n))),
-            (9, n) => { for i in 0..=(f.lmax - f.lmin).clamp(0, 127) as u16 { s.keys.push(button((n + i).max(1))); } Some(To::Key(0)) }
+            (9, n) => { for i in 0..=span(f) { s.keys.push(button(n.saturating_add(i).max(1))); } Some(To::Key(0)) }
             (1, u @ 0x30..=0x38) if f.variable && !f.relative => free(&mut s, u & 0xF),
             (1, 0x39) if f.variable && hats < 4 => { let c = HAT0X + 2 * hats; hats += 1; for c in [c, c + 1] { s.abs.push(Abs { code: c, min: -1, max: 1, ..Abs::default() }); } Some(To::Hat(c)) }
             (1, u @ 0x90..=0x93) => Some(To::Key([0x220, 0x221, 0x223, 0x222][u as usize - 0x90])),
@@ -88,7 +108,7 @@ fn pad(fields: Vec<Field>, who: &Who) -> Option<Part> {
     let rid = fields[0].rid;
     let dev = evdev::add(s)?;
     // (where the first stick rests: nothing moves before the first report)
-    for (f, t) in &to { if let To::Axis(c) = t { if f.lmin >= 0 && *c < 2 { dev.emit(EV_ABS, *c, (f.lmin + f.lmax + 1) / 2); } } }
+    for (f, t) in &to { if let To::Axis(c) = t { if f.lmin >= 0 && *c < 2 { dev.emit(EV_ABS, *c, ((f.lmin as i64 + f.lmax as i64 + 1) / 2) as i32); } } }
     Some(Part { dev, rid, fields: Vec::new(), sort: Sort::Pad(to) })
 }
 
@@ -133,13 +153,13 @@ impl Part {
                         To::Key(0) => {
                             let on = touchpad::usages(f, data);
                             let base = if f.top == GAMEPAD { 0x130 } else { 0x120 };
-                            for n in f.usage.max(1)..=f.usage.saturating_add((f.lmax - f.lmin).clamp(0, 127) as u16) { d.emit(EV_KEY, if n <= 16 { base + n - 1 } else { (0x2C0 + n - 17).min(0x2FF) }, on.contains(&(n as i32)) as i32); }
+                            for n in f.usage.max(1)..=f.usage.saturating_add(span(f)) { d.emit(EV_KEY, if n <= 16 { base + n - 1 } else { 0x2C0 + (n - 17).min(0x3F) }, on.contains(&(n as i32)) as i32); }
                         }
                         To::Key(k) => d.emit(EV_KEY, k, (v != 0) as i32),
-                        To::Axis(c) => d.emit(EV_ABS, c, v.clamp(f.lmin, f.lmax)),
+                        To::Axis(c) => d.emit(EV_ABS, c, v.max(f.lmin).min(f.lmax)),
                         To::Hat(c) => {
                             // eight directions (or four), clockwise from above; anything else is the middle
-                            let n = f.lmax - f.lmin + 1;
+                            let n = f.lmax.saturating_sub(f.lmin).saturating_add(1);
                             let i = if (f.lmin..=f.lmax).contains(&v) { (v - f.lmin) * if n <= 4 { 2 } else { 1 } } else { 8 };
                             let (x, y) = [(0, -1), (1, -1), (1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1), (0, 0)][i.clamp(0, 8) as usize];
                             d.emit(EV_ABS, c, x); d.emit(EV_ABS, c + 1, y);
@@ -161,7 +181,7 @@ impl Part {
             Sort::Touch { slots, next, frame, expect } => {
                 // the fingers of a frame can come in several reports: the first says how many there are
                 let count = self.fields.iter().find(|f| f.page == 0x0D && f.usage == 0x54).map(|f| value(f, data) as usize);
-                let most = self.fields.iter().filter_map(|f| f.finger).max().map_or(1, |n| n + 1);
+                let most = self.fields.iter().filter_map(|f| f.finger).max().map_or(1, |n| (n + 1).min(64));
                 match count { Some(c) if c > 0 => { frame.clear(); *expect = c.min(64); } None => { frame.clear(); *expect = most; } _ => {} }
                 for n in 0..most {
                     if frame.len() >= *expect { break; }
@@ -211,6 +231,18 @@ pub(super) fn xbox(class: u8, sub: u8, proto: u8) -> Option<Way> {
     match (class, sub, proto) { (0xFF, 0x5D, 1) => Some(Way::Cable360), (0xFF, 0x5D, 129) => Some(Way::Air360), (0xFF, 0x47, 0xD0) => Some(Way::One), _ => None }
 }
 
+/// The message for their motors (`n`: its number). The Xbox One's are told in hundredths, and for how
+/// long: over and over again, until something else is said.
+fn shaking(way: Way, n: u8, strong: u16, weak: u16) -> Vec<u8> {
+    let (s, w) = ((strong >> 8) as u8, (weak >> 8) as u8);
+    let part = |v: u16| (v as u32 * 100).div_ceil(0xFFFF) as u8;
+    match way {
+        Way::Cable360 => alloc::vec![0, 8, 0, s, w, 0, 0, 0],
+        Way::Air360 => alloc::vec![0, 1, 0x0F, 0xC0, 0, s, w, 0, 0, 0, 0, 0],
+        Way::One => alloc::vec![9, 0, n, 9, 0, 0x0F, 0, 0, part(strong), part(weak), 0xFF, 0, 0xFF],
+    }
+}
+
 const KEYS: [u16; 11] = [0x130, 0x131, 0x133, 0x134, 0x136, 0x137, 0x13A, 0x13B, 0x13C, 0x13D, 0x13E];
 impl Xbox {
     /// ... and what it has to be told first.
@@ -227,6 +259,10 @@ impl Xbox {
     fn come(&mut self) {
         if self.dev.is_some() { return; }
         let mut s = spec(&self.who, "");
+        if let Some(tell) = self.who.tell.clone() {
+            let (way, n) = (self.way, AtomicU8::new(0));
+            motors(&mut s, Arc::new(move |strong, weak| tell(&shaking(way, n.fetch_add(1, Ordering::Relaxed), strong, weak))));
+        }
         s.keys = KEYS.to_vec();
         let most = if self.way == Way::One { 1023 } else { 255 };
         s.abs = [0, 1, 3, 4].map(|code| Abs { code, min: -32768, max: 32767, fuzz: 16, flat: 128, res: 0 }).to_vec();

@@ -1,0 +1,30 @@
+# What programs may ask of USB devices (tests/progs/devcheck.c, also as a 32-bit program), and whether the others go on
+# while something is plugged in:  -device qemu-xhci,id=x -device usb-ccid,bus=x.0,port=1 -device usb-mouse,bus=x.0,port=2
+WAIT login:
+SEND root\n
+WAIT assword
+SEND freetnu\n
+WAIT #
+SEND mkdir -p /mnt/d; mount /dev/sda /mnt/d; cp /mnt/d/devcheck* /tmp; lsusb; f() { for d in /sys/bus/usb/devices/*; do [ "$(cat $d/idVendor 2>/dev/null):$(cat $d/idProduct 2>/dev/null)" = $1 ] && printf "/dev/bus/usb/%03d/%03d" $(cat $d/busnum) $(cat $d/devnum); done; }; R=$(f 08e6:4433); M=$(f 0627:0001); echo "$R $M"; echo A"ONE"\n
+WAIT AONE
+SEND /tmp/devcheck usbfs $R $M; echo A"TWO"\n
+WAIT ATWO
+SEND /tmp/devcheck32 usbfs $R $M; echo A"THREE"\n
+WAIT ATHREE
+SEND /tmp/devcheck gaps 6; echo A"FOUR"\n
+SLEEP 1
+MON device_add usb-kbd,id=k,bus=x.0,port=3
+SLEEP 1.5
+MON device_add usb-hub,id=h,bus=x.0,port=4
+SLEEP 1
+MON device_add usb-mouse,bus=x.0,port=4.1
+MON device_add usb-kbd,bus=x.0,port=4.2
+WAIT AFOUR
+SEND cat /proc/driver/usb; echo A"FIVE"\n
+WAIT AFIVE
+MON device_del h
+SLEEP 2
+SEND cat /proc/driver/usb; dmesg | tail -12; ls /dev/bus/usb/*; echo A"SIX"\n
+WAIT ASIX
+SEND poweroff\n
+SLEEP 3
