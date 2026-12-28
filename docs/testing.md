@@ -272,6 +272,13 @@ answers is the simulator.
 the driver as `rtl: ERROR`). `lose=50` loses every 50th interrupt, `msi=0` all that are messages, `intx=1` uses the old
 wire, `hang=1` stops the sender once; `rtlcrash.txt` has the firmware fail three times (`crash=8000`), `rtlwait.txt` looks
 whether the system stands still while the driver waits (`full=1`), `spurious.txt` touches the wire without a reason (`intx=2`).
+`devices/xhci-faults.patch` gives QEMU's xHCI controller what real ones have:
+with `XHCI_TDSIZE=1` it goes by "TD Size", and a transfer that says too early
+that nothing comes after a piece is never heard of again; with
+`XHCI_LOSE=FROM:MANY` so many transfers of bulk pipes get lost, until a port is
+reset (`tests/qemu/usb_test.py ISO usb-tdsize usb-lost-write usb-lost-read
+usb-lost-all`).
+
 `devices/ps2-pad.patch` makes QEMU's PS/2 mouse a touchpad of Synaptics or Elantech
 (`tests/qemu/ps2pad.txt`).
 

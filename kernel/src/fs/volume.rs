@@ -321,6 +321,13 @@ pub fn automount(dev: usize) {
     }
 }
 
+/// The table of a FAT volume, which can be many megabytes long: the others use the kernel meanwhile.
+fn table(dev: usize, at: u64, into: &mut [u8]) -> bool {
+    let n = into.len();
+    if crate::arch::smp::may_leave() && block::read_unlocked(dev, &[(0, at, n)], &mut || (), &mut |o, b| into[o..o + b.len()].copy_from_slice(b)) { return true; }
+    block::read(dev, at, into) == n as i64
+}
+
 /// The disk behind these block devices is gone: detach their volumes
 /// (unsaved changes are lost, as on any system) and remove automount points.
 pub fn device_gone(devs: &[usize]) {
@@ -669,7 +676,7 @@ impl Fat {
         let mut raw = Vec::new();
         if raw.try_reserve_exact(fat_bytes).is_err() { return Err("out of memory for the FAT"); }
         raw.resize(fat_bytes, 0);
-        if block::read(dev, reserved * bps64, &mut raw) != fat_bytes as i64 { return Err("cannot read the FAT"); }
+        if !table(dev, reserved * bps64, &mut raw) { return Err("cannot read the FAT"); }
         let lab_off = if bits == 32 { 71 } else { 43 };
         let label = core::str::from_utf8(&b[lab_off..lab_off + 11]).unwrap_or("").trim().to_string();
         let mut f = Fat {
@@ -703,7 +710,7 @@ impl Fat {
         let mut raw = Vec::new();
         if raw.try_reserve_exact(fat_bytes).is_err() { return Err("out of memory for the FAT"); }
         raw.resize(fat_bytes, 0);
-        if block::read(dev, fat_off, &mut raw) != fat_bytes as i64 { return Err("cannot read the FAT"); }
+        if !table(dev, fat_off, &mut raw) { return Err("cannot read the FAT"); }
         let mut f = Fat {
             dev, cs, bps, fat_start: fat_off, fat_bytes, nfats: 1.min(nfats), root_start: 0, root_bytes: 0,
             data_start: heap, clusters, bits: 32, root_clus: root, fsinfo: 0, raw, dirty: BTreeSet::new(),

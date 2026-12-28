@@ -55,6 +55,15 @@ const EV_TRBS: usize = 1024;
 
 type Trb = [u32; 4];
 
+/// "TD Size" of a TRB, in its place in the third word: how many packets of a transfer of `total` bytes are
+/// still to come when `done` of them, with this TRB, are through (xHCI 1.1, 4.11.2.4). Controllers may go by
+/// it: a 0 before the end can be the end, and the rest of the transfer is never heard of.
+fn rest(total: usize, done: usize, mps: usize) -> u32 {
+    if done >= total { return 0; }
+    let m = mps.max(1);
+    ((total.div_ceil(m) - done / m).min(31) as u32) << 17
+}
+
 struct Ring { phys: u64, virt: *mut Trb, idx: usize, cycle: u32 }
 unsafe impl Send for Ring {}
 
@@ -274,8 +283,25 @@ struct Msc { id: u32, disk: Option<usize>, slot: u8, iface: u8, in_dci: u8, out_
     halted: u32,
     /// The command that goes on by itself.
     job: Option<Job>,
+    /// largest packet out and in
+    mps: [usize; 2],
+    /// Commands in a row that never ended. The pipes have to be cleared after the last one. Large transfers
+    /// are among them: from now on a page at a time. Its port has been reset for this.
+    quiet: u8, stuck: bool, small: bool, anew: bool,
     uas: Option<Box<Uas>>, lanes: Vec<Lane> }
+/// So many commands that never ended, and a disk gets no more of them until its port has been reset.
+const QUIET: u8 = 4;
 impl Msc {
+    /// The command under way is given up.
+    fn lost(&mut self) {
+        let len = self.job.take().map_or(0, |j| j.len);
+        (self.quiet, self.stuck) = (self.quiet.saturating_add(1), true);
+        crate::klog!("usb: disk {}: a command with {} bytes does not end{}", self.id, len, if len > 4096 && !self.small { ": from now on it gets a page at a time" } else { "" });
+        if len > 4096 { self.small = true; }
+        if self.quiet == QUIET { crate::klog!("usb: disk {} does not answer any more", self.id); stir(); }
+    }
+    /// For how long to wait for a command (us).
+    fn patience(&self, flush: bool) -> u64 { if self.quiet > 0 { 3_000_000 } else if flush { 60_000_000 } else { 10_000_000 } }
     fn dcis(&self) -> Vec<u8> { match &self.uas { Some(u) => u.dcis().collect(), None => alloc::vec![self.in_dci, self.out_dci] } }
     fn has(&self, dci: u8) -> bool { match &self.uas { Some(u) => u.dcis().any(|d| d == dci), None => self.in_dci == dci || self.out_dci == dci } }
     /// All its memory.
@@ -479,7 +505,7 @@ fn run() {
             nodes();
             hidraw::service();
             bsd_news();
-            crate::guard::run("USB disks", || disks(true));
+            crate::guard::run("USB disks", || { anew(); disks(true) });
             let now = pit::uptime_ms();
             due = due.min(PENDING_MSC.lock().iter().map(|n| n.at.saturating_sub(now)).min().unwrap_or(1000));
             BUSY.store(false, Ordering::Release);
@@ -1355,7 +1381,7 @@ impl Hc {
                 // (a question of the bulk-only transport)
                 let maxlun = if uas.is_none() && self.control(slot, [0xA1, 0xFE, 0, 0, iface, 0, 1, 0], buf, 1) && self.ctrl_resid == 0 { unsafe { *bv } } else { 0 };
                 let id = MSC_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                self.mscs.push(Msc { id, disk: None, slot, iface, in_dci: in_dci as u8, out_dci: out_dci as u8, in_addr, out_addr, in_ring, out_ring, data, cmd, tag: 1, halted: 0, luns: maxlun.min(7) + 1, serial, job: None, uas, lanes });
+                self.mscs.push(Msc { id, disk: None, slot, iface, in_dci: in_dci as u8, out_dci: out_dci as u8, in_addr, out_addr, in_ring, out_ring, data, cmd, tag: 1, halted: 0, luns: maxlun.min(7) + 1, serial, job: None, mps: [out_mps as usize, in_mps as usize], quiet: 0, stuck: false, small: false, anew: false, uas, lanes });
                 PENDING_MSC.lock().push(New { hc: self.index, id, lun: 0, since: 0, at: 0, empty: false });
                 dev.claims.push((iface, 0));
                 dev.kind = Kind::Msc;
@@ -1808,10 +1834,19 @@ impl Hc {
         self.request(slot, [0x02, 1, 0, 0, addr, 0, 0, 0]);
     }
 
+    /// After a command that never ended: Bulk-Only Mass Storage Reset, then both pipes from the beginning.
+    fn msc_reset(&mut self, mi: usize) {
+        let m = &mut self.mscs[mi];
+        m.stuck = false;
+        let (slot, iface, pipes) = (m.slot, m.iface, [m.in_dci, m.out_dci]);
+        self.request(slot, [0x21, 0xFF, 0, 0, iface, 0, 0, 0]);
+        for d in pipes { self.unstall(mi, d); }
+    }
+
     /// Queue `len` bytes of the data buffer on an endpoint, one TRB per page.
     fn send(&mut self, mi: usize, input: bool, phys: u64, len: usize) {
         let m = &mut self.mscs[mi];
-        let (slot, dci) = (m.slot, if input { m.in_dci } else { m.out_dci });
+        let (slot, dci, mps) = (m.slot, if input { m.in_dci } else { m.out_dci }, m.mps[input as usize]);
         let ring = if input { &mut m.in_ring } else { &mut m.out_ring };
         let (from, mut n, mut off) = (ring.idx, 0, 0);
         while off < len {
@@ -1820,8 +1855,8 @@ impl Hc {
             let a = phys + off as u64;
             // chain, interrupt on short packet; interrupt on completion at the end
             let flags = (TRB_NORMAL << 10) | (1 << 2) | if last { 1 << 5 } else { 1 << 4 };
-            ring.push([a as u32, (a >> 32) as u32, k as u32, flags]);
             off += k; n += 1;
+            ring.push([a as u32, (a >> 32) as u32, k as u32 | rest(len, off, mps), flags]);
         }
         if let Some(j) = &mut m.job { j.td = (from, n); }
         self.bell(slot, dci);
@@ -1903,6 +1938,8 @@ impl Hc {
     /// One SCSI command: CBW, data, CSW. Returns the bytes moved.
     fn scsi(&mut self, mi: usize, lun: u8, cdb: &[u8], input: bool, len: usize) -> Result<usize, ()> {
         if self.mscs[mi].uas.is_some() { return self.uas_scsi(mi, lun, cdb, input, len); }
+        if self.mscs[mi].quiet >= QUIET { return Err(()); }
+        if self.mscs[mi].stuck { self.msc_reset(mi); }
         // (what an earlier one left standing)
         for dci in [self.mscs[mi].in_dci, self.mscs[mi].out_dci] { if self.mscs[mi].halted & 1 << dci != 0 { self.unstall(mi, dci); } }
         self.begin(mi, lun, cdb, input, len);
@@ -1912,7 +1949,7 @@ impl Hc {
             let m = &mut self.mscs[mi];
             let (id, cmd, j) = (m.id, m.cmd, m.job.as_mut().ok_or(())?);
             match j.stage {
-                Stage::Done(ok) => { let n = j.moved; m.job = None; return if ok { Ok(n) } else { Err(()) }; }
+                Stage::Done(ok) => { let n = j.moved; m.job = None; if ok { m.quiet = 0; } return if ok { Ok(n) } else { Err(()) }; }
                 Stage::Stall => {
                     j.stage = Stage::Status;
                     for dci in [self.mscs[mi].in_dci, self.mscs[mi].out_dci] { if self.mscs[mi].halted & 1 << dci != 0 { self.unstall(mi, dci); } }
@@ -1921,14 +1958,10 @@ impl Hc {
                 }
                 _ => {}
             }
-            let gone = pit::uptime_us() - start;
-            let slot = m.slot;
+            let (gone, slot) = (pit::uptime_us() - start, m.slot);
             if gone > 50_000 && self.unplugged(slot) { self.mscs[mi].job = None; return Err(()); }
-            if gone > 10_000_000 {
-                self.mscs[mi].job = None;
-                for dci in [self.mscs[mi].in_dci, self.mscs[mi].out_dci] { self.unstall(mi, dci); }
-                return Err(());
-            }
+            let m = &mut self.mscs[mi];
+            if gone > m.patience(false) { m.lost(); return Err(()); }
             if let Some(t) = self.next_event() { self.handle_async(t); continue; }
             if !self.nap(chan(id as u64), 100) { core::hint::spin_loop(); }
         }
@@ -2172,8 +2205,8 @@ impl UsbDisk {
             });
             let Some(m) = m else { self.going = None; self.failed = true; return false };
             match &m.job {
-                Some(j) if !matches!(j.stage, Stage::Done(_) | Stage::Stall) && pit::uptime_us() - j.since < if len == 0 { 60_000_000 } else { 15_000_000 } => return true,
-                Some(Job { stage: Stage::Done(true), .. }) => { m.job = None; self.going = None; return false; }
+                Some(j) if !matches!(j.stage, Stage::Done(_) | Stage::Stall) => { if pit::uptime_us() - j.since < m.patience(len == 0) { return true; } m.lost(); }
+                Some(Job { stage: Stage::Done(true), .. }) => { m.quiet = 0; m.job = None; self.going = None; return false; }
                 _ => { m.job = None; }
             }
         }
@@ -2190,15 +2223,30 @@ impl UsbDisk {
         let Some(h) = hcs.get_mut(self.hc) else { return false };
         let Some(mi) = h.mscs.iter().position(|m| m.id == self.id) else { return false };
         for _ in 0..3 {
-            // Bulk-Only Mass Storage Reset, then both pipes from the beginning
-            let (slot, iface) = (h.mscs[mi].slot, h.mscs[mi].iface);
-            h.request(slot, [0x21, 0xFF, 0, 0, iface, 0, 0, 0]);
-            for d in [h.mscs[mi].in_dci, h.mscs[mi].out_dci] { h.unstall(mi, d); }
+            if h.mscs[mi].quiet >= QUIET { return false; }
+            h.msc_reset(mi);
             // (what went wrong is read into the command's page, not over the data)
             let _ = h.scsi(mi, self.lun, &[0, 0, 0, 0, 0, 0], true, 0);
+            // (a page at a time, once more would be no better: the data is in the buffer as a whole)
+            if h.mscs[mi].small && len > 4096 { return self.bits(h, mi, lba, len); }
             if h.scsi(mi, self.lun, &c[..l], false, len) == Ok(len) { return true; }
         }
         false
+    }
+    /// The write that is in the buffer, a page at a time.
+    fn bits(&self, h: &mut Hc, mi: usize, lba: u64, len: usize) -> bool {
+        let data = unsafe { core::slice::from_raw_parts(phys_to_virt(h.mscs[mi].data), len) }.to_vec();
+        for (i, b) in data.chunks(4096).enumerate() {
+            let (c, l) = self.cdb(true, lba + (i * 4096 / self.bs) as u64, b.len() / self.bs);
+            let mut ok = false;
+            for _ in 0..3 {
+                unsafe { core::ptr::copy_nonoverlapping(b.as_ptr(), phys_to_virt(h.mscs[mi].data), b.len()); }
+                if h.scsi(mi, self.lun, &c[..l], false, b.len()) == Ok(b.len()) { ok = true; break; }
+                let _ = h.scsi(mi, self.lun, &[0x03, 0, 0, 0, 18, 0], true, 18);
+            }
+            if !ok { return false; }
+        }
+        true
     }
     fn empty(&mut self) -> bool {
         let mut hcs = HCS.lock();
@@ -2217,19 +2265,23 @@ impl UsbDisk {
         let Some(h) = hcs.get_mut(self.hc) else { return false };
         let Some(mi) = h.mscs.iter().position(|m| m.id == self.id) else { return false };
         let data = phys_to_virt(h.mscs[mi].data);
-        let per = MSC_BUF / self.bs;
         let mut done = 0usize;
         while done < len {
-            let n = ((len - done) / self.bs).min(per);
+            let mut n = ((len - done) / self.bs).min(if h.mscs[mi].small { 4096 } else { MSC_BUF } / self.bs);
             if n == 0 { return false; }
             let l = lba + (done / self.bs) as u64;
             if write { unsafe { core::ptr::copy_nonoverlapping(buf.add(done), data, n * self.bs); } }
-            let (c, cl) = self.cdb(write, l, n);
             let mut ok = false;
             for _ in 0..3 {
+                let (c, cl) = self.cdb(write, l, n);
                 match h.scsi(mi, self.lun, &c[..cl], !write, n * self.bs) {
                     Ok(m) if m == n * self.bs => { ok = true; break; }
-                    _ => { let _ = h.scsi(mi, self.lun, &[0x03, 0, 0, 0, 18, 0], true, 18); }
+                    _ => {
+                        let _ = h.scsi(mi, self.lun, &[0x03, 0, 0, 0, 18, 0], true, 18);
+                        if h.mscs[mi].small { n = n.min(4096 / self.bs); self.most = 4096; }
+                        // (what the disk had to say is where the data was)
+                        if write { unsafe { core::ptr::copy_nonoverlapping(buf.add(done), data, n * self.bs); } }
+                    }
                 }
             }
             if !ok { return false; }
@@ -2260,16 +2312,22 @@ impl crate::drivers::block::Disk for UsbDisk {
             if let Some(mut hcs) = HCS.try_lock() {
                 let Some(h) = hcs.get_mut(self.hc) else { return false };
                 let Some(mi) = h.mscs.iter().position(|m| m.id == id) else { return false };
-                if !begun { h.begin(mi, self.lun, &c[..l], true, bytes); begun = true; }
+                if !begun {
+                    let m = &h.mscs[mi];
+                    if m.stuck || m.quiet >= QUIET || m.small && bytes > 4096 { return false; }
+                    h.begin(mi, self.lun, &c[..l], true, bytes);
+                    begun = true;
+                }
                 while h.own_event(mi) {}
                 match h.mscs[mi].job.as_ref().map(|j| (j.stage, j.moved)) {
                     Some((Stage::Done(ok), n)) => {
                         h.mscs[mi].job = None;
                         if !ok || n != bytes { return false; }
+                        h.mscs[mi].quiet = 0;
                         break;
                     }
-                    Some((Stage::Command | Stage::Data | Stage::Status, _)) if pit::uptime_us() - since < 10_000_000 => {}
                     // (`read` clears it up and tries again)
+                    Some((Stage::Command | Stage::Data | Stage::Status, _)) => if pit::uptime_us() - since > h.mscs[mi].patience(false) { h.mscs[mi].lost(); return false; },
                     _ => { h.mscs[mi].job = None; return false; }
                 }
             }
@@ -2296,6 +2354,9 @@ impl crate::drivers::block::Disk for UsbDisk {
         let mut hcs = HCS.lock();
         let Some(h) = hcs.get_mut(self.hc) else { return false };
         let Some(mi) = h.mscs.iter().position(|m| m.id == self.id) else { return false };
+        if h.mscs[mi].small && buf.len() > 4096 { drop(hcs); return self.rw(lba, buf.as_ptr() as *mut u8, buf.len(), true); }
+        if h.mscs[mi].quiet >= QUIET { return false; }
+        if h.mscs[mi].stuck { h.msc_reset(mi); }
         unsafe { core::ptr::copy_nonoverlapping(buf.as_ptr(), phys_to_virt(h.mscs[mi].data), n * self.bs); }
         h.begin(mi, self.lun, &c[..l], false, n * self.bs);
         self.going = Some((lba, n * self.bs));
@@ -2307,6 +2368,8 @@ impl crate::drivers::block::Disk for UsbDisk {
         let mut hcs = HCS.lock();
         let Some(h) = hcs.get_mut(self.hc) else { return false };
         let Some(mi) = h.mscs.iter().position(|m| m.id == self.id) else { return false };
+        if h.mscs[mi].quiet >= QUIET { return false; }
+        if h.mscs[mi].stuck { h.msc_reset(mi); }
         h.begin(mi, self.lun, &[0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0], false, 0);
         self.going = Some((0, 0));
         true
@@ -3109,17 +3172,21 @@ impl Hc {
             u.first = (e.ring.phys + (e.ring.idx * 16) as u64, e.ring.cycle);
             let (mut begins, per) = (true, e.burst + 1);
             let n = u.parts.len();
+            let (mut total, mut done) = (0, 0);
             for j in 0..n {
                 let (at, m, ends) = u.parts[j];
-                // packets still to come in this transfer
-                let left: u32 = u.parts[j + 1..].iter().scan(!ends, |go, p| { if !*go { return None; } *go = !p.2; Some(p.1) }).sum();
+                if begins {
+                    let last = j + u.parts[j..].iter().position(|p| p.2).unwrap_or(n - 1 - j);
+                    (total, done) = (u.parts[j..=last].iter().map(|p| p.1 as usize).sum(), 0);
+                }
+                done += m as usize;
                 let kind = if u.ty == 0 && begins {
                     let packets = u.packets[u.of[j] as usize].len.div_ceil(e.mps.max(1)).max(1);
                     (TRB_ISOCH << 10) | 1 << 31 | (packets.div_ceil(per) - 1) << 7 | ((packets - 1) % per) << 16
                 } else { TRB_NORMAL << 10 };
                 // the last of a transfer tells; of many packets only the last interrupts
                 let fl = kind | 1 << 2 | if ends { 1 << 5 } else { 1 << 4 } | if u.ty == 0 && j + 1 < n { 1 << 9 } else { 0 };
-                let p = e.ring.push([at as u32, (at >> 32) as u32, m | left.div_ceil(e.mps.max(1)).min(31) << 17, fl]);
+                let p = e.ring.push([at as u32, (at >> 32) as u32, m | rest(total, done, e.mps as usize), fl]);
                 u.trbs.push((p, m));
                 begins = ends;
             }
@@ -3228,7 +3295,7 @@ impl Hc {
                 let n = left.min(0x1_0000 - (at & 0xFFFF) as u32);
                 left -= n;
                 let fl = (TRB_NORMAL << 10) | if ep & 0x80 != 0 { 1 << 2 } else { 0 } | if left > 0 { 1 << 4 } else if zlp { 0 } else { 1 << 5 };
-                trbs.push((e.ring.push([at as u32, (at >> 32) as u32, n | (left.div_ceil(mps).min(31) << 17), fl]), n));
+                trbs.push((e.ring.push([at as u32, (at >> 32) as u32, n | rest(len as usize, (len - left) as usize, mps as usize), fl]), n));
                 at += n as u64;
                 if left == 0 { break; }
             }
@@ -3482,7 +3549,6 @@ impl Stream {
         for k in 0..pages {
             let (off, last) = (k * 4096, k + 1 == pages);
             let len = (size - off).min(4096) as u32;
-            let left = ((size - off - len as usize) as u32).div_ceil(self.mps.max(1)).min(31);
             let mut ctl = if k == 0 && self.iso {
                 // start as soon as possible; packets of the last burst
                 let packets = (size as u32).div_ceil(self.mps).max(1);
@@ -3494,7 +3560,7 @@ impl Stream {
             if self.iso && i % self.every != self.every - 1 { ctl |= 1 << 9; }
             let slot = self.ring.idx;
             let p = self.bufs[i] + off as u64;
-            self.ring.push([p as u32, (p >> 32) as u32, len | left << 17, ctl]);
+            self.ring.push([p as u32, (p >> 32) as u32, len | rest(size, off + len as usize, self.mps as usize), ctl]);
             self.at[slot] = (i as u16 + 1, off as u32);
         }
         self.order.push_back(i as u16);
@@ -3600,7 +3666,6 @@ pub fn suspend(keys: bool) {
     let sizes: Vec<(u64, usize)> = crate::drivers::block::disks().iter().map(|d| (d.sectors, d.ss())).collect();
     let mut hcs = HCS.lock();
     let mut kept = KEPT.lock();
-    kept.clear();
     for h in hcs.iter_mut() {
         if h.off || keys && h.kbds.iter().any(|k| !k.mouse) { continue; }
         for mi in 0..h.mscs.len() {
@@ -3695,6 +3760,7 @@ pub fn rejoin() -> bool {
                         // the disk goes on under its number
                         h.mscs[mi].id = k.id;
                         h.mscs[mi].disk = Some(k.disk);
+                        h.mscs[mi].anew = true;
                         found = true;
                     }
                 }
@@ -3705,10 +3771,34 @@ pub fn rejoin() -> bool {
     kept.is_empty()
 }
 
+/// A disk that does not answer any more gets a reset of its port, once, and its old place when it is back.
+fn anew() {
+    static SINCE: AtomicU64 = AtomicU64::new(0);
+    let sizes: Vec<(u64, usize)> = crate::drivers::block::disks().iter().map(|d| (d.sectors, d.ss())).collect();
+    let mut more = false;
+    {
+        let (mut hcs, mut kept) = (HCS.lock(), KEPT.lock());
+        for h in hcs.iter_mut().filter(|h| !h.off) {
+            while let Some(mi) = h.mscs.iter().position(|m| m.quiet >= QUIET && !m.anew && m.uas.is_none()) {
+                let m = &mut h.mscs[mi];
+                m.anew = true;
+                let (slot, id, serial) = (m.slot, m.id, m.serial.clone());
+                let (Some(d), Some(disk)) = (h.devs.iter().find(|d| d.slot == slot), m.disk.take()) else { continue };
+                kept.push(Kept { hc: h.index, id, disk, serial, root: d.root, route: d.route, size: sizes.get(disk).copied().unwrap_or((0, 0)) });
+                h.restart(slot);
+                more = true;
+            }
+        }
+        if kept.is_empty() { return; }
+    }
+    if more { SINCE.store(pit::uptime_ms(), Ordering::Release); stir(); return; }
+    if rejoin() { crate::klog!("usb: the disk is back"); } else if pit::uptime_ms() - SINCE.load(Ordering::Acquire) > 10_000 { give_up(); }
+}
+
 /// Those that did not come back are gone.
 pub fn give_up() {
     for k in KEPT.lock().drain(..) {
-        crate::klog!("usb: disk {} is not there after the suspend", k.serial);
+        crate::klog!("usb: disk {} {} does not come back", k.id, k.serial);
         GONE_DISKS.lock().push(k.disk);
     }
 }

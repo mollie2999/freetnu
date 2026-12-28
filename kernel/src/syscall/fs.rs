@@ -551,8 +551,16 @@ fn read_piece(tf: &mut TrapFrame, fd: u64, buf: u64, len: u64) -> i64 {
     io_result(tf, io)
 }
 
+/// Whoever writes to a disk itself, faster than it takes it, sleeps until it has room, instead of waiting
+/// for it with the kernel in hand.
+fn patience(f: &FileRef) {
+    let b = { let g = f.lock(); let FileKind::Node(n) = &g.kind else { return }; let Kind::Dev(Device::Blk(b)) = n.inner.lock().kind else { return }; b as usize };
+    if crate::kthread::can_sleep() { while crate::drivers::block::busy(b) { crate::drivers::block::nap(); } }
+}
+
 fn write_piece(tf: &mut TrapFrame, fd: u64, buf: u64, len: u64) -> i64 {
     let f = match get_fd_for(fd, true) { Ok(f) => f, Err(e) => return e };
+    patience(&f);
     let s = match uslice(buf, len.min(1 << 24) as usize) { Ok(s) => s, Err(e) => return e };
     let io = file::write(&f, s);
     let r = io_result(tf, io);
@@ -572,7 +580,7 @@ fn pread_piece(tf: &mut TrapFrame, fd: u64, buf: u64, len: u64, off: i64, write:
     let f = match get_fd(fd) { Ok(f) => f, Err(e) => return e };
     if !seekable(&f) { return ESPIPE; }
     if !file::may(&f, write) { return EBADF; }
-    if !write { bring(&f, Some(off as u64), len); }
+    if write { patience(&f); } else { bring(&f, Some(off as u64), len); }
     let saved = f.lock().offset;
     f.lock().offset = off as u64;
     // (a file opened with O_APPEND is written at its end: Linux does so here
@@ -699,6 +707,7 @@ fn sys_writev(tf: &mut TrapFrame, fd: u64, iov: u64, cnt: u64, _off: i64) -> i64
             if (r as u64) < len { break; }
             continue;
         }
+        patience(&f);
         let s = match uslice(base, len as usize) { Ok(s) => s, Err(e) => return if total > 0 { total } else { e } };
         match file::write(&f, s) {
             Io::Done(n) if n < 0 => return if total > 0 { total } else { sigpipe(n) },

@@ -166,11 +166,11 @@ impl Hc {
         let (from, mut n, mut off) = (ring.idx, 0, 0);
         while off < l.len {
             let len = (l.len - off).min(4096);
-            let (a, left) = (l.data + off as u64, l.len - off - len);
+            let a = l.data + off as u64;
             // chained, an interrupt for a short packet; at the end one in any case
-            let flags = (TRB_NORMAL << 10) | (1 << 2) | if left == 0 { 1 << 5 } else { 1 << 4 };
-            ring.push([a as u32, (a >> 32) as u32, len as u32 | (left.div_ceil(mps).min(31) as u32) << 17, flags]);
             (off, n) = (off + len, n + 1);
+            let flags = (TRB_NORMAL << 10) | (1 << 2) | if off == l.len { 1 << 5 } else { 1 << 4 };
+            ring.push([a as u32, (a >> 32) as u32, len as u32 | rest(l.len, off, mps), flags]);
         }
         (l.open, l.td) = (true, (from, n));
         let slot = m.slot;

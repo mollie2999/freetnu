@@ -144,6 +144,9 @@ CASES = {
         f"-fw_cfg name=opt/freetnu.cmdline,string=fail={w} ", fail_ok(w)) for w in ("usbfs", "snd")},
     "usb": ("usb", usb, usb_ok),
     "usb-disk": ("usb-disk", disks, disks_ok),
+    # (a controller that goes by "TD Size"; one, and many transfers that never end)
+    "usb-tdsize": ("usb-disk", disks, disks_ok, {"XHCI_TDSIZE": "1"}),
+    **{f"usb-lost-{n}": ("usb-lost", lambda t: X + drive(t, "d1", 32) + "-device usb-storage,bus=x.0,drive=d1 ", ok("sda SAME", "AGAIN 0", "a command with .* does not end", *w), {"XHCI_LOSE": v}) for n, v, w in (("write", "300:1", ["WRITTEN 0"]), ("read", "1400:1", ["WRITTEN 0"]), ("all", "300:99999", ["does not answer any more", "the disk is back"]))},
     "uas": ("uas", uas, uas_ok),
     "uas-fail": ("uas-fail", bridges("on", (0, 0), (1, 150), (2, 170), (3, 190), (4, 210), (5, 900), (6, 0), (7, 200), (0, "0,luns=2")), bridges_ok(9, ("statuses has failed", "takes too long", "refuses a command", "data that comes has failed", "one command at a time"))),
     "uas-again": ("uas-fail", bridges("off", (0, 0), (1, 150), (2, 900), (3, 190), (4, 210), (5, 170)), bridges_ok(6, ("statuses has failed", "takes too long", "refuses a command", "data that goes has failed", "begins anew"))),
@@ -169,18 +172,18 @@ CASES = {
 }
 
 def run(iso, name, port, keep):
-    script, args, verdict = CASES[name]; t = tempfile.mkdtemp(prefix="usb-test-")
+    script, args, verdict, more = (*CASES[name], {})[:4]; t = tempfile.mkdtemp(prefix="usb-test-")
     try:
         log = f"{keep or t}/{name}.log"
         a = args(t); a = ("" if "-smp" in a else "-smp 2 ") + "-cpu max " + a
         r = subprocess.run(["nice", sys.executable, f"{ROOT}/tools/qemu_script.py", iso, f"{HERE}/{script}.txt", "--out", log, "--qemu-args", a],
-                           env={**os.environ, "QS_PORT": str(port), "QS_WAIT": os.environ.get("QS_WAIT", "100")}, capture_output=True, text=True, errors="replace")
+                           env={**os.environ, "QS_PORT": str(port), "QS_WAIT": os.environ.get("QS_WAIT", "100"), **more}, capture_output=True, text=True, errors="replace")
         if keep: open(f"{keep}/{name}.out", "w").write(r.stdout + r.stderr)
         text = open(log, "rb").read().decode(errors="replace").replace("\r", "") if os.path.exists(log) else ""
         text = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", text)
         bad = [w for w, good in verdict(text + "\n" + r.stderr) if not good]
         # (while a disk does not answer to a read, everything waits, up to ten seconds)
-        bad += re.findall(r"KERNEL PANIC.*|SELF-TEST FAILED.*" + ("" if name in ("uas-again", "uas-slow") else "|lockup:.*") + ("" if name.startswith("fail-") else r"|guard: .*"), text)[:3]
+        bad += re.findall(r"KERNEL PANIC.*|SELF-TEST FAILED.*" + ("" if name in ("uas-again", "uas-slow", "usb-lost-all") else "|lockup:.*") + ("" if name.startswith("fail-") else r"|guard: .*"), text)[:3]
         if "TIMEOUT" in r.stdout: bad.append(re.search(".*TIMEOUT.*", r.stdout)[0])
         # what a simulated device says that a real one would not accept
         bad += re.findall(r".*\bERROR\b.*", r.stderr)[:3]

@@ -1,0 +1,12 @@
+# A USB disk whose transfers get lost (XHCI_LOSE=FROM:MANY, devices/xhci-faults.patch):
+# one of them is done again and nothing is lost; a disk that has gone silent holds up nobody
+# for long, is reset, and is there again
+WAIT login:
+SEND root\n
+WAIT assword
+SEND freetnu\n
+WAIT #
+SEND dd if=/dev/urandom of=/tmp/r bs=1M count=24 2>/dev/null; dd if=/tmp/r of=/dev/sda bs=1M conv=fsync; echo WRITTEN $?; echo A"A1"\n
+WAIT AA1
+SEND sleep 14; dd if=/tmp/r of=/dev/sda bs=1M conv=fsync 2>/dev/null; echo AGAIN $?; echo 3 >/proc/sys/vm/drop_caches; dd if=/dev/sda bs=1M count=24 2>/dev/null | cmp - /tmp/r && echo sda SA"ME"; dmesg | grep -i "usb: \|lockup"; echo A"A2"\n
+WAIT AA2

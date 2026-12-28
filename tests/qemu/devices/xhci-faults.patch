@@ -1,0 +1,107 @@
+--- a/hw/usb/hcd-xhci.c
++++ b/hw/usb/hcd-xhci.c
+@@ -40,6 +40,7 @@
+ #define DPRINTF(...) do {} while (0)
+ #endif
+ 
++static int xhci_bulk_count;
+ #define TRB_LINK_LIMIT  32
+ #define COMMAND_LIMIT   256
+ #define TRANSFER_LIMIT  256
+@@ -1906,7 +1907,46 @@
+             xhci->slots[slotid - 1].uport->dev &&
+             xhci->slots[slotid - 1].uport->dev->attached);
+ }
++
++static bool xhci_loses(XHCIEPContext *epctx)
++{
++    const char *v = getenv("XHCI_LOSE");
++    int from, many;
++
++    if (!v || epctx->epid == 1 || (epctx->type != ET_BULK_IN && epctx->type != ET_BULK_OUT)
++        || xhci_bulk_count < 0 || sscanf(v, "%d:%d", &from, &many) != 2) {
++        return false;
++    }
++    xhci_bulk_count++;
++    return xhci_bulk_count > from && xhci_bulk_count <= from + many;
++}
++
++/* A TRB of several that says that no packet comes after it ends the transfer: it is never heard of again */
++static bool xhci_td_sizes_ok(XHCIEPContext *epctx, XHCITransfer *xfer, int n)
++{
++    uint32_t ctx[2], mps, total = 0, done = 0, packets;
++    bool ok = true;
++    int i;
+ 
++    xhci_dma_read_u32s(epctx->xhci, epctx->pctx, ctx, sizeof(ctx));
++    mps = MAX(ctx[1] >> 16, 1);
++    for (i = 0; i < n; i++) {
++        total += xfer->trbs[i].status & 0x1ffff;
++    }
++    packets = DIV_ROUND_UP(total, mps);
++    for (i = 0; i < n; i++) {
++        uint32_t said = xfer->trbs[i].status >> 17 & 31, left;
++        done += xfer->trbs[i].status & 0x1ffff;
++        left = i == n - 1 ? 0 : MIN(packets - done / mps, 31);
++        if (said != left) {
++            fprintf(stderr, "TDSIZE slot %d ep %d: TRB %d of %d says %u, %u are left (%u of %u bytes, %u a packet)\n",
++                    epctx->slotid, epctx->epid, i, n, said, left, done, total, mps);
++            ok = ok && (said || !left);
++        }
++    }
++    return ok;
++}
++
+ static void xhci_kick_epctx(XHCIEPContext *epctx, unsigned int streamid)
+ {
+     XHCIState *xhci = epctx->xhci;
+@@ -2016,6 +2056,19 @@
+             }
+         }
+         xfer->streamid = streamid;
++
++        /* FreeTNU's tests: a controller that goes by "TD Size" (xHCI 1.1, 4.11.2.4), as some real ones do */
++        if (getenv("XHCI_TDSIZE") && epctx->epid != 1 && !xhci_td_sizes_ok(epctx, xfer, length)) {
++            xhci_ep_free_xfer(xfer);
++            break;
++        }
++
++        /* XHCI_LOSE=FROM:MANY: these transfers of bulk pipes never end; a reset of a port makes it good */
++        if (xhci_loses(epctx)) {
++            fprintf(stderr, "LOST slot %d ep %d\n", epctx->slotid, epctx->epid);
++            xhci_ep_free_xfer(xfer);
++            break;
++        }
+ 
+         if (epctx->epid == 1) {
+             xhci_fire_ctl_transfer(xhci, xfer);
+@@ -2689,6 +2742,15 @@
+ 
+ static void xhci_port_reset(XHCIPort *port, bool warm_reset)
+ {
++    if (xhci_bulk_count > 0 && getenv("XHCI_LOSE")) {
++        int from = 0;
++        sscanf(getenv("XHCI_LOSE"), "%d", &from);
++        if (xhci_bulk_count > from) {
++            fprintf(stderr, "a port is reset: well again\n");
++            xhci_bulk_count = -1;
++        }
++    }
++
+     trace_usb_xhci_port_reset(port->portnr, warm_reset);
+ 
+     if (!xhci_port_have_device(port)) {
+@@ -2721,6 +2783,13 @@
+     XHCIState *xhci = XHCI(dev);
+     int i;
+ 
++    /* (what the firmware and the boot loader do does not count: from the third reset on) */
++    if (getenv("XHCI_LOSE")) {
++        static int resets;
++        fprintf(stderr, "reset %d of the controller after %d transfers\n", ++resets, xhci_bulk_count);
++        xhci_bulk_count = resets < 3 ? -1 : 0;
++    }
++
+     trace_usb_xhci_reset();
+     if (!(xhci->usbsts & USBSTS_HCH)) {
+         DPRINTF("xhci: reset while running!\n");
