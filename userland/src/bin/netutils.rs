@@ -307,11 +307,13 @@ fn dhcp_exchange(fd: i32, ifname: &str, mac: &[u8; 6], xid: u32, mtype: u8, req:
 const NETCONF: &str = "/etc/network.conf";
 const WLANCONF: &str = "/etc/wlan.conf";
 
-/// The C library divides the time by the attempts: a question that got lost is
-/// asked again after 0.7 s. (After 2.5 s without this: on a wireless network
-/// that loses a few packets the pages stood still that long, now and then.)
+/// A question that got lost is asked again after a second at most, and given
+/// up after five. (Without this it takes 2.5 s with musl and 5 s with glibc:
+/// on a wireless network that loses a few packets the pages stood still that
+/// long, now and then.) musl takes the first time and number of the line and
+/// divides the one by the other, glibc the last ones, a time for each attempt.
 /// The same line is in /etc/bootd/scripts/network.sh.
-const ASK_AGAIN: &str = "options timeout:4 attempts:6\n";
+const ASK_AGAIN: &str = "options timeout:5 attempts:7 timeout:1 attempts:5\n";
 
 fn apply_lease(ifname: &str, l: &Lease, old: Option<[u8; 4]>) {
     if let Some(o) = old { if o != l.ip { net::del_addr(ifname, o); } }

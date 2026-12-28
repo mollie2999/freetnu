@@ -35,7 +35,19 @@ line, but the resolver of the base system does not apply it, so a
 name must be given in full.
 Programs of the package collection use the resolver of their C
 library, which reads the same file and does apply
-.Cm search .
+.Cm search
+and
+.Cm options .
+.Pp
+The
+.Cm options
+line that the system writes makes them ask again soon when a question
+or its answer gets lost, as happens on wireless networks, and give up
+after five seconds.
+The time and the number of attempts are in it twice because the C
+libraries read them differently: musl takes the first ones and spreads
+its attempts over that time, one each 0.7 seconds; glibc takes the
+last ones and waits that long, one second, for each attempt.
 .Pp
 The servers are asked in the order of the file, each for the IPv4
 (A) and the IPv6 (AAAA) addresses of the name, over UDP on port 53.
@@ -55,19 +67,23 @@ The file is empty on a new system.
 replaces the whole file with each lease and each renewal: a comment,
 a
 .Cm search
-line with the domain of the lease, the servers of the lease and the
-IPv6 servers known to the kernel.
+line with the domain of the lease, the servers of the lease, the
+IPv6 servers known to the kernel, and the
+.Cm options
+line described above.
 What was written by hand is lost.
 .It
 The service
 .Ql network
-appends a
-.Cm nameserver
-line for each
-.Cm dns
-line of
+writes the file anew when it starts if
 .Xr network.conf 5
-when it starts.
+has
+.Cm dns
+lines: a
+.Cm nameserver
+line for each, and the same
+.Cm options
+line.
 .It
 .Xr tuxjail 8
 copies the file into each Linux subsystem.
@@ -87,6 +103,7 @@ writes:
 search home.example
 nameserver 192.0.2.1
 nameserver 2001:db8::1
+options timeout:5 attempts:7 timeout:1 attempts:5
 .Ed
 .Sh DIAGNOSTICS
 The tools of the base system report
