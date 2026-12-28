@@ -1,5 +1,5 @@
 .\" FreeTNU manual page. BSD 2-Clause license, see LICENSE in the source tree.
-.Dd December 23, 2026
+.Dd December 28, 2026
 .Dt TNU-UPDATE 8
 .Os
 .Sh NAME
@@ -20,6 +20,7 @@
 .Op Fl -force
 .Nm
 .Cm rollback
+.Op Fl -last
 .Nm
 .Cm status
 .Nm
@@ -414,6 +415,45 @@ Optional kernel.
 .It Pa boot/initrd.tar
 Optional recovery image.
 .El
+.Ss Systems made from FreeTNU
+A system that is made from FreeTNU and has a name of its own, such as astraOS,
+has two of these programs, which are one file.
+.Nm
+updates FreeTNU, the base of that system, from the releases of FreeTNU.
+The program with the name of the system,
+.Nm astra-update ,
+updates the system itself.
+It has the same commands, and in the place of
+.Pa tnu-update
+its own name in
+.Pa /etc/astra-update.conf ,
+.Pa /etc/astra-update/keys
+and
+.Pa /var/astra-update .
+.Pp
+.Nm
+finds out about such a system by the file
+.Pa /usr/share/freetnu/derived .
+A line
+.Dq Li tool Ar name
+names the other program, a line
+.Dq Li - Ar path
+a file of FreeTNU that the system has changed or left out, which
+.Nm
+leaves alone, and a line
+.Dq Li = Ar path
+one that it has as it is.
+The version that is installed is the one in
+.Pa /usr/share/freetnu/base-release .
+If FreeTNU is newer than the one that an update of the system brings, the newer
+one stays, with its kernel.
+.Pp
+A bundle of the one is refused by the other.
+.Cm rollback
+undoes the last update only, and says so if it was one of the other program;
+with
+.Fl -last
+it is undone all the same.
 .Ss The check at boot
 The
 .Xr bootd 8
@@ -461,6 +501,9 @@ and snapshot number, separated by tabs.
 .It Pa /run/motd.d/50-update
 Notice written by
 .Cm check Fl -boot .
+.It Pa /usr/share/freetnu/derived , /usr/share/freetnu/base-release
+Only on
+.Sx Systems made from FreeTNU .
 .It Pa /.snapshots
 Snapshots; see
 .Xr tnusnap 8 .
