@@ -10,7 +10,8 @@ sudo sysctl kernel.profile=server     # until the next boot
 echo 'kernel.profile = server' | sudo tee /etc/sysctl.d/10-profile.conf   # for good
 ```
 
-`profile=server` on the kernel command line does the same from the first moment.
+`profile=server` on the kernel command line does the same from the first moment,
+for this start; `10-profile.conf` is passed over then.
 
 | | `balanced` (default) | `desktop` | `server` |
 |---|---|---|---|

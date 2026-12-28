@@ -200,7 +200,12 @@ fn sysctl(a: &[String]) -> i32 {
         let mut files: Vec<String> = fs::read_dir("/etc/sysctl.d").unwrap_or_default().into_iter().map(|e| e.name).filter(|n| n.ends_with(".conf") && !n.starts_with('.')).map(|n| format!("/etc/sysctl.d/{}", n)).collect();
         files.sort();
         if fs::exists("/etc/sysctl.conf") { files.push("/etc/sysctl.conf".to_string()); }
+        // `profile=` for one start is stronger than what the edition prefers (tnu-setup
+        // wrote that file), but not than what was set by hand in the others
+        let now = fs::read_to_string("/proc/sys/kernel/profile").unwrap_or_default();
+        let asked = fs::read_to_string("/proc/cmdline").unwrap_or_default().split_whitespace().any(|w| w.strip_prefix("profile=") == Some(now.trim()));
         for f in files {
+            if asked && f.ends_with("/10-profile.conf") { continue; }
             if !s.quiet { println!("* Applying {} ...", f); }
             rc |= s.apply(&f);
         }

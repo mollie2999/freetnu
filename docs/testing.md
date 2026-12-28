@@ -153,6 +153,9 @@ lists of its own): `tests/qemu/i915.txt`, with `tests/progs/i915test.c` and
 `tests/progs/drmabi.c`, both also built for 32 bits, where the structures of the
 requests are laid out differently.
 
+`tests/qemu/gfx.sh [ISO] [TEST...]` makes the disk and runs all of these, and the test
+of a second GPU's power below.
+
 What programs may do to each other through `/dev/dri/card0` needs no simulated card:
 `tests/qemu/drmown.txt` (buffers, framebuffers, the display, sizes and memory) and
 `tests/qemu/handover.txt` (tnu-logind gives the display to the next compositor

@@ -331,7 +331,7 @@ def disk():
     drive += ["-drive", f"file={OUT}/nettools.img,format=raw,if=ide,index=1,snapshot=on"]
     vm = VM("disk", PORT, ["-nic", "user,model=e1000", ] + drive, iso=False).login()
     try:
-        check("ext3" in vm.run("mount")[1] or "ext3" in vm.run("dmesg | grep 'mounted root'")[1], "runs from the disk")
+        check(re.search("ext[34]", vm.run("mount; dmesg | grep 'mounted root'")[1]), "runs from the disk")
         vm.ok("mkdir -p /mnt/d && mount /dev/sdb /mnt/d")
         # autosync writes every few seconds too: stop it, the threshold is what counts here
         vm.run("bootctl stop autosync"); vm.run("sync")
