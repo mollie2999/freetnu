@@ -2,13 +2,14 @@
 //! to a chroot.
 //!
 //! The global tree has its mounts grafted into it (vfs::mount_node), so an
-//! ordinary task's paths need no mount table: vfs::lookup is all they use.
-//! A task in a mount namespace or a chroot has a `View` instead, and its
-//! paths are walked here one component at a time. The walk keeps the chain
-//! of directories it came through, so ".." goes back to where it came from
-//! and never above the task's root, whatever a symlink says or whoever
-//! renames a directory meanwhile. Mounts are found by the directory they
-//! are on (the node, not its path), as on Linux: renaming uncovers nothing.
+//! ordinary task's paths need no mount table: vfs::follow is all most of them
+//! use. A task in a mount namespace or a chroot has a `View` instead, and its
+//! paths are walked here one component at a time, as are those of ordinary
+//! tasks that go back up behind a link or through the links of /proc. The walk
+//! keeps the chain of directories it came through, so ".." goes back to where
+//! it came from and never above the task's root, whatever a symlink says or
+//! whoever renames a directory meanwhile. Mounts are found by the directory
+//! they are on (the node, not its path), as on Linux: renaming uncovers nothing.
 use super::vfs::{self, Kind, Node};
 use crate::proc::cred::{same_ns, UserNsRef};
 use alloc::collections::{BTreeMap, BTreeSet};
@@ -55,7 +56,7 @@ pub struct Mnt {
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(32);
 /// mountinfo ids of the global root and the filesystems made at boot
-const ROOT_ID: u64 = 20;
+pub const ROOT_ID: u64 = 20;
 
 impl Mnt {
     pub fn new(node: Arc<Node>, root: &str, fstype: &str, source: &str, flags: u32) -> Arc<Mnt> {
@@ -76,6 +77,9 @@ impl Mnt {
     }
     pub fn flags(&self) -> u32 { self.flags.load(Relaxed) }
     pub fn ro(&self) -> bool { self.flags() & RO != 0 }
+    pub fn is_overlay(&self) -> bool { self.fstype == "overlay" }
+    /// A /proc: most of its directories are made anew for each look.
+    pub fn is_proc(&self) -> bool { self.fstype == "proc" }
 }
 
 /// The last mount of a volume can go under any lock (a task that exits):
@@ -100,7 +104,7 @@ pub struct Loc { pub node: Arc<Node>, pub mnt: Arc<Mnt> }
 
 impl Loc {
     fn root_of(mnt: &Arc<Mnt>) -> Loc { Loc { node: mnt.node.clone(), mnt: mnt.clone() } }
-    fn same(&self, o: &Loc) -> bool { Arc::ptr_eq(&self.node, &o.node) && self.mnt.id == o.mnt.id }
+    pub fn same(&self, o: &Loc) -> bool { Arc::ptr_eq(&self.node, &o.node) && self.mnt.id == o.mnt.id }
     pub fn is_mount_root(&self) -> bool { Arc::ptr_eq(&self.node, &self.mnt.node) }
 }
 
@@ -118,6 +122,10 @@ fn same_mnt_ns(a: &Option<Arc<MountNs>>, b: &Option<Arc<MountNs>>) -> bool {
 
 impl Pos {
     fn at(ns: Option<Arc<MountNs>>, loc: Loc) -> Pos { Pos { ns, chain: alloc::vec![(String::new(), loc)] } }
+    /// A place of the global tree with nothing known above it.
+    pub fn alone(path: &str, loc: Loc) -> Pos { Pos { ns: None, chain: alloc::vec![(String::from(path), loc)] } }
+    /// Is the way there from the root known?
+    pub fn whole(&self) -> bool { self.ns.is_some() || self.chain[0].1.same(&global_root()) }
     pub fn last(&self) -> &Loc { &self.chain[self.chain.len() - 1].1 }
     /// Index of `root` in the chain; None: not below it.
     fn floor(&self, root: &Pos) -> Option<usize> {
@@ -144,7 +152,7 @@ impl Pos {
         self.chain.windows(2).any(|w| vfs::proc_space(w[0].1.node.ino).is_some() && (matches!(w[1].0.as_str(), "self" | "thread-self") || w[1].0.parse::<u32>().is_ok()))
     }
     /// Path of the last place inside its own mount ("" for its root).
-    fn in_mount(&self) -> String {
+    pub fn in_mount(&self) -> String {
         let id = self.last().mnt.id;
         let mut i = self.chain.len();
         while i > 0 && self.chain[i - 1].1.mnt.id == id && !self.chain[i - 1].1.is_mount_root() { i -= 1; }
@@ -155,7 +163,7 @@ impl Pos {
 }
 
 /// The initial namespace's root.
-fn global_root() -> Loc {
+pub fn global_root() -> Loc {
     static ROOT: Mutex<Option<Arc<Mnt>>> = Mutex::new(None);
     let node = vfs::root();
     let mut g = ROOT.lock();
@@ -199,17 +207,26 @@ pub fn beneath<'a>(path: &'a str, top: &str) -> Option<&'a str> {
     path.strip_prefix(top).filter(|r| r.is_empty() || r.starts_with('/'))
 }
 
-/// Mount flags at a canonical path of the global tree.
-pub fn global_flags(path: &str) -> u32 {
-    let mut best = (0, 0);
-    for (t, _, _, f) in statics() { if beneath(path, t).is_some() { best = (t.len(), f); } }
-    for m in vfs::MOUNTS.lock().iter() { if m.target.len() >= best.0 && beneath(path, &m.target).is_some() { best = (m.target.len(), m.mnt.flags()); } }
-    best.1
+/// The same as mounts, each with the directory it is in and its name there.
+static BOOT: Mutex<Vec<(Arc<Node>, String, Arc<Mnt>)>> = Mutex::new(Vec::new());
+/// Before the first program starts: the root and what is in it are in place.
+pub fn boot() {
+    let mut v = Vec::new();
+    for (i, (t, fst, src, f)) in statics().into_iter().enumerate() {
+        let (dir, name) = vfs::split_parent(t);
+        let (Ok(dir), Ok(node)) = (vfs::lookup(&dir, true), vfs::lookup(t, true)) else { continue };
+        dir.mounts.store(true, Relaxed);
+        v.push((dir, name, Mnt::with(ROOT_ID + 1 + i as u64, node, "/", fst, src, f, 0, None)));
+    }
+    *BOOT.lock() = v;
 }
 
-/// Is there a mount in it, but for those made at boot, on which nothing is
-/// executed?
-pub fn any_noexec() -> bool { vfs::MOUNTS.lock().iter().any(|m| m.mnt.flags() & NOEXEC != 0) }
+/// What is mounted at entry `name` of `dir` in the global tree.
+pub fn over(dir: &Arc<Node>, name: &str) -> Option<Arc<Mnt>> {
+    // (nearly every directory has nothing mounted in it)
+    if !dir.mounts.load(Relaxed) { return None; }
+    vfs::graft(dir, name).or_else(|| BOOT.lock().iter().find(|b| Arc::ptr_eq(&b.0, dir) && b.1 == name).map(|b| b.2.clone()))
+}
 
 // ------------------------------------------------------------ namespaces
 
@@ -374,11 +391,15 @@ impl Table {
 
 /// Path from directory `top` to `node`, by searching the directories in
 /// memory (one that is held is always in memory).
-pub fn find_below(top: &Arc<Node>, node: &Arc<Node>) -> Option<String> {
+pub fn find_below(top: &Arc<Node>, node: &Arc<Node>) -> Option<String> { find_near(top, node, &mut usize::MAX) }
+/// The same in no more than `left` directories.
+fn find_near(top: &Arc<Node>, node: &Arc<Node>, left: &mut usize) -> Option<String> {
     if Arc::ptr_eq(top, node) { return Some(String::new()); }
     let mut seen = BTreeSet::new();
     let mut todo = alloc::vec![(top.clone(), String::new())];
     while let Some((d, path)) = todo.pop() {
+        if *left == 0 { return None; }
+        *left -= 1;
         // a bind mount of the global tree can contain itself
         if !seen.insert(d.ino) { continue; }
         let g = d.inner.lock();
@@ -682,7 +703,7 @@ impl MountNs {
 
 /// unshare(CLONE_NEWNS), clone: the view and working directory of a task
 /// in a new namespace that `owner` owns, made from its present ones.
-pub fn unshare(view: Option<&View>, cwd: &str, cwd_at: Option<&Arc<Pos>>, owner: UserNsRef) -> Result<(Arc<View>, Option<Arc<Pos>>), i64> {
+pub fn unshare(view: Option<&View>, cwd: (&str, Option<&Loc>), cwd_at: Option<&Arc<Pos>>, owner: UserNsRef) -> Result<(Arc<View>, Option<Arc<Pos>>), i64> {
     if let Some(ns) = view.and_then(|v| v.ns.as_ref()) {
         let v = view.unwrap();
         let (new, map) = ns.copy(owner.clone());
@@ -713,7 +734,11 @@ pub fn unshare(view: Option<&View>, cwd: &str, cwd_at: Option<&Arc<Pos>>, owner:
         Some(Arc::new(pos))
     };
     let root = match view { Some(v) => find(&v.root.names(1), Some(&v.root.last().node)).ok_or(EINVAL)?, None => Arc::new(top.clone()) };
-    let old = match cwd_at { Some(c) => find(&c.names(1), Some(&c.last().node)).or_else(|| Some(c.clone())), None => find(cwd, None) };
+    let old = match cwd_at { Some(c) => find(&c.names(1), Some(&c.last().node)).or_else(|| Some(c.clone())), None => {
+        // (by where it is now: its name may lead somewhere else)
+        let now = cwd.1.and_then(|l| settle(cwd.0, l)).map(|p| p.global_path());
+        find(now.as_deref().unwrap_or(cwd.0), cwd.1.filter(|l| !l.mnt.is_proc()).map(|l| &l.node))
+    } };
     let cwd = old.or_else(|| Some(root.clone()));
     Ok((Arc::new(View { ns: Some(new), root, jail: view.is_some_and(|v| v.jail) }), cwd))
 }
@@ -788,9 +813,7 @@ pub fn deleted(dir: &Arc<Node>, name: &str, node: &Arc<Node>, last: bool) {
 }
 
 /// Is entry `name` of `dir` a mount of the global tree?
-pub fn is_graft(dir: &Arc<Node>, name: &str) -> bool {
-    vfs::graft(dir, name).is_some() || Arc::ptr_eq(dir, &vfs::root()) && statics().iter().any(|s| s.0[1..] == *name)
-}
+pub fn is_graft(dir: &Arc<Node>, name: &str) -> bool { over(dir, name).is_some() }
 
 /// Follow `path` from `start`, ".." not going above chain index `floor`,
 /// absolute symlinks starting again at `root`.
@@ -844,8 +867,8 @@ fn steps(root: &Pos, start: Pos, floor: usize, path: &str, follow: bool, may_sea
                 (ns, chain) = (p.ns, p.chain);
                 continue;
             }
-            if let Some((path, at, node)) = own_exe(&chain, &c)? {
-                let p = match at { Some(p) => (*p).clone(), None => Pos { ns: None, chain: alloc::vec![(path, Loc { node, mnt: global_root().mnt })] } };
+            if let Some((path, at, l)) = own_exe(&chain, &c)? {
+                let p = match at { Some(p) => (*p).clone(), None => Pos::alone(&path, l) };
                 match p.floor(root) { Some(i) => floor = i, None => floor = p.chain.len() - 1 }
                 (ns, chain) = (p.ns, p.chain);
                 continue;
@@ -856,6 +879,7 @@ fn steps(root: &Pos, start: Pos, floor: usize, path: &str, follow: bool, may_sea
                 continue;
             }
             if t.is_empty() { return Err(ENOENT); }
+            if todo.is_empty() && may_search.is_some() && !vfs::trusted(&cur.node, &node) { return Err(EACCES); }
             if t.starts_with('/') && how & BENEATH != 0 { return Err(EXDEV); }
             if t.starts_with('/') && how & NO_XDEV != 0 && root.last().mnt.id != cur.mnt.id { return Err(EXDEV); }
             if t.starts_with('/') { (ns, chain, floor) = (root.ns.clone(), root.chain.clone(), root.chain.len() - 1); }
@@ -865,7 +889,7 @@ fn steps(root: &Pos, start: Pos, floor: usize, path: &str, follow: bool, may_sea
         let l = Loc { node, mnt: cur.mnt.clone() };
         let l = match &ns {
             Some(n) => n.cross(l, Some((&cur.node, &c))),
-            None => match vfs::graft(&cur.node, &c) { Some(m) => Loc { node: l.node, mnt: m }, None => l },
+            None => match over(&cur.node, &c) { Some(m) => Loc { node: l.node, mnt: m }, None => l },
         };
         if how & NO_XDEV != 0 && l.mnt.id != cur.mnt.id { return Err(EXDEV); }
         chain.push((c, l));
@@ -882,14 +906,14 @@ fn magic(chain: &[(String, Loc)]) -> bool {
 /// its path, its place and the file itself. `space`: whose /proc it is.
 /// EACCES: it is there, but not for the caller (programs tell that from
 /// ENOENT, a task that ended).
-pub type Exe = (String, Option<Arc<Pos>>, Arc<Node>);
-pub fn exe_of(who: &str, space: u64) -> Result<Option<Exe>, i64> {
+pub type Exe = (String, Option<Arc<Pos>>, Loc);
+fn exe_of(who: &str, space: u64) -> Result<Option<Exe>, i64> {
     use crate::proc;
     let Some(pid) = proc::ns::named(who, space) else { return Ok(None) };
     let g = proc::PROCS.lock();
     let (Some(p), Some(me)) = (g.get(&pid), g.get(&proc::current_pid())) else { return Ok(None) };
     if !proc::cred::may_look(me, p) { return Err(EACCES); }
-    Ok(p.exe_node.clone().map(|n| (p.exe.clone(), p.exe_at.clone(), n)))
+    Ok(p.exe_in.clone().map(|l| (p.exe.clone(), p.exe_at.clone(), l)))
 }
 
 /// The task a directory of /proc is about, if `chain` ends in PID/`dir`, or
@@ -902,29 +926,34 @@ fn proc_dir<'a>(chain: &'a [(String, Loc)], thread: bool) -> Option<(&'a str, u6
     Some((&who.0, space))
 }
 
-/// `name` in /proc/PID: the program.
-fn own_exe(chain: &[(String, Loc)], name: &str) -> Result<Option<Exe>, i64> {
-    let n = chain.len();
-    if name != "exe" || n < 2 { return Ok(None); }
-    match vfs::proc_space(chain[n - 2].1.node.ino) { Some(s) => exe_of(&chain[n - 1].0, s), None => Ok(None) }
+/// The task whose directory in /proc `chain` ends in, PID or PID/task/TID.
+fn proc_task(chain: &[(String, Loc)]) -> Option<(&str, u64)> {
+    let i = chain.iter().rposition(|(_, l)| vfs::proc_space(l.node.ino).is_some())?;
+    let who = match &chain[i + 1..] { [p] => p, [_, t, tid] if t.0 == "task" => tid, _ => return None };
+    Some((&who.0, vfs::proc_space(chain[i].1.node.ino)?))
 }
 
-/// `root` or `cwd` in /proc/PID: the directory itself, also when the task
-/// lives among other mounts than the caller (its text means nothing then).
-fn own_place(chain: &[(String, Loc)], name: &str) -> Result<Option<Pos>, i64> {
-    if name != "root" && name != "cwd" { return Ok(None); }
-    let Some((who, space)) = chain.len().checked_sub(2).and_then(|i| Some((&chain[i + 1].0, vfs::proc_space(chain[i].1.node.ino)?))) else { return Ok(None) };
-    Ok(match place_of(who, space, name)? { None if name == "root" => Some(Pos::at(None, global_root())), p => p })
+/// `name` in /proc/PID: the program.
+fn own_exe(chain: &[(String, Loc)], name: &str) -> Result<Option<Exe>, i64> {
+    if name != "exe" { return Ok(None); }
+    match proc_task(chain) { Some((who, space)) => exe_of(who, space), None => Ok(None) }
 }
-/// The root or working directory of the task `who` in the /proc of `space`,
-/// if it is not that of ordinary tasks and the caller may see it.
-pub fn place_of(who: &str, space: u64, name: &str) -> Result<Option<Pos>, i64> {
+
+/// `root` or `cwd` in /proc/PID: the directory itself, whatever its text leads
+/// to for the caller, who may live among other mounts.
+fn own_place(chain: &[(String, Loc)], name: &str) -> Result<Option<Pos>, i64> {
     use crate::proc;
+    if name != "root" && name != "cwd" { return Ok(None); }
+    let Some((who, space)) = proc_task(chain) else { return Ok(None) };
     let Some(pid) = proc::ns::named(who, space) else { return Ok(None) };
-    let g = proc::PROCS.lock();
-    let (Some(t), Some(me)) = (g.get(&pid), g.get(&proc::current_pid())) else { return Ok(None) };
-    if !proc::cred::may_look(me, t) { return Err(EACCES); }
-    Ok(if name == "root" { t.view.as_ref().map(|v| (*v.root).clone()) } else { t.cwd_at.as_ref().map(|p| (**p).clone()) })
+    let (at, text, here) = {
+        let g = proc::PROCS.lock();
+        let (Some(t), Some(me)) = (g.get(&pid), g.get(&proc::current_pid())) else { return Ok(None) };
+        if !proc::cred::may_look(me, t) { return Err(EACCES); }
+        if name == "root" { return Ok(Some(t.view.as_ref().map_or_else(|| Pos::at(None, global_root()), |v| (*v.root).clone()))); }
+        (t.cwd_at.clone(), t.cwd.clone(), t.cwd_in.clone())
+    };
+    Ok(at.map(|p| (*p).clone()).or_else(|| here.map(|l| place(&text, &l))))
 }
 
 /// `name` in the directory /proc/PID/fd: that file; in /proc/PID/ns: that
@@ -936,7 +965,7 @@ fn own_fd(chain: &[(String, Loc)], name: &str) -> Result<Option<super::file::Fil
     fd_of(who, space, dir == "ns", name)
 }
 /// The open file `name` (or the namespace) of the task `who` in the /proc of `space`.
-pub fn fd_of(who: &str, space: u64, ns: bool, name: &str) -> Result<Option<super::file::FileRef>, i64> {
+fn fd_of(who: &str, space: u64, ns: bool, name: &str) -> Result<Option<super::file::FileRef>, i64> {
     use crate::proc;
     let Some(pid) = proc::ns::named(who, space) else { return Ok(None) };
     if ns { return match proc::ns::open(pid, name) { Ok(f) => Ok(Some(f)), Err(-1) => Err(EACCES), Err(_) => Ok(None) }; }
@@ -951,13 +980,43 @@ pub fn fd_of(who: &str, space: u64, ns: bool, name: &str) -> Result<Option<super
     Ok(f)
 }
 
-/// Where an open file is. One opened by an ordinary task has no chain: it
-/// stands alone.
+/// Where an open file is.
 pub fn file_pos(f: &super::file::FileRef) -> Option<Pos> {
-    let g = f.lock();
-    if let Some(p) = &g.at { return Some((**p).clone()); }
-    let super::file::FileKind::Node(node) = &g.kind else { return None };
-    Some(Pos { ns: None, chain: alloc::vec![(g.path.clone(), Loc { node: node.clone(), mnt: global_root().mnt })] })
+    let (at, path) = { let g = f.lock(); (g.at.clone(), g.path.clone()) };
+    if let Some(p) = at { return Some((*p).clone()); }
+    // (the walk is made with the file unlocked)
+    Some(place(&path, &super::file::loc(f)?))
+}
+
+/// The place `l` of the global tree with the directories above it. `text` is
+/// the path it was reached by; others may have given that name to something
+/// else since, and then it is looked for near there.
+pub fn settle(text: &str, l: &Loc) -> Option<Pos> {
+    let r = Pos::at(None, global_root());
+    let walk = |t: &str, follow| match steps(&r, r.clone(), 0, t, follow, None, NO_MAGICLINKS) {
+        // (what is in /proc/PID is another node each time)
+        Ok(Found { pos, missing: None, file: None }) if pos.last().same(l) || l.mnt.is_proc() && pos.last().mnt.id == l.mnt.id => Some(pos),
+        _ => None,
+    };
+    walk(text, true).or_else(|| walk(text, false)).or_else(|| walk(&moved(text, &l.node)?, true))
+}
+/// The same, or `l` alone, with nothing above it, if it cannot be found.
+pub fn place(text: &str, l: &Loc) -> Pos { settle(text, l).unwrap_or_else(|| Pos::alone(text, l.clone())) }
+
+/// Where directory `node` is, which had the path `text` before it or one above
+/// it was renamed: most often it is still near.
+fn moved(text: &str, node: &Arc<Node>) -> Option<String> {
+    { let g = node.inner.lock(); if g.nlink == 0 || !matches!(g.kind, Kind::Dir(_)) { return None; } }
+    let mut up = alloc::vec![(String::new(), vfs::root())];
+    for c in text.split('/').filter(|c| !c.is_empty()) {
+        let (path, dir) = &up[up.len() - 1];
+        let Some(n) = vfs::child(dir, c).filter(|n| n.is_dir()) else { break };
+        let path = format!("{}/{}", path, c);
+        up.push((path, n));
+    }
+    // (looking through a whole disk would keep the others waiting)
+    let mut left = 4096;
+    up.iter().rev().find_map(|(path, dir)| find_near(dir, node, &mut left).map(|p| format!("{}{}", path, p)))
 }
 
 // ------------------------------------------------------------ /proc/mounts, mountinfo

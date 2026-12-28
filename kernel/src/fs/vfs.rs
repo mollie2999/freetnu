@@ -1,11 +1,11 @@
 //! In-memory VFS (the live system's root filesystem). Nodes are reference
 //! counted so hard links are simply the same node in several directories.
-use super::mount::Mnt;
+use super::mount::{self, Loc, Mnt};
 use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use spin::Mutex;
 
 pub const S_IFMT: u32 = 0o170000;
@@ -152,7 +152,9 @@ pub struct Node {
     pub inner: Mutex<Inner>,
     /// An overlay has shown it, a file of a lower directory: it is changed by
     /// its name in that directory, and by no other way.
-    pub lower: core::sync::atomic::AtomicBool,
+    pub lower: AtomicBool,
+    /// Something is mounted at one of its entries, or was.
+    pub mounts: AtomicBool,
 }
 
 static NEXT_INO: AtomicU64 = AtomicU64::new(1);
@@ -176,7 +178,8 @@ impl Node {
     pub fn new(kind: Kind, mode: u32, uid: u32, gid: u32) -> Arc<Node> { Node::numbered(NEXT_INO.fetch_add(1, Ordering::Relaxed), kind, mode, uid, gid) }
     fn numbered(ino: u64, kind: Kind, mode: u32, uid: u32, gid: u32) -> Arc<Node> {
         Arc::new_cyclic(|me| Node {
-            lower: core::sync::atomic::AtomicBool::new(false),
+            lower: AtomicBool::new(false),
+            mounts: AtomicBool::new(false),
             ino,
             inner: Mutex::new(Inner { kind, mode, uid, gid, mtime: crate::time::now(), nlink: 1, ver: NEXT_VER.fetch_add(1, Ordering::Relaxed), dirty_from: 0,
                 on_disk: false, loaded: true, disk: 0, disk_size: 0, saved_ver: 0, img: 0, vol: 0,
@@ -234,10 +237,6 @@ pub fn proc_space(ino: u64) -> Option<u64> {
 /// it is entry `name` of `dir`.
 pub struct Mount { pub target: String, pub mnt: Arc<Mnt>, pub original: Arc<Node>, dir: Arc<Node>, name: String }
 pub static MOUNTS: Mutex<Vec<Mount>> = Mutex::new(Vec::new());
-/// How many of them are read-only by a flag of their own (bind mounts).
-/// Paths need the slower walk of fs::mount only while there are some.
-static RO_MOUNTS: AtomicUsize = AtomicUsize::new(0);
-pub fn restricted() -> bool { RO_MOUNTS.load(Ordering::Relaxed) != 0 }
 
 /// Counts changes of the mount table (poll on /proc/mounts and mountinfo).
 static MOUNT_EVENT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
@@ -262,13 +261,11 @@ pub fn mount_node(target: &str, mnt: Arc<Mnt>) -> Result<(), i64> {
         m.insert(name.clone(), node);
         old
     };
+    dir.mounts.store(true, Ordering::Relaxed);
     MOUNTS.lock().push(Mount { target: target.to_string(), mnt, original, dir, name });
-    count_ro();
     mount_changed();
     Ok(())
 }
-
-fn count_ro() { RO_MOUNTS.store(MOUNTS.lock().iter().filter(|m| m.mnt.ro()).count(), Ordering::Relaxed); }
 
 /// Undo the last mount on `target`; returns it.
 pub fn umount(target: &str) -> Result<Arc<Mnt>, i64> {
@@ -276,7 +273,6 @@ pub fn umount(target: &str) -> Result<Arc<Mnt>, i64> {
     let idx = mounts.iter().rposition(|m| m.target == target).ok_or(-22i64)?;
     let m = mounts.remove(idx);
     drop(mounts);
-    count_ro();
     mount_changed();
     if let Kind::Dir(map) = &mut m.dir.inner.lock().kind { map.insert(m.name.clone(), m.original.clone()); }
     Ok(m.mnt)
@@ -287,7 +283,6 @@ pub fn is_mountpoint(target: &str) -> bool { MOUNTS.lock().iter().any(|m| m.targ
 /// MS_REMOUNT | MS_BIND on a mount of the global tree.
 pub fn set_mount_flags(target: &str, flags: u32) -> Result<(), i64> {
     { let g = MOUNTS.lock(); g.iter().rev().find(|m| m.target == target).ok_or(-22i64)?.mnt.flags.store(flags, Ordering::Relaxed); }
-    count_ro();
     mount_changed();
     Ok(())
 }
@@ -427,149 +422,87 @@ const MAX_LINKS: u32 = 40;
 /// which may always.
 pub type Search<'a> = Option<&'a dyn Fn(&Node) -> bool>;
 
-/// A way through the tree: the directories below the root it has come through,
-/// links not among them.
-struct Way<'a> { chain: Vec<(String, Arc<Node>)>, links: u32, search: Search<'a> }
+/// Where a path led.
+pub struct Trail {
+    /// None: nothing has the last name
+    pub at: Option<Loc>,
+    /// The directory in which the last name was looked for, and that name.
+    /// None: the path had no names, it is the place it began at.
+    pub dir: Option<(Loc, String)>,
+    /// Was there a symbolic link that was followed?
+    pub links: bool,
+}
 
-impl<'a> Way<'a> {
-    fn new(search: Search<'a>) -> Way<'a> { Way { chain: Vec::new(), links: 0, search } }
-    fn last(&self) -> Arc<Node> { self.chain.last().map_or_else(root, |c| c.1.clone()) }
+/// Is there still a name in this rest of a path?
+fn more(rest: &str) -> bool { rest.split('/').any(|c| !c.is_empty() && c != ".") }
 
-    /// In the directory of a task in /proc: whose?
-    fn task(&self) -> Option<u32> {
-        let i = self.chain.iter().rposition(|(_, n)| proc_space(n.ino).is_some())?;
-        crate::proc::ns::named(&self.chain.get(i + 1)?.0, proc_space(self.chain[i].1.ino)?)
-    }
-
-    /// Go on along `path` (from the root if it is absolute). The last name may
-    /// be missing, which is returned, and be a link that is not followed.
-    /// Every link is counted once, so this takes as long as the names are many.
-    fn go(&mut self, path: &str, follow: bool) -> Result<Option<String>, i64> {
-        fn names(p: &str, ask: bool) -> impl Iterator<Item = (String, bool)> + '_ { p.split('/').rev().filter(|c| !c.is_empty() && *c != ".").map(move |c| (String::from(c), ask)) }
-        if path.starts_with('/') { self.chain.clear(); }
-        let mut todo: Vec<(String, bool)> = names(path, true).collect();
-        while let Some((c, ask)) = todo.pop() {
-            let cur = self.last();
+/// Go along `path` from `at` on. The last name may be missing, or be a link that
+/// is not followed. Nothing is written down on the way, which most paths do not
+/// need. None: this one does (it goes back up, or through the links of /proc),
+/// and fs::mount has to walk it.
+pub fn follow(at: Loc, path: &str, follow: bool, search: Search) -> Result<Option<Trail>, i64> {
+    let Loc { node: mut cur, mut mnt } = at;
+    // what is left to go: of `path`, or of a link's text and what follows it
+    let (mut text, mut pos, mut links) = (alloc::borrow::Cow::Borrowed(path), 0, 0);
+    let mut proc = mnt.is_proc();
+    let mut dir = None;
+    loop {
+        while text.as_bytes().get(pos) == Some(&b'/') { pos += 1; }
+        if pos == text.len() { break; }
+        let c = text[pos..].split('/').next().unwrap_or("");
+        pos += c.len();
+        if c == "." { continue; }
+        if c == ".." { return Ok(None); }
+        if search.is_some_and(|f| !f(&cur)) { return Err(if cur.is_dir() { -13 } else { -20 }); }
+        let rest = &text[pos..];
+        let last = !more(rest);
+        let top = proc_space(cur.ino).is_some();
+        proc |= top;
+        let Some(next) = child(&cur, c) else {
             if !cur.is_dir() { return Err(-20); }
-            if ask && self.search.is_some_and(|f| !f(&cur)) { return Err(-13); }
-            if c == ".." { self.chain.pop(); continue; }
-            let Some(next) = child(&cur, &c) else { return if todo.is_empty() { Ok(Some(c)) } else { Err(-2) } };
-            let to = match &next.inner.lock().kind { Kind::Symlink(t) if follow || !todo.is_empty() => Some(t.clone()), _ => None };
-            let Some(to) = to else { self.chain.push((c, next)); continue };
-            self.links += 1;
-            if self.links > MAX_LINKS { return Err(-40); } // ELOOP
+            // (a directory that was removed takes no new entries)
+            if !last || cur.inner.lock().nlink == 0 { return Err(-2); }
+            dir = Some((Loc { node: cur, mnt }, String::from(c)));
+            return Ok(Some(Trail { at: None, dir, links: links > 0 }));
+        };
+        let to = match &next.inner.lock().kind { Kind::Symlink(t) if follow || !last => Some(t.clone()), _ => None };
+        if let Some(mut to) = to {
+            // (those in the directory of a task are the thing itself)
+            if proc && !top { return Ok(None); }
+            links += 1;
+            if links > MAX_LINKS { return Err(-40); } // ELOOP
             if to.is_empty() { return Err(-2); }
-            // the links in /proc/PID mean the file itself: whoever may look at
-            // the task needs no permission on the way there
-            let mut ask = ask;
-            if let (true, Some(pid)) = (ask && self.search.is_some(), self.task()) {
-                if crate::syscall::pidfd::may_look(pid).is_err() { return Err(-13); }
-                ask = false;
-            }
-            if to.starts_with('/') { self.chain.clear(); }
-            todo.extend(names(&to, ask));
+            if last && search.is_some() && !trusted(&cur, &next) { return Err(-13); }
+            if to.starts_with('/') { Loc { node: cur, mnt } = mount::global_root(); proc = false; }
+            to.push_str(rest);
+            (text, pos) = (alloc::borrow::Cow::Owned(to), 0);
+            continue;
         }
-        Ok(None)
+        let over = mount::over(&cur, c);
+        let was = core::mem::replace(&mut cur, next);
+        if last { dir = Some((Loc { node: was, mnt: mnt.clone() }, String::from(c))); }
+        if let Some(m) = over { proc = m.is_proc(); mnt = m; }
+        if last { break; }
     }
-
-    fn text(&self) -> String {
-        if self.chain.is_empty() { return String::from("/"); }
-        let mut s = String::new();
-        for (c, _) in &self.chain { s.push('/'); s.push_str(c); }
-        s
-    }
+    // a name for something in /proc must go on meaning the same: without links
+    if proc && links > 0 { return Ok(None); }
+    Ok(Some(Trail { at: Some(Loc { node: cur, mnt }), dir, links: links > 0 }))
 }
 
-/// Through `base` and then `path` by the names alone: its text, if there is no
-/// link on the way, nothing is missing and `search` allows it all.
-/// Most paths are like this, and this writes nothing down for each name; what
-/// is wrong with the others, `Way` finds out.
-fn plain(base: &str, path: &str, search: Search) -> Option<String> {
-    let mut s = String::with_capacity(base.len() + path.len() + 2);
-    // the directories above, as many as ".." can still lead back to
-    let ups = path.split('/').filter(|c| *c == "..").count();
-    let mut above: Vec<Arc<Node>> = Vec::new();
-    let mut cur = root();
-    for (part, search) in [(base, None), (path, search)] {
-        for c in part.split('/').filter(|c| !c.is_empty() && *c != ".") {
-            if search.is_some_and(|f| !f(&cur)) { return None; }
-            if c == ".." {
-                if !cur.is_dir() { return None; }
-                if let Some(up) = above.pop() { cur = up; s.truncate(s.rfind('/')?); }
-                continue;
-            }
-            let next = child(&cur, c)?;
-            if matches!(next.inner.lock().kind, Kind::Symlink(_)) { return None; }
-            let dir = core::mem::replace(&mut cur, next);
-            if ups > 0 {
-                if above.len() > 2 * ups { above.drain(..above.len() - ups); }
-                above.push(dir);
-            }
-            s.push('/');
-            s.push_str(c);
-        }
-    }
-    Some(s)
-}
-
-/// `path` below `base` like `normalize`, but ".." after a symbolic link to a
-/// directory is the parent of that directory, not the place of the link. And
-/// how much of the text (in bytes) needs no more asking for permission: `base`,
-/// where the caller is already, and what has been gone through here.
-pub fn physical(base: &str, path: &str, search: Search) -> Result<(String, usize), i64> {
-    let base = if path.starts_with('/') { "" } else { base };
-    let len = |s: &str| if s == "/" { 0 } else { s.len() };
-    let mut last = None;
-    let mut at = 0;
-    for c in path.split('/') { at += c.len(); if c == ".." { last = Some(at); } at += 1; }
-    let Some(last) = last else {
-        let s = normalize(base, path);
-        // (the working directory is nearly always written as `normalize` would)
-        let known = if s.starts_with(base) && matches!(s.as_bytes().get(base.len()), None | Some(b'/')) { base.len() } else { len(&normalize("/", base)) };
-        return Ok((s, known));
-    };
-    if let Some(mut s) = plain(base, &path[..last], search) {
-        let known = s.len();
-        for c in path[last..].split('/').filter(|c| !c.is_empty() && *c != ".") { s.push('/'); s.push_str(c); }
-        if s.is_empty() { s.push('/'); }
-        return Ok((s, known));
-    }
-    let mut way = Way::new(None);
-    // the names as they were given, and which of them are links
-    let mut text: Vec<(String, bool)> = Vec::new();
-    let mut step = |way: &mut Way, c: &str| -> Result<bool, i64> {
-        if c.is_empty() || c == "." { return Ok(true); }
-        if c == ".." {
-            let link = text.pop().is_some_and(|t| t.1);
-            way.go(c, true)?;
-            if link { text = way.chain.iter().map(|c| (c.0.clone(), false)).collect(); }
-            return Ok(true);
-        }
-        let n = way.links;
-        if way.go(c, true)?.is_some() { return Ok(false); }
-        text.push((String::from(c), way.links != n));
-        Ok(true)
-    };
-    for c in base.split('/') {
-        // (the working directory is gone: by its text, asking all the way)
-        if !step(&mut way, c).unwrap_or(false) { return Ok((normalize(base, path), 0)); }
-    }
-    way.search = search;
-    for c in path[..last].split('/') { if !step(&mut way, c)? { return Err(-2); } }
-    let mut s = String::with_capacity(path.len() + 2);
-    for (c, _) in &text { s.push('/'); s.push_str(c); }
-    let known = s.len();
-    for c in path[last..].split('/').filter(|c| !c.is_empty() && *c != ".") { s.push('/'); s.push_str(c); }
-    if s.is_empty() { s.push('/'); }
-    Ok((s, known))
+/// May the caller follow `link` at the end of a path? In a directory where all
+/// can make files (/tmp) only its own links and those of the directory's owner:
+/// others put them there to have files changed that they cannot change.
+pub fn trusted(dir: &Node, link: &Node) -> bool {
+    let owner = { let g = dir.inner.lock(); if g.mode & 0o1002 != 0o1002 { return true; } g.uid };
+    let by = link.inner.lock().uid;
+    by == owner || by == crate::proc::with_current(|p| p.uid)
 }
 
 /// `path` (absolute) with every symbolic link resolved; as it is if it leads
 /// nowhere.
 pub fn real(path: &str) -> String {
-    if let Some(s) = plain("", path, None) { return if s.is_empty() { String::from("/") } else { s }; }
-    let mut w = Way::new(None);
-    match w.go(path, true) { Ok(None) => w.text(), _ => String::from(path) }
+    let r = mount::global_pos();
+    match mount::walk(&r, (*r).clone(), 0, path, true, None) { Ok(mount::Found { pos, missing: None, file: None }) => pos.global_path(), _ => String::from(path) }
 }
 
 pub fn split_parent(abs: &str) -> (String, String) {
@@ -580,45 +513,12 @@ pub fn split_parent(abs: &str) -> (String, String) {
     }
 }
 
-/// Resolve an absolute normalized path. Follows symlinks (also the last
-/// component when `follow` is set).
-pub fn lookup(abs: &str, follow: bool) -> Result<Arc<Node>, i64> { lookup_as(abs, follow, 0, None) }
-
-/// The same for a program: from byte `from` of the path on it is asked about
-/// every directory in which a name is looked for (see `physical`).
-pub fn lookup_as(abs: &str, follow: bool, from: usize, search: Search) -> Result<Arc<Node>, i64> {
-    let mut cur = root();
-    // what is left to go: of `abs`, or of a link's text and what follows it
-    let (mut text, mut pos, mut links) = (alloc::borrow::Cow::Borrowed(abs), 0, 0);
-    let mut proc = false;
-    loop {
-        let ask = links > 0 || pos >= from;
-        while text.as_bytes().get(pos) == Some(&b'/') { pos += 1; }
-        if pos == text.len() { return Ok(cur); }
-        let c = text[pos..].split('/').next().unwrap_or("");
-        if ask && search.is_some_and(|f| !f(&cur)) { return Err(if cur.is_dir() { -13 } else { -20 }); }
-        pos += c.len();
-        let next = match child(&cur, c) { Some(n) => n, None => return Err(if cur.is_dir() { -2 } else { -20 }) };
-        proc |= proc_space(cur.ino).is_some();
-        let rest = &text[pos..];
-        let to = match &next.inner.lock().kind { Kind::Symlink(t) if follow || !rest.trim_start_matches('/').is_empty() => Some(t.clone()), _ => None };
-        let Some(mut to) = to else { cur = next; continue };
-        // the way back is needed for "..", and to know whose a link in /proc is
-        if !ask || proc || to.split('/').any(|c| c == "." || c == "..") { break; }
-        links += 1;
-        if links > MAX_LINKS { return Err(-40); } // ELOOP
-        if to.is_empty() { return Err(-2); }
-        if to.starts_with('/') { cur = root(); }
-        to.push_str(rest);
-        (text, pos) = (alloc::borrow::Cow::Owned(to), 0);
-    }
-    // most paths need no more than that: only now is the way written down
-    let (had, rest) = abs.split_at(from.min(abs.len()));
-    let mut w = Way::new(None);
-    if w.go(had, true)?.is_some() { return Err(-2); }
-    w.search = search;
-    // (what follows `had` goes on from there)
-    match w.go(if had.is_empty() { rest } else { rest.trim_start_matches('/') }, follow)? { None => Ok(w.last()), Some(_) => Err(-2) }
+/// Resolve an absolute path for the kernel itself, which may search every
+/// directory. Follows symlinks (also the last component when `last` is set).
+pub fn lookup(abs: &str, last: bool) -> Result<Arc<Node>, i64> {
+    if let Some(t) = follow(mount::global_root(), abs, last, None)? { return t.at.map(|l| l.node).ok_or(-2); }
+    let r = mount::global_pos();
+    match mount::walk(&r, (*r).clone(), 0, abs, last, None)? { mount::Found { pos, missing: None, file: None } => Ok(pos.last().node.clone()), _ => Err(-2) }
 }
 
 /// Entry `name` of directory `dir` (/proc/<pid> is made on the spot).

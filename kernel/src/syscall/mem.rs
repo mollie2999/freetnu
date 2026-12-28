@@ -82,18 +82,16 @@ pub(super) fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u64, fd: i64, off:
         if !crate::fs::file::may(&f, false) { return EACCES; }
         let writes = f.lock().flags & 3 == 2;
         if flags & MAP_SHARED != 0 && prot & PROT_WRITE != 0 && !writes { return EACCES; }
-        // (without a place of its own its path tells the mount: not with the file locked)
-        let path = { let g = f.lock(); if g.at.is_none() && prot & PROT_EXEC != 0 { Some(g.path.clone()) } else { None } };
-        let nx = path.is_some_and(|p| noexec(&p));
         let g = f.lock();
-        let nx = nx || g.at.as_ref().is_some_and(|a| a.last().mnt.flags() & crate::fs::mount::NOEXEC != 0);
+        let nx = g.mount_flags() & crate::fs::mount::NOEXEC != 0;
         if nx && prot & PROT_EXEC != 0 { return EPERM; }
-        name = match (flags & MAP_SHARED != 0 && !writes, nx) { (true, false) => "shared-ro", (true, true) => "shared-ro-nx", (false, true) => "file-nx", _ => "file" };
+        let read_only = if nx { "shared-ro-nx" } else { "shared-ro" };
+        name = if flags & MAP_SHARED != 0 && !writes { read_only } else if nx { "file-nx" } else { "file" };
         match &g.kind {
             FileKind::Node(node) => {
                 let k = match &node.inner.lock().kind { Kind::File(_) => 0, Kind::Dev(Device::Fb) => 1, Kind::Dev(Device::Zero) => 2, Kind::Dir(_) => 3, Kind::Shm(_) => 5, Kind::Dev(Device::Dri) => 6, Kind::Dev(Device::Snd(_)) => 7, Kind::Dev(Device::Video(_)) => 8, _ => 4 };
                 // these have no private copy: what is written is written there
-                if matches!(k, 1 | 6..=8) && !writes { if prot & PROT_WRITE != 0 { return EACCES; } name = "shared-ro"; }
+                if matches!(k, 1 | 6..=8) && !writes { if prot & PROT_WRITE != 0 { return EACCES; } name = read_only; }
                 // shared writable mappings of volume files: plain data (volumes write whole files)
                 if k == 5 && flags & MAP_SHARED != 0 && prot & PROT_WRITE != 0 && !crate::fs::volume::unpage(&mut node.inner.lock()) { return ENOMEM; }
                 let k = if k == 5 && matches!(node.inner.lock().kind, Kind::File(_)) { 0 } else { k };
@@ -121,7 +119,7 @@ pub(super) fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u64, fd: i64, off:
                         let Kind::Shm(o) = &node.inner.lock().kind else { return EINVAL };
                         if flags & MAP_SHARED != 0 && o.sealed(crate::mm::shm::SEAL_WRITE | crate::mm::shm::SEAL_FUTURE_WRITE) {
                             if prot & PROT_WRITE != 0 { return EPERM; }
-                            name = "shared-ro"; // and mprotect may not make it so
+                            name = read_only; // and mprotect may not make it so
                         }
                         crate::mm::paging::name_map(o, &g.path);
                         Backing::Shm { obj: o.clone(), offset: off, shared: flags & MAP_SHARED != 0 }
@@ -161,7 +159,7 @@ pub(super) fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u64, fd: i64, off:
             FileKind::Snapshot(_) => return -19,
             FileKind::Dev(d) => {
                 if prot & PROT_WRITE != 0 && !writes { return EACCES; }
-                name = if writes { "dev" } else { "shared-ro" };
+                name = if !writes { read_only } else if nx { "dev-nx" } else { "dev" };
                 match d.mmap(off, len, prot, flags & MAP_SHARED != 0) { Ok(b) => b, Err(e) => return e }
             }
             _ => return -19,
@@ -188,13 +186,6 @@ pub(super) fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u64, fd: i64, off:
         while p < start + len.min(64 << 20) { sp.fault(p, prot & PROT_WRITE != 0); p += 0x1000; }
     }
     start as i64
-}
-
-/// Is the file with this name, opened by an ordinary task, on a mount where
-/// nothing is executed?
-fn noexec(path: &str) -> bool {
-    use crate::fs::mount;
-    mount::global_flags(&crate::fs::vfs::real(path)) & mount::NOEXEC != 0
 }
 
 /// A length rounded up to pages; None if that overflows.
@@ -327,10 +318,6 @@ fn sys_mprotect(addr: u64, len: u64, prot: u32) -> i64 {
     let sp = match space() { Ok(s) => s, Err(e) => return e };
     if too_many(&sp) { return ENOMEM; }
     if prot & (PROT_WRITE | PROT_EXEC) != 0 && sp.vmas.lock().over(addr, addr + len).any(|m| prot & PROT_WRITE != 0 && m.name.starts_with("shared-ro") || prot & PROT_EXEC != 0 && m.name.ends_with("-nx")) { return EACCES; }
-    if prot & PROT_EXEC != 0 && crate::fs::mount::any_noexec() {
-        let files: Vec<String> = sp.vmas.lock().over(addr, addr + len).filter(|m| m.prot & PROT_EXEC == 0).filter_map(|m| crate::mm::paging::map_name(&m.backing)).collect();
-        if files.iter().any(|p| noexec(p)) { return EACCES; }
-    }
     // grow the heap VMA's tail case: mprotect on unmapped memory is ENOMEM
     if sp.mprotect(addr, addr + len, prot & 7) { 0 } else { ENOMEM }
 }

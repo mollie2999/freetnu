@@ -1032,8 +1032,9 @@ fn sys_execve(tf: &mut TrapFrame, dirfd: i64, p: u64, argv: u64, envp: u64, flag
     let name = String::from(virt.rsplit('/').next().unwrap_or(&virt));
     // /proc/self/exe is the file itself, symlinks resolved, as on Linux
     // (musl and glibc expand $ORIGIN from it: /usr/bin/java -> .../jvm/.../bin/java)
-    let exe_node = at.node().ok();
-    let (exe, exe_at) = { let p = at.path.clone(); match at.pos() { Some(x) => (p, Some(x)), None => (vfs::real(&p), None) } };
+    let exe_in = at.loc();
+    let exe = at.settled();
+    let exe_at = at.pos();
     // de-thread: other threads of the group die, and this one gets the
     // process's number if it was not the first
     let was = proc::current_pid();
@@ -1050,7 +1051,7 @@ fn sys_execve(tf: &mut TrapFrame, dirfd: i64, p: u64, argv: u64, envp: u64, flag
         pr.name = name;
         pr.exe = exe;
         pr.exe_at = exe_at;
-        pr.exe_node = exe_node;
+        pr.exe_in = exe_in;
         pr.cmdline = args.clone();
         pr.args_at = img.args;
         pr.aux_at = img.aux;

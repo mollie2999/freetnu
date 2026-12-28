@@ -205,14 +205,15 @@ fn put(d: &Arc<Node>, name: &str, n: Option<Arc<Node>>) {
 }
 
 fn named(dir: &Arc<Node>, name: &str, node: &Arc<Node>) -> bool { entry(dir, name).is_some_and(|n| Arc::ptr_eq(&n, node)) }
-/// A file is to be changed whose place is not known, as its name is deleted or
-/// another's by now, or as it is mounted by itself: not if it is a lower one.
+/// A file of an overlay is to be changed whose place is not known, as its name
+/// is deleted or another's by now, or as it is mounted by itself: not if it is a
+/// lower one.
 pub fn nameless(node: &Arc<Node>) -> Result<Arc<Node>, i64> { if node.lower.load(Ordering::Relaxed) { Err(ESTALE) } else { Ok(node.clone()) } }
 
 /// `node`, entry `name` of `dir`, is about to be changed: the node to change.
 /// `empty`: its data is not needed, it is truncated next.
 pub fn copy_up(dir: &Arc<Node>, name: &str, node: &Arc<Node>, empty: bool) -> Result<Arc<Node>, i64> {
-    if !is_overlay(dir) { return if named(dir, name, node) { Ok(node.clone()) } else { nameless(node) }; }
+    if !is_overlay(dir) { return Ok(node.clone()); }
     if info(dir)?.ro { return Err(EROFS); }
     if is_overlay(node) { adopt(dir); upper_of(node)?; return Ok(node.clone()); }
     // (deleted meanwhile, or another file by now: no longer of the overlay)

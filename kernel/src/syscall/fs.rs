@@ -285,7 +285,7 @@ fn sys_statfs(path: Option<u64>, fd: Option<u64>, out: u64) -> i64 {
             return match put(out, s) { Ok(()) => 0, Err(e) => e };
         }
         match at.node() { Ok(n) => (Some(n), at.flags(), magic(&at.path)), Err(e) => return e }
-    } else { match get_fd_path(fd.unwrap()) { Ok(f) => { let n = file::node_of(&f); let g = f.lock(); let (at, path) = (g.at.clone(), g.path.clone()); drop(g); (n, at.map_or_else(|| mount::global_flags(&vfs::real(&path)), |a| a.last().mnt.flags()), magic(&path)) } Err(e) => return e } };
+    } else { match get_fd_path(fd.unwrap()) { Ok(f) => { let n = file::node_of(&f); let g = f.lock(); (n, g.mount_flags(), magic(&g.path)) } Err(e) => return e } };
     let pseudo = if node.as_ref().is_some_and(crate::cgroup::holds) { 0x6367_7270 } else { pseudo };
     // a namespace is on nsfs, by whatever name it was opened
     let space = node.as_ref().is_some_and(|n| matches!(n.inner.lock().kind, Kind::Ns(_)))
@@ -418,7 +418,7 @@ pub fn open_how(tf: &mut TrapFrame, dirfd: i64, p: u64, flags: u32, mode: u32, h
     let fifo = if let Kind::Fifo(p) = &node.inner.lock().kind { Some(p.clone()) } else { None };
     if let (Some(p), true) = (fifo, flags & O_PATH == 0) {
         let (f, seen) = file::open_fifo(&node, p, path, flags & !(O_CREAT | O_EXCL | O_TRUNC));
-        if let Some(pos) = at.pos() { f.lock().place(pos); }
+        at.opened(&f);
         return finish_fifo(tf, f, seen);
     }
     let dev = if let Kind::Dev(d) = node.inner.lock().kind { Some(d) } else { None };
@@ -476,7 +476,7 @@ pub fn open_how(tf: &mut TrapFrame, dirfd: i64, p: u64, flags: u32, mode: u32, h
     let of = match node.inner.lock().kind { Kind::Proc(p) if flags & O_PATH == 0 => p.private(), _ => None };
     if let Some(Err(e)) = of.map(super::pidfd::may_look) { return if e == EPERM { EACCES } else { e }; }
     let f = file::open_node(node, path, flags & !(O_CREAT | O_EXCL | O_TRUNC | O_CLOEXEC));
-    if let Some(pos) = at.pos() { f.lock().place(pos); }
+    at.opened(&f);
     alloc_fd(f, flags & O_CLOEXEC != 0)
 }
 
@@ -1347,8 +1347,8 @@ fn sys_getdents(fd: u64, buf: u64, len: u64, is64: bool) -> i64 {
 }
 
 fn sys_getcwd(buf: u64, size: u64) -> i64 {
-    let (c, at, view) = proc::with_current(|p| (p.cwd.clone(), p.cwd_at.clone(), p.view.clone()));
-    let c = if at.is_some() { mount::show_path(&c, at.as_deref(), view.as_deref()) } else { c };
+    let (c, at, here, view) = proc::with_current(|p| (p.cwd.clone(), p.cwd_at.clone(), p.cwd_in.clone(), p.view.clone()));
+    let c = match here { _ if at.is_some() => mount::show_path(&c, at.as_deref(), view.as_deref()), Some(l) => match super::path::cwd_now(c, &l) { Ok(c) => c, Err(e) => return e }, None => c };
     if c.len() + 1 > size as usize { return ERANGE; }
     let mut v = c.into_bytes();
     v.push(0);

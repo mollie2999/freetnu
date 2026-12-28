@@ -1,5 +1,6 @@
 //! Open file descriptions: VFS nodes, pipes, sockets, eventfd, epoll and
 //! devices. Generic read/write/poll paths.
+use super::mount::{self, Loc, Mnt};
 use super::vfs::{self, Device, Kind, Node};
 use alloc::collections::VecDeque;
 use alloc::string::String;
@@ -89,6 +90,11 @@ pub struct OpenFile {
     /// opened by a task in a mount namespace or a chroot: the place, with
     /// its mount (`path` is then only for display)
     pub at: Option<Arc<super::mount::Pos>>,
+    /// opened by an ordinary task: the mount it is on (None: that of "/"), and
+    /// for a file of an overlay its directory and name there. `path` says it
+    /// too, but others may give that name to something else.
+    pub mnt: Option<Arc<Mnt>>,
+    pub dir: Option<(Loc, String)>,
     /// uid_map, gid_map, setgroups: written with the opener's rights
     pub map: Option<alloc::boxed::Box<crate::proc::cred::MapFile>>,
     /// Edge-triggered epoll: reads that took data or found none, and writes
@@ -109,6 +115,9 @@ pub type FileRef = Arc<Mutex<OpenFile>>;
 
 impl OpenFile {
     fn writes(&self) -> bool { self.flags & O_ACCMODE != O_RDONLY && self.flags & O_PATH == 0 }
+    /// The mount it was opened on; None: that of the initial root.
+    pub fn mount(&self) -> Option<&Arc<Mnt>> { self.at.as_ref().map(|a| &a.last().mnt).or(self.mnt.as_ref()) }
+    pub fn mount_flags(&self) -> u32 { self.mount().map_or(0, |m| m.flags()) }
     /// Remember where a confined task opened this.
     pub fn place(&mut self, at: Arc<super::mount::Pos>) {
         if self.writes() { at.last().mnt.writers.fetch_add(1, core::sync::atomic::Ordering::Relaxed); }
@@ -149,7 +158,7 @@ impl Drop for OpenFile {
 }
 
 pub fn new_file(kind: FileKind, flags: u32, path: &str) -> FileRef {
-    Arc::new(Mutex::new(OpenFile { kind, offset: 0, listed: None, flags, path: String::from(path), at: None, map: None, rd_seq: 0, wr_seq: 0, mnt_event: None, proc_src: None, of_space: alloc::sync::Weak::new(), fifo: None }))
+    Arc::new(Mutex::new(OpenFile { kind, offset: 0, listed: None, flags, path: String::from(path), at: None, mnt: None, dir: None, map: None, rd_seq: 0, wr_seq: 0, mnt_event: None, proc_src: None, of_space: alloc::sync::Weak::new(), fifo: None }))
 }
 
 /// Open the FIFO `node`; the number is how often its other side was opened
@@ -172,9 +181,9 @@ pub fn open_fifo(node: &Arc<Node>, p: PipeRef, path: String, flags: u32) -> (Fil
 
 /// A descriptor that only names what `f`, a pipe or a socket, is.
 pub fn named(f: &FileRef) -> FileRef {
-    let (kind, path, at, fifo) = { let g = f.lock(); (g.kind.clone(), g.path.clone(), g.at.clone(), g.fifo.clone()) };
-    let n = new_file(kind, O_PATH, &path);
-    { let mut g = n.lock(); g.at = at; g.fifo = fifo; }
+    let g = f.lock();
+    let n = new_file(g.kind.clone(), O_PATH, &g.path);
+    { let mut n = n.lock(); (n.at, n.mnt, n.dir, n.fifo) = (g.at.clone(), g.mnt.clone(), g.dir.clone(), g.fifo.clone()); }
     n
 }
 
@@ -868,7 +877,7 @@ pub fn open_node(node: Arc<Node>, path: String, flags: u32) -> FileRef {
         _ => None,
     };
     let mnt_event = (proc_kind.is_some() && (path.ends_with("/mounts") || path.ends_with("/mountinfo"))).then(super::vfs::mount_event);
-    Arc::new(Mutex::new(OpenFile { kind, offset: 0, listed: None, flags, path, at: None, map: map.map(alloc::boxed::Box::new), rd_seq: 0, wr_seq: 0, mnt_event, of_space: proc_kind.and_then(|p| p.private()).map(space_of).unwrap_or_default(), proc_src: proc_kind.filter(|p| !matches!(p, vfs::ProcFile::PidMem(_))).map(|p| (p, space)), fifo: None }))
+    Arc::new(Mutex::new(OpenFile { kind, offset: 0, listed: None, flags, path, at: None, mnt: None, dir: None, map: map.map(alloc::boxed::Box::new), rd_seq: 0, wr_seq: 0, mnt_event, of_space: proc_kind.and_then(|p| p.private()).map(space_of).unwrap_or_default(), proc_src: proc_kind.filter(|p| !matches!(p, vfs::ProcFile::PidMem(_))).map(|p| (p, space)), fifo: None }))
 }
 
 pub fn is_tty(f: &FileRef) -> bool {
@@ -880,6 +889,13 @@ pub fn is_tty(f: &FileRef) -> bool {
 
 pub fn node_of(f: &FileRef) -> Option<Arc<Node>> {
     if let FileKind::Node(n) = &f.lock().kind { Some(n.clone()) } else { None }
+}
+
+/// What an open file is and the mount it is on, without the way there.
+pub fn loc(f: &FileRef) -> Option<Loc> {
+    let g = f.lock();
+    let FileKind::Node(n) = &g.kind else { return None };
+    Some(Loc { node: n.clone(), mnt: g.mount().cloned().unwrap_or_else(|| mount::global_root().mnt) })
 }
 
 /// Text for /proc/<pid>/fd/N symlinks.
