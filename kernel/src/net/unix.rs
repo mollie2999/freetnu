@@ -89,7 +89,7 @@ pub fn connect(n: &mut NetState, id: usize, sa: &[u8]) -> Result<i64, i64> {
     }
     if n.sockets.get(&id).map(|s| s.state == SoState::Connected).unwrap_or(false) { return Err(super::socket::EISCONN); }
     let (tstate, ttype, tq, tbl, tcred, passcred) = { let t = n.sockets.get(&target).unwrap(); (t.state, t.stype, t.accept_q.len(), t.backlog, (t.pid, t.uid, t.gid), t.passcred) };
-    if tstate != SoState::Listening || ttype != stype { return Err(ECONNREFUSED); }
+    if tstate != SoState::Listening || ttype != stype || n.sockets.get(&target).is_some_and(|t| t.shut_rd) { return Err(ECONNREFUSED); }
     if tq >= tbl * 2 + 4 { return Err(EAGAIN); }
     // server side endpoint, queued for accept()
     let sid = n.new_socket(Domain::Unix, stype, 0, tcred.1);
@@ -208,33 +208,31 @@ pub fn recv(n: &mut NetState, id: usize, buf: &mut [u8], flags: u32) -> Result<R
 pub fn poll(n: &NetState, id: usize) -> u16 {
     let Some(so) = n.sockets.get(&id) else { return POLLHUP };
     let mut r = 0;
-    match so.state {
-        SoState::Listening => { if !so.accept_q.is_empty() { r |= POLLIN; } return r; }
-        _ => {}
+    if so.state == SoState::Listening {
+        if !so.accept_q.is_empty() { r |= POLLIN; }
+        return r | super::socket::ends(so.shut_rd, so.shut_wr);
     }
-    if so.stype == SOCK_STREAM {
-        if so.stream.len() >= so.lowat || so.peer_closed { r |= POLLIN; }
-        if so.want != 0 && (so.stream.len() >= so.want || so.peer_closed || so.shut_rd || !so.unix_fds.is_empty()) { r |= crate::fs::file::POLL_ALL; }
-        if so.peer_closed { r |= crate::fs::file::POLLRDHUP; }
-        // half-closed by the peer: no hang-up while we can still answer
-        if so.peer_closed && (so.peer.is_none() || so.shut_wr) { r |= POLLHUP; }
-        match so.peer.and_then(|p| n.sockets.get(&p)) {
-            Some(p) if p.stream.len() < STREAM_CAP.max(p.want) => r |= POLLOUT,
-            None if so.state == SoState::Connected => r |= POLLHUP | POLLOUT,
-            _ => {}
-        }
-        if so.peer.is_none() && so.state != SoState::Connected { r |= POLLOUT | POLLHUP; }
-    } else {
+    let peer = so.peer.and_then(|p| n.sockets.get(&p));
+    // a write fails at once: this side shut it down, or the other one its reads
+    let shut = so.shut_wr || peer.is_some_and(|p| p.shut_rd);
+    let full = |p: &super::socket::Socket| if so.stype == SOCK_STREAM { p.stream.len() >= STREAM_CAP.max(p.want) } else { p.rq_bytes >= p.rcvbuf };
+    if shut || !peer.is_some_and(full) { r |= POLLOUT; }
+    if so.stype == SOCK_DGRAM {
         if !so.rq.is_empty() { r |= POLLIN; }
-        // (no room at the other end: a write would wait)
-        if !so.peer.and_then(|p| n.sockets.get(&p)).is_some_and(|p| p.rq_bytes >= p.rcvbuf) { r |= POLLOUT; }
-        if so.peer_closed && so.stype != SOCK_DGRAM { r |= POLLHUP | POLLIN; }
+        return r | super::socket::ends(so.shut_rd, so.shut_wr);
     }
-    r | super::socket::shut(so)
+    let over = so.peer_closed || so.shut_rd;
+    if so.stype == SOCK_STREAM {
+        if so.stream.len() >= so.lowat { r |= POLLIN; }
+        if so.want != 0 && (so.stream.len() >= so.want || over || !so.unix_fds.is_empty()) { r |= crate::fs::file::POLL_ALL; }
+    } else if !so.rq.is_empty() { r |= POLLIN; }
+    // (only half closed: no hang-up while we can still answer)
+    if peer.is_none() { r |= POLLHUP; }
+    r | super::socket::ends(over, shut)
 }
 
 pub fn shutdown_write(n: &mut NetState, id: usize) {
-    let peer = n.sockets.get(&id).and_then(|s| s.peer);
+    let peer = n.sockets.get(&id).filter(|s| s.stype != SOCK_DGRAM).and_then(|s| s.peer);
     if let Some(p) = peer { if let Some(ps) = n.sockets.get_mut(&p) { ps.peer_closed = true; } }
 }
 
