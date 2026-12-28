@@ -9,6 +9,8 @@ use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::cell::Cell;
+use spin::Mutex;
 use core::sync::atomic::{AtomicU32, Ordering::SeqCst};
 
 /// The word: in private memory the address space and the address, in shared
@@ -30,18 +32,64 @@ pub fn key(space: &AddressSpace, addr: u64, private: bool) -> Key {
 
 fn my_key(addr: u64, private: bool) -> Key { proc::current_space().map_or((0, addr), |s| key(&s, addr, private)) }
 
+/// Who waits for each word, in the order they came. A task is in here as long
+/// as its state is Block::Futex (`sleep`, `leave`, `wake_locked`). Taken with
+/// the process table locked, or alone; nothing is locked under it.
+static QUEUES: Mutex<BTreeMap<Key, Vec<u32>>> = Mutex::new(BTreeMap::new());
+
+fn enter(q: &mut BTreeMap<Key, Vec<u32>>, pid: u32, key: Key) { let l = q.entry(key).or_default(); if !l.contains(&pid) { l.push(pid); } }
+fn remove(q: &mut BTreeMap<Key, Vec<u32>>, pid: u32, key: Key) {
+    let Some(l) = q.get_mut(&key) else { return };
+    l.retain(|p| *p != pid);
+    if l.is_empty() { q.remove(&key); }
+}
+
+/// Task `pid` does not wait any longer, and nobody woke it: its time is up, a
+/// signal came, or it has ended.
+pub fn leave(pid: u32, was: &State) {
+    let State::Blocked(Block::Futex(on, _)) = was else { return };
+    let mut q = QUEUES.lock();
+    for (k, _) in on { remove(&mut q, pid, *k); }
+}
+
+/// Wake up to `n` of those who wait for `key`: the higher priority of real time
+/// first, else who came first.
 pub fn wake_locked(procs: &mut BTreeMap<u32, Process>, key: Key, n: u32, bits: u32) -> u32 {
-    let mut woken = 0;
-    for p in procs.values_mut() {
-        if woken >= n { break; }
-        let State::Blocked(Block::Futex(on, _)) = &p.state else { continue };
-        let Some(i) = on.iter().position(|(k, b)| *k == key && b & bits != 0) else { continue };
-        p.state = State::Ready;
+    if n == 0 { return 0; }
+    let mut q = QUEUES.lock();
+    let Some(l) = q.get(&key) else { return 0 };
+    let mut who: Vec<(u8, u32, usize)> = l.iter().filter_map(|pid| {
+        let p = procs.get(pid)?;
+        let State::Blocked(Block::Futex(on, _)) = &p.state else { return None };
+        Some((p.rtprio, *pid, on.iter().position(|(k, b)| *k == key && b & bits != 0)?))
+    }).collect();
+    // (equal ones stay in their order)
+    if who.iter().any(|w| w.0 != 0) { who.sort_by_key(|w| core::cmp::Reverse(w.0)); }
+    who.truncate(n as usize);
+    for &(_, pid, i) in &who {
+        let Some(p) = procs.get_mut(&pid) else { continue };
+        if let State::Blocked(Block::Futex(on, _)) = core::mem::replace(&mut p.state, State::Ready) { for (k, _) in on { if k != key { remove(&mut q, pid, k); } } }
         p.futex_woken = i as u32 + 1;
-        proc::mark(p.pid);
-        woken += 1;
+        proc::mark(pid);
     }
-    woken
+    let mut gone: Vec<u32> = who.iter().map(|w| w.1).collect();
+    gone.sort_unstable();
+    if let Some(l) = q.get_mut(&key) { l.retain(|p| gone.binary_search(p).is_err()); if l.is_empty() { q.remove(&key); } }
+    who.len() as u32
+}
+
+/// Up to `n` of those who wait for `from` alone wait for `to` from now on.
+fn move_locked(procs: &mut BTreeMap<u32, Process>, from: Key, to: Key, n: u32) -> u32 {
+    let mut q = QUEUES.lock();
+    if from == to || !q.contains_key(&from) { return 0; }
+    let l = q.remove(&from).unwrap_or_default();
+    let (mut moved, mut stay) = (0, Vec::new());
+    for pid in l {
+        let one = match procs.get_mut(&pid).map(|p| &mut p.state) { Some(State::Blocked(Block::Futex(on, _))) if moved < n => if let [w] = on.as_mut_slice() { Some(w) } else { None }, _ => None };
+        match one { Some(w) => { w.0 = to; moved += 1; enter(&mut q, pid, to); } None => stay.push(pid) }
+    }
+    if !stay.is_empty() { q.insert(from, stay); }
+    moved
 }
 
 fn wake(key: Key, n: u32, bits: u32) -> i64 { wake_locked(&mut PROCS.lock(), key, n, bits) as i64 }
@@ -49,19 +97,14 @@ fn wake(key: Key, n: u32, bits: u32) -> i64 { wake_locked(&mut PROCS.lock(), key
 /// Tasks other than the caller that wait for `key`.
 fn waiters(key: Key) -> usize {
     let me = proc::current_pid();
-    PROCS.lock().values().filter(|p| p.pid != me && matches!(&p.state, State::Blocked(Block::Futex(on, _)) if on.iter().any(|(k, _)| *k == key))).count()
+    QUEUES.lock().get(&key).map_or(0, |l| l.iter().filter(|p| **p != me).count())
 }
 
-/// Milliseconds until an absolute time.
-fn until(ts: u64, realtime: bool) -> Result<i64, i64> {
-    let at = timespec_ms(ts)?;
-    if at < 0 { return Ok(-1); }
-    let now = if realtime { (crate::time::now_us() / 1000) as i64 } else { crate::arch::pit::uptime_ms() as i64 };
-    Ok((at - now).max(0))
-}
-
-fn sleep(tf: &mut TrapFrame, on: Vec<(Key, u32)>, ms: i64) -> i64 {
-    let dl = match wait_deadline(ms) { Ok(d) => d, Err(()) => return ETIMEDOUT };
+/// Sleep on these words, at most `ns` (< 0: for ever).
+fn sleep(tf: &mut TrapFrame, on: Vec<(Key, u32)>, ns: i64) -> i64 {
+    let dl = match wait_deadline(ns) { Ok(d) => d, Err(()) => return ETIMEDOUT };
+    let me = proc::current_pid();
+    { let mut q = QUEUES.lock(); for (k, _) in &on { enter(&mut q, me, *k); } }
     proc::block_current(tf, Block::Futex(on, dl));
     0
 }
@@ -79,13 +122,13 @@ pub fn sys_futex(tf: &mut TrapFrame, uaddr: u64, op: u32, val: u32, timeout: u64
             if woken() != 0 { return 0; }
             let bits = if cmd == 9 { val3 } else { u32::MAX };
             if bits == 0 { return EINVAL; }
-            let mut ms = -1;
+            let mut ns = -1;
             if proc::with_current(|p| p.deadline == 0) {
                 let cur: u32 = match get(uaddr) { Ok(v) => v, Err(e) => return e };
                 if cur != val { return EAGAIN; }
-                ms = match if cmd == 9 { until(timeout, op & 256 != 0) } else { timespec_ms(timeout) } { Ok(ms) => ms, Err(e) => return e };
+                ns = match if cmd == 9 { until_ns(timeout, op & 256 != 0) } else { timespec_ns(timeout) } { Ok(ns) => ns, Err(e) => return e };
             }
-            sleep(tf, vec![(my_key(uaddr, private), bits)], ms)
+            sleep(tf, vec![(my_key(uaddr, private), bits)], ns)
         }
         1 => wake(my_key(uaddr, private), val, u32::MAX),
         10 => if val3 == 0 { EINVAL } else { wake(my_key(uaddr, private), val, val3) },
@@ -96,17 +139,8 @@ pub fn sys_futex(tf: &mut TrapFrame, uaddr: u64, op: u32, val: u32, timeout: u64
             if cmd == 4 { match get::<u32>(uaddr) { Ok(v) if v != val3 => return EAGAIN, Err(e) => return e, _ => {} } }
             let (from, to) = (my_key(uaddr, private), my_key(uaddr2, private));
             let mut procs = PROCS.lock();
-            let mut n = wake_locked(&mut procs, from, val, u32::MAX);
-            let mut moved = 0;
-            if from != to {
-                for p in procs.values_mut() {
-                    if moved >= timeout as u32 { break; }
-                    let State::Blocked(Block::Futex(on, _)) = &mut p.state else { continue };
-                    if let [(k, _)] = on.as_mut_slice() { if *k == from { *k = to; moved += 1; } }
-                }
-            }
-            n += moved;
-            n as i64
+            let n = wake_locked(&mut procs, from, val, u32::MAX);
+            (n + move_locked(&mut procs, from, to, timeout as u32)) as i64
         }
         5 => {
             // FUTEX_WAKE_OP
@@ -169,9 +203,45 @@ fn lock_pi(tf: &mut TrapFrame, uaddr: u64, private: bool, timeout: u64, cmd: u32
         break;
     }
     // absolute timeout: CLOCK_REALTIME for LOCK_PI, CLOCK_MONOTONIC for LOCK_PI2 (unless asked)
-    let mut ms = -1;
-    if proc::with_current(|p| p.deadline == 0) { ms = match until(timeout, cmd == 6 || clock_rt) { Ok(ms) => ms, Err(e) => return e }; }
-    sleep(tf, vec![(k, u32::MAX)], ms)
+    let mut ns = -1;
+    if proc::with_current(|p| p.deadline == 0) { ns = match until_ns(timeout, cmd == 6 || clock_rt) { Ok(ns) => ns, Err(e) => return e }; }
+    sleep(tf, vec![(k, u32::MAX)], ns)
+}
+
+/// The word that the calls of "futex2" name: 32 bits wide (the kernel has no
+/// other), of one process or shared.
+fn word2(addr: u64, how: u64) -> Result<Key, i64> { if how & !0x80 != 2 || addr & 3 != 0 { Err(EINVAL) } else { Ok(my_key(addr, how & 0x80 != 0)) } }
+
+/// futex_wake(2)
+pub fn sys_futex_wake(addr: u64, bits: u64, n: i32, how: u32) -> i64 {
+    let k = match word2(addr, how as u64) { Ok(k) => k, Err(e) => return e };
+    if bits == 0 || bits > u32::MAX as u64 { return EINVAL; }
+    if let Err(e) = check(addr, 4, false) { return e; }
+    wake(k, n.max(0) as u32, bits as u32)
+}
+
+/// futex_wait(2): the time is absolute.
+pub fn sys_futex_wait(tf: &mut TrapFrame, addr: u64, val: u64, bits: u64, how: u32, timeout: u64, clock: u32) -> i64 {
+    if timeout != 0 && clock > 1 || bits == 0 || bits > u32::MAX as u64 || val > u32::MAX as u64 { return EINVAL; }
+    let k = match word2(addr, how as u64) { Ok(k) => k, Err(e) => return e };
+    if woken() != 0 { return 0; }
+    let mut ns = -1;
+    if proc::with_current(|p| p.deadline == 0) {
+        match get::<u32>(addr) { Ok(v) if v as u64 != val => return EAGAIN, Err(e) => return e, _ => {} }
+        ns = match until_ns(timeout, clock == 0) { Ok(ns) => ns, Err(e) => return e };
+    }
+    sleep(tf, vec![(k, bits as u32)], ns)
+}
+
+/// futex_requeue(2): `list` has the two words, the first with its value.
+pub fn sys_futex_requeue(list: u64, flags: u32, n: i32, to: i32) -> i64 {
+    if flags != 0 || n < 0 || to < 0 { return EINVAL; }
+    let [val, addr, how, _, addr2, how2]: [u64; 6] = match get(list) { Ok(x) => x, Err(e) => return e };
+    let (from, into) = match (word2(addr, how), word2(addr2, how2)) { (Ok(a), Ok(b)) => (a, b), (Err(e), _) | (_, Err(e)) => return e };
+    if val > u32::MAX as u64 { return EINVAL; }
+    match get::<u32>(addr) { Ok(v) if v as u64 != val => return EAGAIN, Err(e) => return e, _ => {} }
+    let mut procs = PROCS.lock();
+    (wake_locked(&mut procs, from, n as u32, u32::MAX) + move_locked(&mut procs, from, into, to as u32)) as i64
 }
 
 /// futex_waitv: the first of up to 128 words that somebody wakes.
@@ -189,47 +259,87 @@ pub fn sys_futex_waitv(tf: &mut TrapFrame, list: u64, n: u64, flags: u32, timeou
         if first && cur != val as u32 { return EAGAIN; }
         on.push((my_key(addr, how & 0x80 != 0), u32::MAX));
     }
-    let ms = if first { match until(timeout, clock == 0) { Ok(ms) => ms, Err(e) => return e } } else { -1 };
-    sleep(tf, on, ms)
+    let ns = if first { match until_ns(timeout, clock == 0) { Ok(ns) => ns, Err(e) => return e } } else { -1 };
+    sleep(tf, on, ns)
 }
 
-/// A thread died with locks (set_robust_list): mark them, and let one of
-/// those who wait for each find out.
-pub fn robust_exit(procs: &mut BTreeMap<u32, Process>, space: &AddressSpace, head: u64, tid: u32, wide: bool) {
-    let tid = procs.get(&tid).map_or(tid, |p| proc::ns::inner(&p.ns.pid, tid));
-    let word = |at: u64| -> Option<u64> {
-        let mut b = [0u8; 8];
-        space.read(at, &mut b[..if wide { 8 } else { 4 }]).then(|| u64::from_le_bytes(b))
-    };
-    let size = if wide { 8 } else { 4 };
-    let (Some(mut entry), Some(offset), Some(pending)) = (word(head), word(head + size), word(head + 2 * size)) else { return };
-    let offset = if wide { offset } else { offset as u32 as i32 as i64 as u64 };
-    let mut died = |entry: u64, pending: bool| {
-        let at = (entry & !1).wrapping_add(offset);
-        if at & 3 != 0 || !crate::mm::paging::user_range(at, 4) { return; }
-        let Some(phys) = space.user_page(at, true) else { return };
-        // (its other threads go on using the word meanwhile)
-        let w = unsafe { AtomicU32::from_ptr(crate::mm::phys_to_virt(phys) as *mut u32) };
-        loop {
-            let v = w.load(SeqCst);
-            let k = key(space, at, false);
-            // died between letting go and waking the next one
-            if pending && v == 0 { wake_locked(procs, k, 1, u32::MAX); return; }
-            if v & TID_MASK != tid { return; }
-            if w.compare_exchange(v, v & WAITERS | OWNER_DIED, SeqCst, SeqCst).is_err() { continue; }
-            if v & WAITERS != 0 {
-                let n = wake_locked(procs, k, 1, u32::MAX);
-                if n == 0 && k != (space.pml4, at) { wake_locked(procs, (space.pml4, at), 1, u32::MAX); }
-            }
-            return;
-        }
-    };
-    for _ in 0..2048 {
-        if entry & !1 == head || entry == 0 { break; }
-        let next = word(entry & !1);
-        if entry != pending { died(entry, false); }
-        let Some(n) = next else { break };
-        entry = n;
+/// What a thread leaves in its memory when it ends: the locks it still holds
+/// (set_robust_list) are marked, and the word of set_tid_address becomes 0;
+/// one of those who wait for each finds out.
+pub struct Left { space: Arc<AddressSpace>, head: u64, word: u64, tid: u32, wide: bool }
+
+impl Left {
+    /// Taken from the task: it is done once.
+    pub fn of(p: &mut Process) -> Option<Left> {
+        let (head, word) = (core::mem::take(&mut p.robust), core::mem::take(&mut p.clear_tid));
+        if head == 0 && word == 0 { return None; }
+        Some(Left { space: p.space.clone()?, head, word, tid: proc::ns::inner(&p.ns.pid, p.pid), wide: !p.c32.on })
     }
-    if pending != 0 { died(pending, true); }
+
+    /// With the process table locked (`late` false) only memory that is there
+    /// at this moment is touched: to fetch a page may take the disk, or the
+    /// driver of a device, which asks who is running. False: not all of it was
+    /// there. Then all is done once more, late, with no lock held; what has
+    /// been done already is seen from the words.
+    pub fn settle(&self, late: bool, mut wake: impl FnMut(Key) -> u32) -> bool {
+        let there = Cell::new(true);
+        let page = |v: u64, write: bool| {
+            let p = if late { self.space.user_page(v, write) } else { self.space.page_there(v, write) };
+            if p.is_none() { there.set(false); }
+            p
+        };
+        // a word that several threads use
+        let shared = |at: u64| page(at, true).map(|phys| unsafe { AtomicU32::from_ptr(crate::mm::phys_to_virt(phys) as *mut u32) });
+        if self.head != 0 { self.locks(&page, &shared, &mut wake); }
+        // (the lists are in memory that goes when this word is 0)
+        if self.word != 0 && (there.get() || late) && crate::mm::paging::user_range(self.word, 4) {
+            if self.word & 3 != 0 { if late { self.space.write(self.word, &[0; 4]); } else { there.set(false); } }
+            else if let Some(w) = shared(self.word) { w.store(0, SeqCst); }
+            if there.get() || late { self.tell(self.word, &mut wake); }
+        }
+        there.get()
+    }
+
+    /// Another process may wait for it, if it is in shared memory.
+    fn tell(&self, at: u64, wake: &mut impl FnMut(Key) -> u32) {
+        let k = key(&self.space, at, false);
+        if wake(k) == 0 && k != (self.space.pml4, at) { wake((self.space.pml4, at)); }
+    }
+
+    fn locks(&self, page: &impl Fn(u64, bool) -> Option<u64>, shared: &impl Fn(u64) -> Option<&'static AtomicU32>, wake: &mut impl FnMut(Key) -> u32) {
+        let size = if self.wide { 8 } else { 4 };
+        let word = |at: u64| -> Option<u64> {
+            if !crate::mm::paging::user_range(at, size) { return None; }
+            let mut b = [0u8; 8];
+            let one = |at: u64, b: &mut [u8]| page(at, false).map(|p| unsafe { core::ptr::copy_nonoverlapping(crate::mm::phys_to_virt(p), b.as_mut_ptr(), b.len()) });
+            // (nobody promises that it does not lie across two pages)
+            if at & 0xfff <= 0x1000 - size { one(at, &mut b[..size as usize])?; } else { for i in 0..size { one(at + i, &mut b[i as usize..][..1])?; } }
+            Some(u64::from_le_bytes(b))
+        };
+        let (Some(mut entry), Some(offset), Some(pending)) = (word(self.head), word(self.head + size), word(self.head + 2 * size)) else { return };
+        let offset = if self.wide { offset } else { offset as u32 as i32 as i64 as u64 };
+        let mut died = |entry: u64, pending: bool| {
+            let at = (entry & !1).wrapping_add(offset);
+            if at & 3 != 0 || !crate::mm::paging::user_range(at, 4) { return; }
+            let Some(w) = shared(at) else { return };
+            // (its other threads go on using the word meanwhile)
+            loop {
+                let v = w.load(SeqCst);
+                // died between letting go and waking the next one
+                if pending && v == 0 { wake(key(&self.space, at, false)); return; }
+                if v & TID_MASK != self.tid { return; }
+                if w.compare_exchange(v, v & WAITERS | OWNER_DIED, SeqCst, SeqCst).is_err() { continue; }
+                if v & WAITERS != 0 { self.tell(at, wake); }
+                return;
+            }
+        };
+        for _ in 0..2048 {
+            if entry & !1 == self.head || entry == 0 { break; }
+            let next = word(entry & !1);
+            if entry != pending { died(entry, false); }
+            let Some(n) = next else { break };
+            entry = n;
+        }
+        if pending != 0 { died(pending, true); }
+    }
 }

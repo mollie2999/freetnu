@@ -38,6 +38,8 @@ const F_RO_FIRST: u32 = 2;
 /// other threads change the mapping meanwhile
 const F_SLOW: u32 = 4;
 const SLOW_MS: u64 = 300;
+/// the pager asks who is running, as real drivers do
+const F_ASKS: u32 = 8;
 
 struct Buf { frames: Mutex<Vec<u64>>, flags: u32, faults: AtomicU64 }
 
@@ -84,6 +86,7 @@ impl DevPager for Pager {
         let Backing::Dev { offset, .. } = &m.backing else { return Fault::Bus };
         let idx = ((offset + (addr - m.start)) / 4096) as usize;
         self.0.faults.fetch_add(1, Ordering::Relaxed);
+        if self.0.flags & F_ASKS != 0 { crate::proc::with_current(|p| core::hint::black_box(p.pid)); }
         if self.0.flags & F_SLOW != 0 && crate::kthread::can_sleep() { crate::kthread::ksleep(self as *const Pager as usize, SLOW_MS, false); }
         let Some(&frame) = self.0.frames.lock().get(idx) else { return Fault::Bus };
         let prot = if self.0.flags & F_RO_FIRST != 0 && !write { m.prot & !2 } else { m.prot };

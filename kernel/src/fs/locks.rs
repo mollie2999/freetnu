@@ -49,7 +49,7 @@ pub fn unlock(file: usize, l: &Lock) {
         });
         v.append(&mut rest);
     });
-    FREED.fetch_add(1, Ordering::Relaxed);
+    crate::proc::bump(&FREED);
 }
 
 /// Take `l` in place of what its owner held there; Err: who is in the way.
@@ -97,7 +97,7 @@ fn release(file: Option<usize>, owner: Owner) {
     for f in files {
         if !LOCKS.lock().get(&f).is_some_and(|v| v.iter().any(|l| l.owner == owner)) { continue; }
         update(f, |v| v.retain(|l| l.owner != owner));
-        FREED.fetch_add(1, Ordering::Relaxed);
+        crate::proc::bump(&FREED);
     }
 }
 

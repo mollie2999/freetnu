@@ -5,9 +5,12 @@ use super::*;
 use crate::fs::file::{self, FileKind};
 use crate::proc::Block;
 use alloc::collections::VecDeque;
+use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 struct Ctx { space: u64, id: u64, max: usize, done: VecDeque<[u64; 4]> }
 static ALL: Mutex<Vec<Ctx>> = Mutex::new(Vec::new());
+/// Some request is done.
+static DONE: AtomicU64 = AtomicU64::new(0);
 
 /// The page tables tell address spaces apart.
 fn mine() -> u64 { proc::current_space().map_or(0, |s| s.pml4) }
@@ -73,7 +76,7 @@ fn one(tf: &mut TrapFrame, id: u64, at: u64) -> Result<(), i64> {
         }
         done
     };
-    if let Some(c) = ALL.lock().iter_mut().find(|c| c.space == mine() && c.id == id) { c.done.push_back([data, p, r as u64, 0]); }
+    if let Some(c) = ALL.lock().iter_mut().find(|c| c.space == mine() && c.id == id) { c.done.push_back([data, p, r as u64, 0]); proc::bump(&DONE); }
     if let Some(e) = tell { file::write(&e, &1u64.to_le_bytes()); file::touched(&e); }
     Ok(())
 }
@@ -93,16 +96,6 @@ pub fn getevents(tf: &mut TrapFrame, id: u64, min: i64, max: i64, out: u64, time
         if let Err(e) = put_bytes(out + i as u64 * 32, &b) { return e; }
     }
     if !l.is_empty() || min == 0 { return l.len() as i64; }
-    if timeout != 0 {
-        let t = match uslice(timeout, 16) { Ok(t) => t, Err(e) => return e };
-        let ms = u64::from_le_bytes(t[..8].try_into().unwrap()).saturating_mul(1000).saturating_add(u64::from_le_bytes(t[8..].try_into().unwrap()) / 1_000_000);
-        // (one sleep; what came meanwhile is found by the next call)
-        let now = crate::arch::pit::uptime_ms();
-        let since = proc::with_current(|p| p.saving);
-        if since.0 != id as usize || since.1 == 0 { proc::with_current(|p| p.saving = (id as usize, now.max(1), 0)); }
-        else if now >= since.1.saturating_add(ms) { proc::with_current(|p| p.saving = Default::default()); return 0; }
-        if ms == 0 { proc::with_current(|p| p.saving = Default::default()); return 0; }
-    }
-    proc::block_current(tf, Block::Until(crate::arch::pit::uptime_ms() + 10));
-    0
+    let ns = match timespec_ns(timeout) { Ok(ns) => ns, Err(e) => return e };
+    match wait_deadline(ns) { Ok(dl) => { proc::block_current(tf, Block::Seq(&DONE, DONE.load(Relaxed), dl)); 0 } Err(()) => 0 }
 }

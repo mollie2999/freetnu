@@ -2476,7 +2476,7 @@ pub fn usbfs_ioctl(id: u16, uid: u32, key: usize, req: u64, arg: u64, nonblock: 
         12 | 13 => match reap(id, uid, key) {
             Ok(Some(u)) => deliver(u, arg),
             Ok(None) if nr == 13 || nonblock => Err(-11),
-            Ok(None) => return UIoctl::Block(pit::uptime_ms() + 20),
+            Ok(None) => return UIoctl::Block(crate::proc::soon(20)),
             Err(e) => Err(e),
         },
         10 => Urb::read(key, arg, narrow).and_then(|u| usbfs_on(id, uid, |hc| hc.submit(uid, u)).map(|_| 0)),

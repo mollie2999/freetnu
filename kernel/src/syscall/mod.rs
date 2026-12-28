@@ -211,7 +211,7 @@ pub fn wait_on(tf: &mut TrapFrame, b: proc::Block) -> i64 {
         proc::Block::Files(v, 0) if v.len() == 1 => {
             let s = match &v[0].0.lock().kind { crate::fs::file::FileKind::Socket(s) => Some(s.clone()), _ => None };
             let ms = s.map_or(0, |s| s.timeout(v[0].1 & 4 != 0));
-            match wait_deadline(if ms == 0 { -1 } else { ms as i64 }) { Ok(d) => proc::Block::Files(v, d), Err(()) => return EAGAIN }
+            match wait_deadline(if ms == 0 { -1 } else { ms_ns(ms as i64) }) { Ok(d) => proc::Block::Files(v, d), Err(()) => return EAGAIN }
         }
         b => b,
     };
@@ -219,27 +219,39 @@ pub fn wait_on(tf: &mut TrapFrame, b: proc::Block) -> i64 {
     0
 }
 
-/// Deadline handling for restartable timed waits. `ms` < 0: no timeout.
-/// Returns Err(()) when the wait has expired.
-pub fn wait_deadline(ms: i64) -> Result<u64, ()> {
-    let now = crate::arch::pit::uptime_ms();
+/// Deadline handling for restartable timed waits: `ns` from now, < 0: no
+/// timeout. Returns Err(()) when the wait has expired.
+pub fn wait_deadline(ns: i64) -> Result<u64, ()> {
+    let now = crate::arch::pit::uptime_ns();
     proc::with_current(|p| {
         if p.deadline != 0 {
             if now >= p.deadline { p.deadline = 0; return Err(()); }
             return Ok(p.deadline);
         }
-        if ms < 0 { return Ok(0); }
-        if ms == 0 { return Err(()); }
-        p.deadline = now + ms as u64;
+        if ns < 0 { return Ok(0); }
+        if ns == 0 { return Err(()); }
+        p.deadline = now + ns as u64;
         Ok(p.deadline)
     })
 }
 
-pub fn timespec_ms(ptr: u64) -> Result<i64, i64> {
+/// A timeout in ms (< 0: none) in ns.
+pub fn ms_ns(ms: i64) -> i64 { if ms < 0 { -1 } else { ms.saturating_mul(1_000_000) } }
+/// The time in a timespec in ns, -1: there is none. (One that is out of reach
+/// is as good as 292 years.)
+pub fn timespec_ns(ptr: u64) -> Result<i64, i64> {
     if ptr == 0 { return Ok(-1); }
     let t: [i64; 2] = get(ptr)?;
     if t[0] < 0 || t[1] < 0 || t[1] >= 1_000_000_000 { return Err(EINVAL); }
-    Ok(t[0].saturating_mul(1000).saturating_add((t[1] + 999_999) / 1_000_000))
+    Ok(t[0].saturating_mul(1_000_000_000).saturating_add(t[1]))
+}
+/// ns until the absolute time at `ptr`, by the wall clock or the uptime. Such a
+/// wait by the wall clock ends sooner or later when that is set (time::moved).
+pub fn until_ns(ptr: u64, wall: bool) -> Result<i64, i64> {
+    let at = timespec_ns(ptr)?;
+    if at < 0 { return Ok(-1); }
+    proc::with_current(|p| p.by_clock = wall as u8);
+    Ok((at - if wall { crate::time::now_ns() } else { crate::arch::pit::uptime_ns() } as i64).max(0))
 }
 
 // ------------------------------------------------------------ dispatcher
@@ -312,26 +324,14 @@ pub(super) fn dispatch_inner(tf: &mut TrapFrame) {
     proc::ns::translate_in(n, &mut args);
     let [a, b, c, d, e, f] = args;
     proc::call_event(n, a);
-    crate::pty::deliver_pending();
-    crate::drivers::acpi::poll_power_button();
-    crate::drivers::laptop::poll();
-    crate::drivers::xhci::service_usbfs();
-    crate::drivers::ttyusb::service();
-    crate::drivers::uvc::service();
-    crate::drivers::uaudio::service();
-    crate::drivers::firmware::service();
-    crate::fs::mount::service();
-    crate::fs::diskroot::relieve();
-    crate::fs::diskroot::tend();
-    crate::net::virt::service();
-    crate::cgroup::charge();
+    crate::services::here();
     if crate::mm::pmm::starving() && must_wait(tf, n) { return; }
     if uring::any() { uring::work(); }
     let mut r: i64 = route(tf, n, args);
     // no memory for a page of the program's: not its fault. Once more, when
     // the largest program has given its memory back
     if crate::mm::paging::take_refused() && (r == EFAULT || n == 17 && r >= 0 && r < c as i64) && proc::with_current(|p| matches!(p.state, State::Running)) && proc::kill_largest() {
-        proc::block_current(tf, proc::Block::Until(crate::arch::pit::uptime_ms() + 5));
+        proc::block_current(tf, proc::Block::Until(proc::soon(5)));
         return;
     }
     // a blocked syscall keeps its registers intact for the restart
@@ -339,6 +339,9 @@ pub(super) fn dispatch_inner(tf: &mut TrapFrame) {
         let b = matches!(p.state, State::Blocked(_));
         if !b && !matches!(p.state, State::Zombie(_)) {
             p.deadline = 0;
+            p.rem = 0;
+            p.by_clock = 0;
+            p.waited = false;
             p.opening = None;
             if let Some(old) = p.sig.saved_mask {
                 // the end of a wait with a mask of its own. If nothing was
@@ -364,7 +367,7 @@ fn must_wait(tf: &mut TrapFrame, n: u64) -> bool {
     if matches!(n, 3 | 11 | 15 | 60 | 61 | 62 | 200 | 231 | 234 | 247) { return false; }
     crate::fs::diskroot::reclaim();
     if !crate::mm::pmm::starving() || !proc::kill_largest() { return false; }
-    proc::block_current(tf, proc::Block::Until(crate::arch::pit::uptime_ms() + 10));
+    proc::block_current(tf, proc::Block::Until(proc::soon(10)));
     true
 }
 

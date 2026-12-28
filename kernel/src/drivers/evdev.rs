@@ -96,6 +96,7 @@ fn make(mut spec: Spec, maker: Option<Arc<Uinput>>) -> Option<Arc<Evdev>> {
     drop(all);
     NEWS.lock().push((d.clone(), true));
     WAITING.store(true, Ordering::Release);
+    crate::services::ask(crate::services::DEVICES);
     Some(d)
 }
 
@@ -179,6 +180,7 @@ impl Evdev {
         ALL.lock().retain(|d| !Arc::ptr_eq(d, self));
         NEWS.lock().push((self.clone(), false));
         WAITING.store(true, Ordering::Release);
+        crate::services::ask(crate::services::DEVICES);
         crate::proc::tell(self.object());
     }
 

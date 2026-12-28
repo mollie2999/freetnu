@@ -385,6 +385,7 @@ impl DevFile for CardFile {
             let mut none = [0u8; 8];
             errno((o.ioctl)(self.minor, cmd, if b.is_null() { none.as_mut_ptr() } else { b }))
         });
+        if matches!(nr, PAGE_FLIP | ATOMIC) { crate::drivers::latency::used(); }
         if r == 0 && matches!(nr, SETCRTC | PAGE_FLIP | ATOMIC) && MASTER.load(Ordering::Relaxed) != self.minor as u32 + 1 {
             let tgid = crate::proc::with_current(|p| p.tgid);
             MASTER.store(self.minor as u32 + 1, Ordering::Release);

@@ -8,35 +8,72 @@ use spin::Mutex;
 
 // ------------------------------------------------------------ timerfd
 
-/// Times are in microseconds of uptime (CLOCK_MONOTONIC base).
-pub struct TimerFd { pub next_us: u64, pub interval_us: u64, pub realtime: bool, pub boottime: bool }
+/// Times are in nanoseconds of uptime, 0: not set.
+pub struct TimerFd {
+    pub next: u64,
+    pub interval: u64,
+    /// as Process::by_clock
+    pub clock: u8,
+    /// `next` was given as a time of that clock: it moves when the clock is set
+    pub abs: bool,
+    /// TFD_TIMER_CANCEL_ON_SET, and that this has happened
+    pub cancel: bool,
+    pub cancelled: bool,
+}
 
-fn now_us() -> u64 { crate::arch::pit::uptime_us() }
+/// Timers by a clock that can be set, or that goes on while the machine sleeps.
+static BY_CLOCK: Mutex<Vec<Weak<Mutex<TimerFd>>>> = Mutex::new(Vec::new());
+
+/// The wall clock was moved by `d` ns (`set`: not just corrected), or with
+/// `slept` the machine did not count so many: timers for a time of it follow.
+pub fn clock_moved(d: i64, set: bool, slept: bool) {
+    let all: Vec<_> = { let mut v = BY_CLOCK.lock(); v.retain(|w| w.strong_count() > 0); v.iter().filter_map(|w| w.upgrade()).collect() };
+    for t in all {
+        let mut g = t.lock();
+        if g.clock != 1 && !slept { continue; }
+        if g.next != 0 && g.abs { g.next = g.next.saturating_add_signed(-d).max(1); }
+        if g.next != 0 && g.cancel && set { g.cancelled = true; }
+        drop(g);
+        crate::proc::tell(Arc::as_ptr(&t) as *const u8 as u64);
+    }
+}
+
+fn now() -> u64 { crate::arch::pit::uptime_ns() }
 
 impl TimerFd {
-    /// Expirations since the last read (and re-arm periodic timers).
-    pub fn take(&mut self) -> u64 {
-        let now = now_us();
-        if self.next_us == 0 || now < self.next_us { return 0; }
-        if self.interval_us == 0 { self.next_us = 0; return 1; }
-        let n = 1 + (now - self.next_us) / self.interval_us;
-        self.next_us += n * self.interval_us;
-        n
+    pub fn new(clock: u8) -> Arc<Mutex<TimerFd>> {
+        let t = Arc::new(Mutex::new(TimerFd { next: 0, interval: 0, clock, abs: false, cancel: false, cancelled: false }));
+        if clock != 0 { let mut v = BY_CLOCK.lock(); v.retain(|w| w.strong_count() > 0); v.push(Arc::downgrade(&t)); }
+        t
     }
-    pub fn ready(&self) -> bool { self.next_us != 0 && now_us() >= self.next_us }
+    /// Expirations since the last read (and re-arm periodic timers). Err: the
+    /// clock was set meanwhile.
+    pub fn take(&mut self) -> Result<u64, i64> {
+        if core::mem::take(&mut self.cancelled) { return Err(-125); }
+        let now = now();
+        if self.next == 0 || now < self.next { return Ok(0); }
+        if self.interval == 0 { self.next = 0; return Ok(1); }
+        let n = 1 + (now - self.next) / self.interval;
+        self.next += n * self.interval;
+        Ok(n)
+    }
+    pub fn ready(&self) -> bool { self.cancelled || self.next != 0 && now() >= self.next }
     /// Moves at every expiration, read or not.
     pub fn edge(&self) -> u64 {
         if !self.ready() { return 0; }
-        let n = if self.interval_us == 0 { 0 } else { (now_us() - self.next_us) / self.interval_us };
-        super::epoll::fold(&[self.next_us, n])
+        let n = if self.interval == 0 { 0 } else { now().saturating_sub(self.next) / self.interval };
+        super::epoll::fold(&[self.next, n, self.cancelled as u64])
     }
-    /// (remaining µs, interval µs) for timerfd_gettime.
+    /// (remaining, interval) for timerfd_gettime: a periodic timer that ran out
+    /// tells when it does the next time.
     pub fn get(&self) -> (u64, u64) {
-        if self.next_us == 0 { return (0, self.interval_us); }
-        (self.next_us.saturating_sub(now_us()).max(1), self.interval_us)
+        if self.next == 0 { return (0, self.interval); }
+        let now = now();
+        let next = if self.interval != 0 && now >= self.next { self.next + (1 + (now - self.next) / self.interval) * self.interval } else { self.next };
+        (next.saturating_sub(now), self.interval)
     }
-    /// ms deadline for the scheduler (0 = none).
-    pub fn deadline_ms(&self) -> u64 { if self.next_us == 0 { 0 } else { (self.next_us + 999) / 1000 } }
+    /// When the scheduler has to look (0: never).
+    pub fn deadline(&self) -> u64 { self.next }
 }
 
 // ------------------------------------------------------------ signalfd

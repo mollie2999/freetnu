@@ -76,9 +76,14 @@ global_asm!(
     "cld",
     "mov rdi, rsp",
     "call trap_dispatch",
+    "7:",
     "mov rsp, rax",
-    // on the stack we return on: now the kernel lock can go
+    // on the stack we return on: now the kernel lock can go, unless it is
+    // another task's turn after all
+    "mov rdi, rsp",
     "call trap_switched",
+    "cmp rax, rsp",
+    "jne 7b",
     ".global trap_return",
     "trap_return:",
     "pop r15", "pop r14", "pop r13", "pop r12", "pop r11", "pop r10", "pop r9", "pop r8",
@@ -1513,10 +1518,14 @@ global_asm!(
     "cld",
     "mov rdi, rsp",
     "call kswitch_pick",
+    "7:",
     "mov rsp, rax",
     // on the next task's stack: the kernel lock can go (if that task is
     // another sleeper it takes it again at 2: below, in its own ksleep)
+    "mov rdi, rsp",
     "call trap_switched",
+    "cmp rax, rsp",
+    "jne 7b",
     "jmp trap_return",
     // resumed, by IRETQ: ring 0, interrupts off, the lock not held
     "2:",

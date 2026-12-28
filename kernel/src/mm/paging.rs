@@ -639,6 +639,14 @@ impl AddressSpace {
         user_ok(self.pml4, v, write)
     }
 
+    /// `user_page` for one who holds locks: nothing is fetched and nobody is
+    /// asked, and the memory of a device is not for this.
+    pub fn page_there(&self, v: u64, write: bool) -> Option<u64> {
+        if !user_ok(self.pml4, v, write) { return None; }
+        let e = walk(self.pml4, v, false, false)?.get();
+        if e & (DEV | NOFREE) != 0 { None } else { translate(self.pml4, v) }
+    }
+
     /// Copy bytes into this address space (works whether or not it is active).
     pub fn write(&self, virt: u64, data: &[u8]) -> bool {
         if !user_range(virt, data.len() as u64) { return false; }

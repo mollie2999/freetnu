@@ -31,7 +31,7 @@ impl DevFile for MqFile {
     fn label(&self) -> String { String::from("mqueue:") }
     fn poll(&self) -> u16 { let g = self.q.lock(); (if g.msgs.is_empty() { 0 } else { POLLIN }) | if (g.msgs.len() as i64) < g.max { POLLOUT } else { 0 } }
     fn edge(&self) -> u64 { MOVED.load(Ordering::Relaxed) }
-    fn stamp(&self) -> Option<u64> { Some(crate::proc::thing::ALL) }
+    fn stamp(&self) -> Option<u64> { Some(&MOVED as *const _ as u64) }
     fn mqueue(&self) -> Option<&MqFile> { Some(self) }
     fn read(&self, buf: &mut [u8]) -> i64 {
         let g = self.q.lock();
@@ -109,9 +109,8 @@ fn queue(fd: u64) -> Result<(QueueRef, u32), i64> {
 /// Sleep until messages move, or an absolute time (0: for ever).
 fn wait(tf: &mut TrapFrame, flags: u32, until: u64) -> i64 {
     if flags & O_NONBLOCK != 0 { return EAGAIN; }
-    let ms = match timespec_ms(until) { Ok(ms) => ms, Err(e) => return e };
-    let ms = if ms < 0 { -1 } else { (ms - (crate::time::now_us() / 1000) as i64).max(0) };
-    match wait_deadline(ms) { Ok(dl) => { proc::block_current(tf, Block::Seq(&MOVED, MOVED.load(Ordering::Relaxed), dl)); 0 } Err(()) => ETIMEDOUT }
+    let ns = match until_ns(until, true) { Ok(ns) => ns, Err(e) => return e };
+    match wait_deadline(ns) { Ok(dl) => { proc::block_current(tf, Block::Seq(&MOVED, MOVED.load(Ordering::Relaxed), dl)); 0 } Err(()) => ETIMEDOUT }
 }
 
 fn send(tf: &mut TrapFrame, fd: u64, at: u64, len: u64, prio: u32, until: u64) -> i64 {
@@ -127,7 +126,7 @@ fn send(tf: &mut TrapFrame, fd: u64, at: u64, len: u64, prio: u32, until: u64) -
     let told = if g.msgs.is_empty() { g.notify.take() } else { None };
     g.msgs.insert(i, (prio, m));
     drop(g);
-    MOVED.fetch_add(1, Ordering::Relaxed);
+    proc::bump(&MOVED);
     proc::event();
     if let Some((pid, sig, value)) = told {
         if sig != 0 {
@@ -149,7 +148,7 @@ fn receive(tf: &mut TrapFrame, fd: u64, at: u64, len: u64, prio: u64, until: u64
     if prio != 0 { if let Err(e) = put(prio, g.msgs[0].0) { return e; } }
     let n = g.msgs.remove(0).1.len();
     drop(g);
-    MOVED.fetch_add(1, Ordering::Relaxed);
+    proc::bump(&MOVED);
     proc::event();
     n as i64
 }

@@ -485,7 +485,7 @@ impl DevFile for Card {
     /// `answered`; the time is for a host that is silent)
     fn until(&self) -> u64 {
         let now = uptime_us();
-        self.my.lock().events.iter().map(|e| if e.0 < now { now + 2000 } else { e.0 }.div_ceil(1000)).min().unwrap_or(0)
+        self.my.lock().events.iter().map(|e| if e.0 < now { now + 2000 } else { e.0 } * 1000).min().unwrap_or(0)
     }
     fn read(&self, buf: &mut [u8]) -> i64 {
         let now = super::virtio::gpu::shown(uptime_us());
@@ -811,6 +811,7 @@ impl Card {
             }
             0xB0 => { // PAGE_FLIP
                 need!(24);
+                super::latency::used();
                 if r32(b, 0) != CRTC { return -2; }
                 let (id, event) = (r32(b, 4), r32(b, 8) & 1 != 0);
                 let Some(fb) = self.fb(id) else { return -2 };

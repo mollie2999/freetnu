@@ -511,10 +511,12 @@ fn handle_notify(path: &str, v: u64) {
     }
 }
 
-/// System call entry hook: EC events, notifications, the lid.
 /// An event came: the next `poll` asks the embedded controller and the lid,
 /// however short ago it did.
 pub fn ask_soon() { LAST_POLL.store(0, Ordering::Relaxed); LAST_LID.store(0, Ordering::Relaxed); }
+/// Is it time for `poll`?
+pub fn due(now: u64) -> bool { ACTIVE.load(Ordering::Relaxed) && now.saturating_sub(LAST_POLL.load(Ordering::Relaxed)) >= 200 }
+/// EC events, notifications, the lid (services.rs, and while the computer sleeps).
 pub fn poll() {
     if !ACTIVE.load(Ordering::Relaxed) { return; }
     let now = crate::arch::pit::uptime_ms();

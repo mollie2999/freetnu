@@ -51,20 +51,23 @@ pub enum Block {
     Fifo(PipeRef, usize, u64),
     /// wait4, waitid: whom, and what about them (the options)
     Child(i64, u32),
-    Until(u64), // uptime ms
-    /// poll/select/epoll/sockets: wake when any file is ready or at deadline (0 = none)
+    /// until this time. All times here are ns of uptime, 0: none
+    Until(u64),
+    /// poll/select/epoll/sockets: wake when any file is ready or at the deadline
     Files(Vec<(FileRef, u16)>, u64),
     /// epoll_wait: wake when the set has something to report, or at deadline
     Epoll(crate::fs::epoll::EpollRef, u64),
-    /// any of these (key, bits), until the deadline (ms, 0: none)
+    /// any of these (key, bits), until the deadline
     Futex(Vec<(crate::futex::Key, u32)>, u64),
-    /// until a counter is no longer this, or the deadline
+    /// until a counter (`bump`) is no longer this, or the deadline
     Seq(&'static AtomicU64, u64, u64),
     Vfork(u32),
     Forever,
+    /// sigtimedwait: until one of these signals is there, or the deadline
+    Signal(u64, u64),
     /// Asleep in the middle of kernel code (kthread::ksleep): wake-up comes
-    /// from kwakeup, at the deadline (uptime ms, 0 = none), or, if the sleep
-    /// may be interrupted, from a signal
+    /// from kwakeup, at the deadline, or, if the sleep may
+    /// be interrupted, from a signal
     Sleep(u64, bool),
 }
 
@@ -118,6 +121,8 @@ pub struct Process {
     pub nofile: (usize, usize),
     pub start_ms: u64,
     pub cpu_us: u64,
+    /// ... and what is left over (ns)
+    pub cpu_rest: u32,
     /// of its children that were waited for, and of its threads that ended
     pub child_us: u64,
     pub dead_us: u64,
@@ -153,7 +158,20 @@ pub struct Process {
     pub persona: u32,
     pub limits: [(u64, u64); 16],
     pub seccomp: Option<Arc<crate::seccomp::Filter>>,
+    /// when the wait of the system call it is in is over (uptime in ns, 0:
+    /// never), also while that is made again
     pub deadline: u64,
+    /// the clock that was given for that: 0 the uptime, 1 the wall clock, 2 the
+    /// uptime and the time the machine slept
+    pub by_clock: u8,
+    /// the system call it is in has waited already
+    pub waited: bool,
+    /// nanosleep: where the rest of the time goes if a signal ends it (0:
+    /// nowhere; with the highest bit set, two 32-bit words)
+    pub rem: u64,
+    /// how much longer (ns) a sleep may take, so that it ends together with
+    /// others; and what that was when the program started
+    pub slack: (u64, u64),
     /// The FIFO this task is opening, and Block::Fifo's count.
     pub opening: Option<(FileRef, u64)>,
     pub fpu: Box<Fpu>,
@@ -177,7 +195,11 @@ pub struct Process {
     /// The CPU (id + 1) whose run queue this task is on: the one it last
     /// ran on, 0 = any. A CPU runs its own tasks first and steals from the
     /// others only when it has none (cache and TLB affinity).
-    pub home: u32,
+    pub home: AtomicU32,
+    /// its virtual run time there (fair.rs), 0: it is new
+    pub vrun: AtomicU64,
+    /// it waits for a processor after it slept
+    pub woken: AtomicBool,
     pub c32: Compat,
     /// capabilities and the like
     pub cred: cred::Cred,
@@ -209,6 +231,11 @@ pub struct Process {
 }
 
 impl Process {
+    /// Processor time it has had (ns), up to now.
+    pub fn used(&self) -> u64 {
+        let here = if self.on_cpu == 0 { 0 } else { pit::uptime_ns().saturating_sub(crate::arch::smp::cpu(self.on_cpu as usize - 1).ran_from) };
+        self.cpu_us * 1000 + self.cpu_rest as u64 + here
+    }
     pub fn kstack_top(&self) -> u64 { (self.kstack.as_ptr() as u64 + self.kstack.len() as u64) & !0xF }
     pub fn mem_kb(&self) -> u64 { self.space.as_ref().map(|s| s.rss() * 4).unwrap_or(0) }
     pub fn is_leader(&self) -> bool { self.pid == self.tgid }
@@ -276,6 +303,8 @@ impl Default for Compat {
     fn default() -> Self { Compat { on: false, glibc: false, tls: [0; 3], fs: 0, gs: 0, ds: gdt::USER_DS, es: gdt::USER_DS, scratch: 0, gs_base: 0 } }
 }
 
+pub mod alarm;
+mod fair;
 pub mod runq;
 pub use runq::{mark, stamp};
 
@@ -323,9 +352,9 @@ fn blank(pid: u32, name: &str, kstack: Box<[u8]>, frame: u64) -> Process {
         pid, tgid: pid, ppid: 0, pgid: pid, sid: pid, uid: 0, ruid: 0, suid: 0, gid: 0, rgid: 0, groups: Vec::new(),
         name: String::from(name), exe: String::new(), cmdline: Vec::new(),
         state: State::Ready, gate: Mutex::new(Gate::default()), kstack, frame, space: None, files: Files::new(), cwd: String::from("/"), view: None, cwd_at: None, exe_at: None, cwd_in: None, exe_in: None,
-        umask: 0o022, nofile: (DEF_FDS, 65536), start_ms: pit::uptime_ms(), cpu_us: 0, child_us: 0, dead_us: 0, stop: 0, report: 0, done: None, robust: 0, args_at: (0, 0, 0), aux_at: (0, 0), trace: None, fs_group: 0, pidfd: None, nice: 0, policy: 0, rtprio: 0, plain_heirs: false, cpus: !0, persona: 0, limits: LIMITS, seccomp: None, deadline: 0, opening: None,
+        umask: 0o022, nofile: (DEF_FDS, 65536), start_ms: pit::uptime_ms(), cpu_us: 0, cpu_rest: 0, child_us: 0, dead_us: 0, stop: 0, report: 0, done: None, robust: 0, args_at: (0, 0, 0), aux_at: (0, 0), trace: None, fs_group: 0, pidfd: None, nice: 0, policy: 0, rtprio: 0, plain_heirs: false, cpus: !0, persona: 0, limits: LIMITS, seccomp: None, deadline: 0, by_clock: 0, waited: false, rem: 0, slack: (50_000, 50_000), opening: None,
         fpu: fresh_fpu(), fs_base: 0, sig: signal::SigState::new(), clear_tid: 0, futex_woken: 0, saving: (0, 0, 0), uring: Default::default(), interrupted: false,
-        autoreap: false, exit_signal: 17, vfork_parent: 0, on_cpu: 0, home: 0, c32: Compat::default(),
+        autoreap: false, exit_signal: 17, vfork_parent: 0, on_cpu: 0, home: AtomicU32::new(0), vrun: AtomicU64::new(0), woken: AtomicBool::new(false), c32: Compat::default(),
         cred: cred::Cred::root(), userns: None, ns: ns::Set::default(), cgroup: 0, numbers: ns::Numbers::none(), pdeath: 0, dumpable: 1, exec_ns: None, oom_adj: 0, oom_min: 0, subreaper: false,
         kthread: false, kctx: false, kill: None, bsd: crate::compat::bsd::Task::none(),
     }
@@ -449,13 +478,13 @@ pub fn clone(tf: &TrapFrame, flags: u64, stack: u64, ptid: u64, ctid: u64, tls: 
         state: State::Ready, gate: Mutex::new(Gate::default()), kstack, frame, space,
         files: if flags & CLONE_FILES != 0 { parent.files.clone() } else { parent.files.lock().duplicate() },
         cwd: parent.cwd.clone(), view: parent.view.clone(), cwd_at: parent.cwd_at.clone(), exe_at: parent.exe_at.clone(), cwd_in: parent.cwd_in.clone(), exe_in: parent.exe_in.clone(), umask: parent.umask, nofile: parent.nofile,
-        start_ms: pit::uptime_ms(), cpu_us: 0, child_us: 0, dead_us: 0, stop: 0, report: 0, done: None, robust: 0, args_at: parent.args_at, aux_at: parent.aux_at, trace: None, fs_group: if flags & CLONE_FS != 0 { parent.fs_group } else { new_fs_group() }, pidfd: None, nice: if parent.plain_heirs { parent.nice.max(0) } else { parent.nice }, policy: if parent.plain_heirs { 0 } else { parent.policy }, rtprio: if parent.plain_heirs { 0 } else { parent.rtprio }, plain_heirs: false, cpus: parent.cpus, persona: parent.persona, limits: parent.limits, seccomp: parent.seccomp.clone(), deadline: 0, opening: None,
+        start_ms: pit::uptime_ms(), cpu_us: 0, cpu_rest: 0, child_us: 0, dead_us: 0, stop: 0, report: 0, done: None, robust: 0, args_at: parent.args_at, aux_at: parent.aux_at, trace: None, fs_group: if flags & CLONE_FS != 0 { parent.fs_group } else { new_fs_group() }, pidfd: None, nice: if parent.plain_heirs { parent.nice.max(0) } else { parent.nice }, policy: if parent.plain_heirs { 0 } else { parent.policy }, rtprio: if parent.plain_heirs { 0 } else { parent.rtprio }, plain_heirs: false, cpus: parent.cpus, persona: parent.persona, limits: parent.limits, seccomp: parent.seccomp.clone(), deadline: 0, by_clock: 0, waited: false, rem: 0, slack: (parent.slack.0, parent.slack.0), opening: None,
         fpu, fs_base,
         sig: parent.sig.inherit(share_vm && flags & CLONE_VFORK == 0), clear_tid: if flags & CLONE_CHILD_CLEARTID != 0 { ctid } else { 0 },
         futex_woken: 0, saving: (0, 0, 0), uring: Default::default(), interrupted: false, autoreap: thread,
         exit_signal: if thread { 0 } else { (flags & 0xff) as u32 },
         vfork_parent: if flags & CLONE_VFORK != 0 { parent.pid } else { 0 },
-        on_cpu: 0, home: 0, c32,
+        on_cpu: 0, home: AtomicU32::new(parent.home.load(Ordering::Relaxed)), vrun: AtomicU64::new(0), woken: AtomicBool::new(false), c32,
         cred: parent.cred, userns: parent.userns.clone(), ns: parent.ns.clone(), cgroup: parent.cgroup, numbers, pdeath: 0, dumpable: parent.dumpable, exec_ns: parent.exec_ns.clone(), oom_adj: parent.oom_adj, oom_min: parent.oom_min, subreaper: thread && parent.subreaper,
         kthread: false, kctx: false, kill: None, bsd: crate::compat::bsd::Task::none(),
     };
@@ -500,6 +529,13 @@ fn exit_signals(procs: &mut BTreeMap<u32, Process>, mut todo: Vec<(u32, signal::
     }
 }
 
+/// There is news for `p` (a signal, its end): if it computes on another
+/// processor, that one looks now and not at its next tick.
+pub fn nudge(p: &Process) {
+    let on = p.on_cpu as usize;
+    if on != 0 && on - 1 != crate::arch::smp::id() { crate::arch::smp::call(on - 1); }
+}
+
 /// The end of one task; signals to send for it go to `todo`.
 fn exit_one(procs: &mut BTreeMap<u32, Process>, pid: u32, status: i32, todo: &mut Vec<(u32, signal::Info)>) {
     let Some(p) = procs.get_mut(&pid) else { return };
@@ -513,7 +549,9 @@ fn exit_one(procs: &mut BTreeMap<u32, Process>, pid: u32, status: i32, todo: &mu
         crate::kthread::interrupt(pid);
         return;
     }
-    p.state = State::Zombie(status);
+    if p.kill.take().is_some() { KILLS.fetch_sub(1, Ordering::Relaxed); }
+    crate::futex::leave(pid, &core::mem::replace(&mut p.state, State::Zombie(status)));
+    nudge(p);
     if p.uring.waiting() { crate::syscall::uring::leave(p, true); }
     // whoever waits for it, or for a file it had
     event();
@@ -589,21 +627,25 @@ fn exit_one(procs: &mut BTreeMap<u32, Process>, pid: u32, status: i32, todo: &mu
     }
 }
 
-/// What a thread leaves in its memory when it ends: the word of
-/// set_tid_address, and the robust locks it held.
+/// What ended threads leave in memory that was not there at that moment.
+static LEFT: Mutex<Vec<crate::futex::Left>> = Mutex::new(Vec::new());
+
+/// A thread ends, with the process table locked.
 fn thread_end(procs: &mut BTreeMap<u32, Process>, pid: u32) {
-    let Some(p) = procs.get_mut(&pid) else { return };
-    let Some(s) = p.space.clone() else { return };
-    let (tid, head) = (core::mem::take(&mut p.clear_tid), core::mem::take(&mut p.robust));
-    let wide = !p.c32.on;
-    if head != 0 { crate::futex::robust_exit(procs, &s, head, pid, wide); }
-    if tid != 0 {
-        s.write(tid, &0u32.to_le_bytes());
-        // (another process may wait for it, if it is in shared memory)
-        let key = crate::futex::key(&s, tid, false);
-        crate::futex::wake_locked(procs, key, 1, u32::MAX);
-        if key != (s.pml4, tid) { crate::futex::wake_locked(procs, (s.pml4, tid), 1, u32::MAX); }
-    }
+    let Some(l) = procs.get_mut(&pid).and_then(crate::futex::Left::of) else { return };
+    if !l.settle(false, |k| crate::futex::wake_locked(procs, k, 1, u32::MAX)) { LEFT.lock().push(l); crate::services::ask(crate::services::ENDS); }
+}
+
+/// The current thread is about to end or to become another program, and
+/// nothing is locked: its memory can be fetched.
+pub fn leave_memory() {
+    let Some(l) = with_current(crate::futex::Left::of) else { return };
+    l.settle(true, |k| crate::futex::wake_locked(&mut PROCS.lock(), k, 1, u32::MAX));
+}
+
+/// By the thread of services.rs: the rest of `thread_end`.
+pub fn settle_ends() {
+    for l in core::mem::take(&mut *LEFT.lock()) { l.settle(true, |k| crate::futex::wake_locked(&mut PROCS.lock(), k, 1, u32::MAX)); }
 }
 
 /// Exit every task of a thread group (exit_group, fatal signals).
@@ -636,7 +678,8 @@ static KILLS: AtomicU32 = AtomicU32::new(0);
 /// The current task is about to return to ring 3: if it was killed while it
 /// slept in the kernel, it ends here.
 pub fn deferred_exit() {
-    if KILLS.load(Ordering::Relaxed) == 0 { return; }
+    if !kill_pending() { return; }
+    leave_memory();
     let mut procs = PROCS.lock();
     let pid = current_pid();
     let Some(st) = procs.get_mut(&pid).and_then(|p| p.kill.take()) else { return };
@@ -651,6 +694,7 @@ pub fn kill_pending() -> bool {
 }
 
 pub fn exit_current(code: i32) {
+    leave_memory();
     let mut procs = PROCS.lock();
     let pid = current_pid();
     let tgid = procs.get(&pid).map(|p| p.tgid).unwrap_or(pid);
@@ -659,6 +703,7 @@ pub fn exit_current(code: i32) {
 
 /// exit(2): only the calling thread, unless it is the last one.
 pub fn exit_thread(code: i32) {
+    leave_memory();
     let mut procs = PROCS.lock();
     let pid = current_pid();
     let tgid = procs.get(&pid).map(|p| p.tgid).unwrap_or(pid);
@@ -668,7 +713,6 @@ pub fn exit_thread(code: i32) {
         exit_locked(&mut procs, pid, status);
     } else if others {
         // main() called pthread_exit: the process ends with its last thread
-        thread_end(&mut procs, pid);
         if let Some(p) = procs.get_mut(&pid) {
             p.done = Some(status);
             p.sig.mask = !0;
@@ -772,8 +816,12 @@ pub fn try_wait(target: i64, options: u32) -> Result<Option<Waited>, i64> {
 /// CPU time of a process (µs): its own, and that of the children it waited for.
 pub fn cpu_time(tgid: u32) -> (u64, u64) {
     let procs = PROCS.lock();
-    let own = procs.values().filter(|p| p.tgid == tgid && !gone(p)).map(|p| p.cpu_us).sum::<u64>();
-    procs.get(&tgid).map_or((own, 0), |l| (own + l.dead_us, l.child_us))
+    (cpu_of(&procs, tgid) / 1000, procs.get(&tgid).map_or(0, |l| l.child_us))
+}
+/// Its own, in ns.
+pub fn cpu_ns(tgid: u32) -> u64 { cpu_of(&PROCS.lock(), tgid) }
+pub fn cpu_of(procs: &BTreeMap<u32, Process>, tgid: u32) -> u64 {
+    procs.values().filter(|p| p.tgid == tgid && !gone(p)).map(|p| p.used()).sum::<u64>() + procs.get(&tgid).map_or(0, |l| l.dead_us * 1000)
 }
 
 // ------------------------------------------------------------ vfork
@@ -830,12 +878,29 @@ pub fn tell(object: u64) { stamp(stamp_of(object)); }
 /// A number that is another one after each `tell` (for edge-triggered epoll).
 pub fn told(object: u64) -> u64 { STAMPS[stamp_of(object) as usize & 1023].load(Ordering::Relaxed) as u64 }
 
+/// A counter moved that tasks wait for (Block::Seq).
+pub fn bump(c: &'static AtomicU64) { c.fetch_add(1, Ordering::Relaxed); tell(c as *const _ as u64); }
+/// `ms` from now, as a deadline.
+pub fn soon(ms: u64) -> u64 { pit::uptime_ns() + ms * alarm::MS }
+
+/// The wall clock was moved by `d` ns, or the machine slept so long: a wait for
+/// a time by such a clock ends sooner or later than was thought.
+pub fn clock_moved(d: i64, slept: bool) {
+    for p in PROCS.lock().values_mut() {
+        if p.by_clock == 0 || p.by_clock == 2 && !slept || p.deadline == 0 { continue; }
+        p.deadline = p.deadline.saturating_add_signed(-d).max(1);
+        let at = p.deadline;
+        if let State::Blocked(Block::Until(dl) | Block::Futex(_, dl) | Block::Seq(_, _, dl)) = &mut p.state { *dl = at; }
+        mark(p.pid);
+    }
+}
+
 /// The counter of an object, from its address or number.
 pub fn stamp_of(object: u64) -> u16 { (object.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 54) as u16 }
 
 /// What a sleeper found not ready depends on, and where that stood then.
 #[derive(Default)]
-pub struct Gate { pub on: Vec<u16>, pub timed: bool, /// a timer runs out (uptime ms)
+pub struct Gate { pub on: Vec<u16>, pub timed: bool, /// a timer runs out (uptime ns)
     pub until: u64, events: u64, ticks: u64, sum: u32, pub listed: runq::Listed }
 
 impl Gate {
@@ -844,7 +909,7 @@ impl Gate {
     /// Nothing moved since the last look (`events` 0: there was none).
     fn still(&self) -> bool {
         self.events == EVENTS.load(Ordering::Relaxed) && (!self.timed || self.ticks == TICKS.load(Ordering::Relaxed)) && self.sum == self.sum()
-            && (self.until == 0 || pit::uptime_ms() < self.until)
+            && (self.until == 0 || pit::uptime_ns() < self.until)
     }
 }
 
@@ -867,6 +932,7 @@ pub fn sched_debug() -> String {
     for p in timed { s.push_str(&alloc::format!(" {}({})", p.name, p.pid)); }
     s.push('\n');
     s.push_str(&runq::RUNQ.lock().debug());
+    s.push_str(&alarm::report());
     let mut calls: Vec<(u32, usize)> = CALLS.iter().enumerate().map(|(n, c)| (c.load(Ordering::Relaxed), n)).filter(|c| c.0 != 0).collect();
     calls.sort_unstable_by(|a, b| b.cmp(a));
     s.push_str("event_calls");
@@ -878,7 +944,8 @@ pub fn sched_debug() -> String {
 /// System calls that make no file ready for anybody (or only a file opened by
 /// name, which the look every 64 ms finds). A signal tells its target itself.
 pub fn quiet_call(n: u64) -> bool {
-    matches!(n, 2 | 4..=15 | 21..=25 | 27 | 28 | 32 | 35 | 38 | 39 | 41 | 53 | 56..=58 | 61..=63 | 72..=75 | 77 | 79 | 80 | 82..=95 | 96 | 97 | 98 | 99 | 102 | 104 | 107 | 108 | 110 | 111 | 131 | 137 | 138 | 141 | 157 | 158 | 186 | 191..=196 | 200
+    // (semaphores and message queues tell those who wait: `bump`)
+    matches!(n, 2 | 4..=15 | 21..=25 | 27..=32 | 35 | 64..=71 | 128 | 208 | 220 | 240..=244 | 38 | 39 | 41 | 53 | 56..=58 | 61..=63 | 72..=75 | 77 | 79 | 80 | 82..=95 | 96 | 97 | 98 | 99 | 102 | 104 | 107 | 108 | 110 | 111 | 131 | 137 | 138 | 141 | 157 | 158 | 186 | 191..=196 | 200
         | 201 | 202 | 204 | 213 | 217 | 218 | 221 | 228..=230 | 232 | 234 | 247 | 254 | 257..=271 | 273 | 280 | 281 | 283 | 284 | 290 | 291 | 293 | 302 | 316 | 318 | 319 | 324 | 332 | 334 | 435 | 439 | 441)
 }
 
@@ -904,7 +971,7 @@ fn condition_met(p: &Process, procs: &BTreeMap<u32, Process>) -> bool {
     let State::Blocked(b @ (Block::Tty(_) | Block::PipeRead(_) | Block::PipeWrite(_) | Block::Files(..) | Block::Epoll(..))) = &p.state else { return look(p, procs) };
     let dl = match b { Block::Files(_, dl) | Block::Epoll(_, dl) => *dl, _ => 0 };
     let mut g = p.gate.lock();
-    if g.still() { return dl != 0 && pit::uptime_ms() >= dl; }
+    if g.still() { return over(dl); }
     let (events, ticks) = (EVENTS.load(Ordering::Relaxed), TICKS.load(Ordering::Relaxed));
     let why = if g.events == 0 { 3 } else if g.events != events { 0 } else if g.timed && g.ticks != ticks { 1 } else { 2 };
     LOOKS[why].fetch_add(1, Ordering::Relaxed);
@@ -944,10 +1011,14 @@ pub fn gate_on(b: &Block, g: &mut Gate) {
         Block::PipeRead(p) | Block::PipeWrite(p) => g.on.push(stamp_of(Arc::as_ptr(p) as *const u8 as u64)),
         Block::Files(fs, dl) => { for (f, _) in fs.iter() { crate::fs::file::depends(f, g); } if *dl != 0 && (g.until == 0 || *dl < g.until) { g.until = *dl; } }
         Block::Until(t) => if g.until == 0 || *t < g.until { g.until = *t; },
+        Block::Seq(s, _, dl) => { g.on.push(stamp_of(*s as *const _ as u64)); if *dl != 0 && (g.until == 0 || *dl < g.until) { g.until = *dl; } }
         Block::Tty(n) => g.on.push(stamp_of(thing::TTY + *n as u64)),
         _ => g.timed = true,
     }
 }
+/// Is it later than that (0: never)?
+#[inline]
+fn over(dl: u64) -> bool { dl != 0 && pit::uptime_ns() >= dl }
 /// Is this wait over (one that no task's state is needed for)?
 pub fn block_over(b: &Block) -> bool {
     match b {
@@ -955,10 +1026,10 @@ pub fn block_over(b: &Block) -> bool {
         Block::PipeRead(pp) => { let g = pp.lock(); !g.buf.is_empty() || g.writers == 0 }
         Block::PipeWrite(pp) => { let g = pp.lock(); g.buf.len() < crate::fs::file::PIPE_CAP || g.readers == 0 }
         Block::Fifo(pp, side, seen) => pp.lock().opened[*side] != *seen,
-        Block::Until(t) => pit::uptime_ms() >= *t,
-        Block::Files(fs, dl) => (*dl != 0 && pit::uptime_ms() >= *dl) || fs.iter().any(|(f, ev)| crate::fs::file::poll(f) & (if *ev & crate::fs::file::POLL_EXACT != 0 { *ev & !crate::fs::file::POLL_EXACT } else { *ev | 0x18 }) != 0),
-        Block::Epoll(e, dl) => (*dl != 0 && pit::uptime_ms() >= *dl) || e.lock().ready(),
-        Block::Seq(s, seen, dl) => s.load(Ordering::Relaxed) != *seen || (*dl != 0 && pit::uptime_ms() >= *dl),
+        Block::Until(t) => over(*t),
+        Block::Files(fs, dl) => over(*dl) || fs.iter().any(|(f, ev)| crate::fs::file::poll(f) & (if *ev & crate::fs::file::POLL_EXACT != 0 { *ev & !crate::fs::file::POLL_EXACT } else { *ev | 0x18 }) != 0),
+        Block::Epoll(e, dl) => over(*dl) || e.lock().ready(),
+        Block::Seq(s, seen, dl) => s.load(Ordering::Relaxed) != *seen || over(*dl),
         _ => true,
     }
 }
@@ -968,9 +1039,11 @@ fn look(p: &Process, procs: &BTreeMap<u32, Process>) -> bool {
         State::Ready | State::Running => true,
         State::Zombie(_) => false,
         State::Blocked(b) => match b {
-            Block::Futex(_, dl) => *dl != 0 && pit::uptime_ms() >= *dl,
+            Block::Futex(_, dl) => over(*dl),
             Block::Forever => false,
-            Block::Sleep(dl, _) => (*dl != 0 && pit::uptime_ms() >= *dl) || crate::kthread::woken(p.pid),
+            // (one sent to the process, with its first thread)
+            Block::Signal(set, dl) => over(*dl) || p.sig.pending & set != 0 || p.pid != p.tgid && procs.get(&p.tgid).is_some_and(|l| l.sig.pending & l.sig.mask & set != 0),
+            Block::Sleep(dl, _) => over(*dl) || crate::kthread::woken(p.pid),
             Block::Vfork(c) => !procs.contains_key(c),
             b @ (Block::Tty(_) | Block::PipeRead(_) | Block::PipeWrite(_) | Block::Fifo(..) | Block::Until(_) | Block::Files(..) | Block::Epoll(..) | Block::Seq(..)) => block_over(b),
             Block::Child(target, options) => {
@@ -989,18 +1062,27 @@ fn runnable(p: &Process, procs: &BTreeMap<u32, Process>) -> bool {
     matches!(p.state, State::Blocked(_)) && !matches!(p.state, State::Blocked(Block::Sleep(_, false))) && (p.sig.deliverable() != 0 || crate::ptrace::waiting(p))
 }
 
+/// A signal has ended the sleep of the current task: tell it how much was left
+/// (nanosleep). On its way back to the program, no lock held.
+pub fn rest_of_sleep() {
+    let (at, dl, space, narrow) = with_current(|p| (core::mem::take(&mut p.rem), p.deadline, p.space.clone(), p.c32.on));
+    let (Some(space), true) = (space, at != 0 && dl != 0) else { return };
+    let left = dl.saturating_sub(pit::uptime_ns());
+    let t = [left / 1_000_000_000, left % 1_000_000_000];
+    if narrow && at >> 63 != 0 { let mut b = [0u8; 8]; for i in 0..2 { b[i * 4..i * 4 + 4].copy_from_slice(&(t[i].min(i32::MAX as u64) as u32).to_le_bytes()); } space.write(at << 1 >> 1, &b); }
+    else { let mut b = [0u8; 16]; for i in 0..2 { b[i * 8..i * 8 + 8].copy_from_slice(&t[i].to_le_bytes()); } space.write(at, &b); }
+}
+
 /// Block the current task; the syscall will be restarted.
 pub fn block_current(tf: &mut TrapFrame, b: Block) {
     tf.again();
-    with_current(|p| { p.state = State::Blocked(b); p.gate.get_mut().events = 0; });
+    with_current(|p| { p.state = State::Blocked(b); p.waited = true; p.gate.get_mut().events = 0; });
 }
 
 /// Can `p` be picked by this CPU now?
 fn pickable(p: &Process, procs: &BTreeMap<u32, Process>) -> bool { allowed(p, crate::arch::smp::id()) && ready(p, procs) }
 /// May `p` run on CPU `c` (sched_setaffinity)?
 fn allowed(p: &Process, c: usize) -> bool { crate::cgroup::cpus(p) >> (c & 63) & 1 != 0 }
-/// The CPU to wake for `p`, if it cannot go to any.
-fn wake_for(p: &Process) { let cpus = crate::cgroup::cpus(p); if cpus == !0 { crate::arch::smp::kick_idle() } else { crate::arch::smp::kick_one(cpus) } }
 
 fn ready(p: &Process, procs: &BTreeMap<u32, Process>) -> bool {
     crate::drivers::power::may_run(p) && p.pid != 0 && p.on_cpu == 0 && (p.stop == 0 && !crate::ptrace::held(p) && !crate::cgroup::held(p) || p.kctx) && !matches!(p.state, State::Running) && runnable(p, procs)
@@ -1010,75 +1092,80 @@ fn ready(p: &Process, procs: &BTreeMap<u32, Process>) -> bool {
 /// as soon as it has something to do, on whatever processor notices it first.
 /// 0: ordinary. All of them together get 95% of the time of the processors; a
 /// program that never stops cannot take the rest from the others.
-fn level(p: &Process) -> u8 { if p.rtprio == 0 || !matches!(p.policy, 1 | 2) || FAST_US.load(Ordering::Relaxed) > 950_000 * crate::arch::smp::count() as u64 { 0 } else { p.rtprio } }
+fn level(p: &Process) -> u8 {
+    if p.rtprio == 0 || !matches!(p.policy, 1 | 2) { return 0; }
+    if FAST_US.load(Ordering::Relaxed) > 950_000 * crate::arch::smp::count() as u64 && pit::uptime_us() / 1_000_000 == FAST_SECOND.load(Ordering::Relaxed) { 0 } else { p.rtprio }
+}
+/// What they had of this second.
 static FAST_US: AtomicU64 = AtomicU64::new(0);
-static FAST_SINCE: AtomicU64 = AtomicU64::new(0);
+static FAST_SECOND: AtomicU64 = AtomicU64::new(0);
 fn fast_ran(us: u64) {
-    let now = pit::uptime_ms();
-    if now.saturating_sub(FAST_SINCE.load(Ordering::Relaxed)) >= 1000 { FAST_SINCE.store(now, Ordering::Relaxed); FAST_US.store(0, Ordering::Relaxed); }
-    FAST_US.fetch_add(us, Ordering::Relaxed);
+    let now = pit::uptime_us();
+    let second = now / 1_000_000;
+    if FAST_SECOND.swap(second, Ordering::Relaxed) != second { FAST_US.store(0, Ordering::Relaxed); }
+    // (what of it was in the second before is not in that one's sum: a little
+    // of it counts now, or two such seconds could follow each other in which
+    // the others get nothing)
+    FAST_US.fetch_add(us.min(now % 1_000_000 + 50_000), Ordering::Relaxed);
 }
 
-/// Per CPU: the last time slice that went to a waiting task in turn (pid and
-/// uptime ms), the highest pid of this round, when needs_resched last looked
-/// for woken tasks, and whether the current slice may be cut short by one.
-struct Turn { pid: AtomicU32, last: AtomicU32, at: AtomicU32, looked: AtomicU32, whole: AtomicBool, /// the last one of real time
-    fast: AtomicU32 }
-static TURNS: [Turn; crate::arch::smp::MAX_CPUS] =
-    [const { Turn { pid: AtomicU32::new(0), last: AtomicU32::new(0), at: AtomicU32::new(0), looked: AtomicU32::new(0), whole: AtomicBool::new(false), fast: AtomicU32::new(0) } }; crate::arch::smp::MAX_CPUS];
+/// The last real-time task that got its turn on each processor.
+static FAST: [AtomicU32; crate::arch::smp::MAX_CPUS] = [const { AtomicU32::new(0) }; crate::arch::smp::MAX_CPUS];
 
 /// Asked on a CPU's tick without the kernel lock: can its program just go on?
-/// Every fourth tick looks for woken tasks and signals all the same.
+/// Every fourth tick looks for signals and the like all the same.
 pub fn tick_alone() -> bool {
     let c = crate::arch::smp::this();
-    let now = pit::uptime_ms() as u32;
-    let ran = now.wrapping_sub(c.slice_start.load(Ordering::Relaxed)) as u64;
     // (entries of an io_uring go on when the timer interrupts their task)
     if crate::syscall::uring::any() { return false; }
-    c.current.load(Ordering::Relaxed) != 0 && ran + 1 < c.slice_len as u64 && now.wrapping_add(c.id as u32) % 4 != 0
+    let now = pit::uptime_ns();
+    c.current.load(Ordering::Relaxed) != 0 && now + 200_000 < c.cut.load(Ordering::Relaxed) && !alarm::due() && (now / alarm::MS + c.id) % 4 != 0
 }
 
 /// The current task gives up the rest of its time slice (sched_yield): the
 /// next one in turn runs, if there is one.
-pub fn give_way() {
-    let c = crate::arch::smp::this();
-    c.slice_start.store((pit::uptime_ms() as u32).wrapping_sub(c.slice_len), Ordering::Relaxed);
-}
+pub fn give_way() { crate::arch::smp::this().yielded = true; }
 
 pub fn needs_resched() -> bool {
     let c = crate::arch::smp::this();
     let procs = PROCS.lock();
     let cur = c.current.load(Ordering::Relaxed);
+    let me = c.id as usize;
+    c.called.store(0, Ordering::Relaxed);
     if cur == 0 {
         let mut q = runq::RUNQ.lock();
         q.refresh(&procs);
-        return q.ready.iter().any(|pid| procs.get(pid).is_some_and(|p| allowed(p, c.id as usize)));
+        alarm::rearm(true);
+        return crate::kthread::urgent() || q.any(me, &procs);
     }
     let Some(p) = procs.get(&cur) else { return true };
     if !crate::drivers::power::may_run(p) { return true; } // suspending: off the CPU
-    if !matches!(p.state, State::Running) || (p.stop != 0 || crate::ptrace::held(p) || crate::cgroup::held(p) || crate::cgroup::over(p.cgroup, pit::uptime_us().saturating_sub(c.slice_us))) && !p.kctx { return true; }
+    if !matches!(p.state, State::Running) || (p.stop != 0 || crate::ptrace::held(p) || crate::cgroup::held(p) || crate::cgroup::over(p.cgroup, pit::uptime_ns().saturating_sub(c.ran_from) / 1000)) && !p.kctx { return true; }
     // a kernel thread was woken (by an interrupt handler, as a rule): it
     // runs now, not when this task's time is up
     if !p.kthread && crate::kthread::urgent() { return true; }
-    // what this program just did may have woken another: an idle CPU takes it
+    // what this program just did may have woken another: it goes to a processor
     // now, not at the next tick
     let mut q = runq::RUNQ.lock();
-    if runq::pending() {
+    if runq::pending() || alarm::due() {
         q.refresh(&procs);
-        if !q.ready.is_empty() { crate::arch::smp::kick_idle(); }
+        alarm::rearm(false);
     }
-    // real time does not wait until somebody's time is up
-    if !q.first.is_empty() { let mine = level(p); if q.first.iter().filter_map(|pid| procs.get(pid)).any(|r| level(r) > mine && allowed(r, c.id as usize)) { return true; } }
-    let now = pit::uptime_ms() as u32;
-    let ran = now.wrapping_sub(c.slice_start.load(Ordering::Relaxed)) as u64;
-    if ran >= c.slice_len as u64 || !allowed(p, c.id as usize) { return true; }
-    // wake-up preemption: a task that waited for something (a key, a packet)
-    // goes before one that only computes. Looked for once per ms: this runs
-    // after every system call
-    let (turn, wakeup) = (&TURNS[c.id as usize], crate::sysctl::WAKEUP.get());
-    if wakeup == 0 || ran < wakeup || turn.whole.load(Ordering::Relaxed) || turn.looked.swap(now, Ordering::Relaxed) == now { return false; }
-    let me = c.id as u32 + 1;
-    q.ready.iter().filter_map(|pid| procs.get(pid)).any(|q| matches!(q.state, State::Blocked(_)) && (q.home == me || q.home == 0) && allowed(q, c.id as usize))
+    if !allowed(p, me) { return true; }
+    let (now, mine) = (pit::uptime_ns(), level(p));
+    // real time does not wait until somebody's time is up; among equals the
+    // next one has its turn after a time slice (SCHED_RR), or if this one says so
+    if !q.first.is_empty() {
+        let top = q.first.iter().filter_map(|pid| procs.get(pid)).filter(|r| allowed(r, me)).map(level).max().unwrap_or(0);
+        if top > mine || top != 0 && top == mine && (c.yielded || p.policy == 2 && now.saturating_sub(c.ran_from) >= fair::slice()) { return true; }
+    }
+    let gives = core::mem::take(&mut c.yielded) && q.waits(me);
+    if gives && mine == 0 { c.yielded = true; return true; }
+    // (one of real time stops now and then to be counted, and then goes on)
+    if mine > 0 { return now >= c.cut.load(Ordering::Relaxed); }
+    // (it was one, and has had more than such tasks may have)
+    if q.running(me).is_some_and(|r| r.0 > 0) && q.waits(me) || now >= c.cut.load(Ordering::Relaxed) { return true; }
+    q.pull(me, &procs, now) && now >= c.cut.load(Ordering::Relaxed)
 }
 
 /// Timer bookkeeping.
@@ -1089,19 +1176,18 @@ pub fn tick() {
         if let Some(procs) = PROCS.try_lock() {
             let mut q = runq::RUNQ.lock();
             q.refresh(&procs);
-            if let Some(p) = q.ready.first().and_then(|pid| procs.get(pid)) { wake_for(p); }
+            q.rescue(&procs, pit::uptime_ns());
         }
     }
     timers::tick();
     load_tick();
 }
 
-/// When (uptime in ms) somebody next wants the clock: a sleep that ends, a
-/// timer, a callout. `now`: at the next tick, for all we know.
+/// When (uptime in ms) somebody next wants the first processor's tick: a
+/// callout. `now`: with the next one, for all we know. (Sleeps and timers have
+/// their own interrupts: alarm.rs.)
 pub fn next_due(now: u64) -> u64 {
-    let Some(q) = runq::RUNQ.try_lock() else { return now };
-    let Some(p) = q.due() else { return now };
-    p.min(timers::due()).min(crate::kthread::due())
+    match runq::RUNQ.try_lock() { Some(q) if !q.busy() => crate::kthread::due(), _ => now }
 }
 
 /// Load averages over 1, 5 and 15 minutes, 11 bits of fraction: tasks that
@@ -1158,32 +1244,26 @@ pub fn lead(procs: &mut BTreeMap<u32, Process>, pid: u32) -> u32 {
     tgid
 }
 
-/// How long a task may run while others wait, in ms: a step of `nice` is a
-/// tenth more or less of the processor, as on other systems, as far as whole
-/// clock ticks allow. Real-time tasks get the longest one.
-fn slice(p: &Process) -> u32 {
-    let base = crate::sysctl::TIMESLICE.get() as u32;
-    let nice = match p.policy { 1 | 2 => -20, 5 => 19, _ => p.nice as i32 };
-    let mut w = 1024u64 * base as u64;
-    for _ in 0..nice.unsigned_abs() { w = if nice < 0 { w * 9 / 8 } else { w * 7 / 8 }; }
-    w = w * crate::cgroup::share(p) as u64 / 100;
-    (w / 1024).clamp(1, 200) as u32
-}
-
 pub fn schedule(frame: *mut TrapFrame) -> *mut TrapFrame {
     let c = crate::arch::smp::this();
     let mut procs = PROCS.lock();
     let cur = c.current.load(Ordering::Relaxed);
-    let now = pit::uptime_ms();
+    let me = c.id as usize;
+    let begun = pit::uptime_ns();
+    let v = runq::RUNQ.lock().end_or_none(me, begun);
+    let yielded = core::mem::take(&mut c.yielded);
     if cur == 0 {
         c.idle_frame = frame as u64;
     } else if let Some(p) = procs.get_mut(&cur) {
         p.frame = frame as u64;
-        let ran = pit::uptime_us().saturating_sub(c.slice_us).min(1_000_000);
+        if let Some(v) = v { p.vrun.store(v, Ordering::Relaxed); }
+        let ns = begun.saturating_sub(c.ran_from) + p.cpu_rest as u64;
+        let ran = ns / 1000;
         p.cpu_us += ran;
+        p.cpu_rest = (ns % 1000) as u32;
         crate::cgroup::ran(p.cgroup, ran);
         if p.rtprio != 0 { fast_ran(ran); }
-        if matches!(p.state, State::Running) { p.state = State::Ready; }
+        if matches!(p.state, State::Running) { p.state = State::Ready; let l = &mut p.gate.get_mut().listed; (l.waits, l.since) = (true, begun); }
         fxsave(&mut p.fpu);
         // 64-bit programs can load selectors too (Wine running 32-bit code).
         // Loading one replaced the base arch_prctl had set (as on Linux)
@@ -1211,77 +1291,29 @@ pub fn schedule(frame: *mut TrapFrame) -> *mut TrapFrame {
     if cur != 0 { q.add(cur); }
     q.refresh(&procs);
 
-    // per-CPU run queues: round robin over this CPU's own runnable tasks
-    // (first runnable pid after the last one served in turn, wrapping), else
-    // steal one of another CPU's, else idle. With wake-up preemption, tasks
-    // that just woke up go first, but only for two time slices: then the next
-    // one in turn gets a whole slice, so they cannot starve the others
-    let me = c.id as u32 + 1;
-    let turn = &TURNS[c.id as usize];
-    let from = turn.pid.load(Ordering::Relaxed);
-    let since = (now as u32).wrapping_sub(turn.at.load(Ordering::Relaxed)) as u64;
-    let prefer = crate::sysctl::WAKEUP.get() != 0 && since < 2 * crate::sysctl::TIMESLICE.get();
+    c.called.store(0, Ordering::Relaxed);
+    // woken kernel threads first, whatever CPU they ran on last
     let mut next = None;
-    let mut woken = None;
-    let mut stolen = None;
-    let mut more = false;
-    // woken kernel threads first, whatever CPU they ran on last; the turns
-    // of the others are not touched
-    let mut urgent = None;
     while let Some(pid) = crate::kthread::take_urgent() {
-        if procs.get(&pid).is_some_and(|p| pickable(p, &procs)) { urgent = Some(pid); break; }
+        if procs.get(&pid).is_some_and(|p| pickable(p, &procs)) { next = Some(pid); break; }
     }
-    // then real time: the highest first, those of one level in turn
-    if urgent.is_none() && !q.first.is_empty() {
-        let from = turn.fast.load(Ordering::Relaxed);
-        urgent = q.first.iter().filter_map(|pid| procs.get(pid)).filter(|p| level(p) > 0 && allowed(p, c.id as usize)).max_by_key(|p| (level(p), p.pid > from, core::cmp::Reverse(p.pid))).map(|p| p.pid);
-        if let Some(p) = urgent { turn.fast.store(p, Ordering::Relaxed); }
+    // then real time: the highest first, those of one level in turn (one with
+    // SCHED_FIFO keeps the processor until it says so)
+    if next.is_none() && !q.first.is_empty() {
+        let from = FAST[me].load(Ordering::Relaxed);
+        let here = || q.first.iter().filter_map(|pid| procs.get(pid)).filter(|p| level(p) > 0 && allowed(p, me));
+        next = here().max_by_key(|p| (level(p), p.pid == cur && p.policy == 1 && !yielded, p.pid > from, core::cmp::Reverse(p.pid))).map(|p| p.pid);
+        if let Some(p) = next { FAST[me].store(p, Ordering::Relaxed); }
     }
-    // one that may not run here and nobody else is at (its CPU sleeps)
-    let mut elsewhere = None;
-    if urgent.is_none() {
-        // the rest of this round, then a new one from the lowest pid. Tasks
-        // that appeared since the round began come last: a program that forks
-        // all the time would otherwise always have the next pid
-        let last = turn.last.load(Ordering::Relaxed);
-        let r = &q.ready;
-        let (a, b, e) = (r.partition_point(|p| *p <= from), r.partition_point(|p| *p <= last), r.len());
-        for &pid in r[a..b.max(a)].iter().chain(&r[..a]).chain(&r[b.max(a)..e]) {
-            let Some(p) = procs.get(&pid) else { continue };
-            if !allowed(p, c.id as usize) { if elsewhere.is_none() { elsewhere = Some(crate::cgroup::cpus(p)); } continue; }
-            if p.home == me || p.home == 0 {
-                if prefer && matches!(p.state, State::Blocked(_)) {
-                    if woken.is_none() { woken = Some(pid); continue; }
-                } else if next.is_none() { next = Some(pid); continue; }
-            } else if stolen.is_none() { stolen = Some(pid); continue; }
-            more = true;
-            if next.is_some() && (woken.is_some() || !prefer) { break; }
-        }
-    }
-    if urgent.is_some() {
-        next = urgent;
-        more = true;
-    } else if woken.is_some() && next.is_some() {
-        more = true;
-        next = woken;
-        turn.whole.store(false, Ordering::Relaxed);
-    } else if next.is_some() || woken.is_some() {
-        // nobody in turn was passed over
-        next = next.or(woken);
-        let pid = next.unwrap_or(0);
-        if pid <= from || pid > turn.last.load(Ordering::Relaxed) { turn.last.store(procs.keys().next_back().copied().unwrap_or(0), Ordering::Relaxed); }
-        turn.pid.store(pid, Ordering::Relaxed);
-        turn.at.store(now as u32, Ordering::Relaxed);
-        turn.whole.store(!prefer, Ordering::Relaxed);
-    }
-    if let Some(cpus) = elsewhere { crate::arch::smp::kick_one(cpus); }
-    if next.is_none() { next = stolen; } else if stolen.is_some() { more = true; }
-    c.slice_start.store(now as u32, Ordering::Relaxed);
-    c.slice_us = pit::uptime_us();
+    // then the others, as fair.rs says
+    let now = pit::uptime_ns();
+    if next.is_none() { next = q.pick(me, (yielded && cur != 0).then_some(cur), &procs); }
+    c.ran_from = now;
     let Some(next) = next else {
         // nothing to run: this CPU's idle context, in the kernel address space
         c.current.store(0, Ordering::Release);
         c.hurry = false;
+        c.kthread = false;
         c.group = 0;
         c.bsd_curproc = 0;
         let k = paging::kernel_pml4();
@@ -1289,20 +1321,30 @@ pub fn schedule(frame: *mut TrapFrame) -> *mut TrapFrame {
         c.cr3.store(k, Ordering::Release);
         gdt::set_ldt(None); // the table may be freed while we sleep
         crate::arch::smp::go_idle();
+        alarm::rearm(true);
         return c.idle_frame as *mut TrapFrame;
     };
     q.take(next);
+    if let Some(p) = procs.get(&next) {
+        let since = { let l = &mut p.gate.lock().listed; l.waits = false; if p.woken.swap(false, Ordering::Relaxed) { l.since } else { 0 } };
+        p.home.store(me as u32 + 1, Ordering::Relaxed);
+        q.begin(me, p, since, now);
+    }
+    q.survey(&procs, now);
+    // the one that had to go: perhaps another processor has nothing to do
+    if let Some(p) = procs.get(&cur).filter(|p| cur != next && q.ready.binary_search(&p.pid).is_ok()) { q.offer(p, now); }
     drop(q);
     let met = procs.get(&next).map(|p| condition_met(p, &procs)).unwrap_or(true);
     let p = procs.get_mut(&next).unwrap();
-    if !met { p.interrupted = true; } // woken by a signal, not by its condition
-    p.state = State::Running;
-    p.on_cpu = me;
-    p.home = me;
-    c.slice_len = slice(p);
+    // woken by a signal, not by its condition
+    if !met { p.interrupted = true; c.rem = p.rem != 0; }
+    crate::futex::leave(next, &core::mem::replace(&mut p.state, State::Running));
+    p.on_cpu = me as u32 + 1;
     c.hurry = level(p) > 0;
+    c.kthread = p.kthread;
     c.group = p.cgroup;
     crate::arch::smp::go_busy();
+    alarm::rearm(false);
     c.current.store(next, Ordering::Release);
     c.bsd_curproc = p.bsd.ptr();
     let top = p.kstack_top();
@@ -1320,8 +1362,6 @@ pub fn schedule(frame: *mut TrapFrame) -> *mut TrapFrame {
     gdt::load_ds_es(p.c32.ds, p.c32.es);
     let f = p.frame as *mut TrapFrame;
     drop(procs);
-    // more work than this CPU can take: wake an idle one
-    if more { crate::arch::smp::kick_idle(); }
     f
 }
 

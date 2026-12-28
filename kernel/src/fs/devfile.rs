@@ -24,7 +24,7 @@ pub trait DevFile: Send + Sync {
     /// be asked at every tick.
     fn stamp(&self) -> Option<u64> { None }
     /// When something becomes ready by itself, if nothing is announced before
-    /// (uptime in ms; 0: never).
+    /// (uptime in ns; 0: never).
     fn until(&self) -> u64 { 0 }
     fn ioctl(&self, _req: u64, _arg: u64) -> i64 { -25 }
     /// The mapping of [off, off + len); `shared` is MAP_SHARED.

@@ -53,6 +53,10 @@ zig cc -target x86_64-linux-musl $cflags "$here/uevent.c" -o "$out/bin/uevent"
 zig cc -target x86_64-linux-musl $cflags -pthread "$here/fsyncs.c" -o "$out/bin/fsyncs"
 zig cc -target x86_64-linux-musl $cflags -pthread "$here/pagecache.c" -o "$out/bin/pagecache"
 zig cc -target x86_64-linux-musl $cflags "$here/beat.c" -o "$out/bin/beat"
+zig cc -target x86_64-linux-musl $cflags -pthread "$here/latency.c" -o "$out/bin/latency"
+zig cc -target x86_64-linux-musl $cflags "$here/times.c" -o "$out/bin/times"
+zig cc -target x86_64-linux-musl $cflags "$here/fair.c" -o "$out/bin/fair"
+zig cc -target x86_64-linux-musl $cflags -pthread "$here/left.c" -o "$out/bin/left"
 zig cc -target x86_64-linux-musl $cflags "$here/swap.c" -o "$out/bin/swap"
 zig cc -target x86_64-linux-musl $cflags "$here/cgroup.c" -o "$out/bin/cgroup"
 zig cc -target x86_64-linux-musl $cflags "$here/kmodns.c" -o "$out/bin/kmodns"
@@ -81,6 +85,7 @@ zig cc -target x86_64-linux-musl $cflags -pthread "$here/dnslost.c" -o "$out/bin
 zig cc -target x86_64-linux-musl $cflags -pthread "$here/deadmem.c" -o "$out/bin/deadmem"
 zig cc -target x86_64-linux-musl $cflags -pthread "$here/shutrd.c" -o "$out/bin/shutrd"
 # driver images for tests/qemu/kmod.txt, linked for the kernel built last
+cp "$here/rtlimit.sh" "$out/bin/"
 sh "$here/../kmod/build.sh" "$out" > /dev/null
 rm -f "$out/progs.img"
 "$mke2fs" -q -t ext2 -d "$out/bin" "$out/progs.img" 128M

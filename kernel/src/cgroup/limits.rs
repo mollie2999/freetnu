@@ -40,7 +40,7 @@ pub struct Limits {
 struct Io { bytes: [u64; 2], times: [u64; 2], bps: [u64; 2], iops: [u64; 2], /** when that is paid for (uptime in us) */ until: [u64; 2] }
 impl Limits { pub const fn new() -> Limits { Limits { frozen: false, max: None, high: None, low: 0, min: 0, swap: None, seen: 0, fresh: 0, peak: 0, maxed: 0, killed: 0, together: false, quota: None, period: 100_000, start: 0, used: 0, periods: 0, throttled: 0, lost: 0, weight: 100, cpus: 0, slowed: 0, io: BTreeMap::new() } } }
 
-/// By group: until when its tasks do not run (uptime in ms; all ones: frozen),
+/// By group: until when its tasks do not run (uptime in ns; all ones: frozen),
 /// the processors they may use, their share in percent.
 static HOLD: [AtomicU64; MOST] = [const { AtomicU64::new(0) }; MOST];
 static MAY: [AtomicU64; MOST] = [const { AtomicU64::new(!0) }; MOST];
@@ -57,7 +57,7 @@ static PAGES: AtomicU32 = AtomicU32::new(0);
 pub fn held(p: &Process) -> bool {
     if p.cgroup == 0 || !HELD.load(Relaxed) || p.kill.is_some() || p.sig.pending & 1 << 8 != 0 { return false; }
     let h = HOLD[p.cgroup as usize].load(Relaxed);
-    h != 0 && (h == !0 || crate::arch::pit::uptime_ms() < h)
+    h != 0 && (h == !0 || crate::arch::pit::uptime_ns() < h)
 }
 /// When it may go on, if that is known.
 pub fn until(p: &Process) -> Option<u64> { Some(HOLD[p.cgroup as usize].load(Relaxed)).filter(|h| *h != 0 && *h != !0) }
@@ -116,7 +116,7 @@ pub fn ran(id: u16, us: u64) {
                 let to = l.start + l.used / q * l.period;
                 l.throttled += 1;
                 l.lost += to.saturating_sub(now);
-                stop = to.div_ceil(1000);
+                stop = to * 1000;
             }
         }
         if stop != 0 { for i in 0..gs.len() { if gs[i].is_some() && within(&gs, i as u16, up) { HOLD[i].fetch_max(stop, Relaxed); } } }

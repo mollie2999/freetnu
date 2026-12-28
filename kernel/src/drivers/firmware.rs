@@ -35,6 +35,7 @@ pub fn get(path: &str) -> Fw {
     }
     m.insert(String::from(path), Slot::Queued);
     WORK.store(true, Ordering::Release);
+    crate::services::ask(crate::services::FIRMWARE);
     Fw::Pending
 }
 

@@ -105,6 +105,7 @@ pub fn events() -> u64 { EVENTS.load(Ordering::Relaxed) }
 /// Something was pressed or moved: what sleeps may want to wake.
 pub fn stir() {
     EVENTS.fetch_add(1, Ordering::Relaxed);
+    super::latency::used();
     if super::power::waiting() { super::power::look_now(); }
 }
 pub fn paused() -> bool { PAUSED.load(Ordering::Relaxed) }

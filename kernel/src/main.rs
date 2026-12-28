@@ -22,6 +22,7 @@ pub mod time;
 pub mod vdso;
 pub mod trap;
 mod futex;
+pub mod services;
 mod hardening;
 mod rng;
 mod binfmt;
@@ -112,6 +113,7 @@ extern "C" fn kmain() -> ! {
     log::heap_ready();
     if !mm::pmm::selftest() { klog!("\x1b[31mpages: SELF-TEST FAILED\x1b[0m"); }
     if !mm::vmas::selftest() { klog!("\x1b[31mmappings: SELF-TEST FAILED\x1b[0m"); }
+    if !drivers::power::self_test() { klog!("\x1b[31mpower: SELF-TEST FAILED\x1b[0m"); }
     if !mm::heap::self_test() { klog!("\x1b[31mheap: SELF-TEST FAILED\x1b[0m"); }
     match mm::pmm::dma_pool() { Some(b) => klog!("mm: DMA pool of 16 MiB at {:#x}", b), None => klog!("mm: no DMA pool (no large region below 4 GiB)") }
 
@@ -306,11 +308,12 @@ extern "C" fn kmain() -> ! {
     let _ = vfs::create("/dev/mapper/control", Kind::Dev(Device::DmControl), 0o600, 0, 0);
     let _ = vfs::create("/dev/uhid", Kind::Dev(Device::Uhid), 0o600, 0, 0);
     let _ = vfs::create("/dev/uinput", Kind::Dev(Device::Uinput), 0o660, 0, 13);
+    let _ = vfs::create("/dev/cpu_dma_latency", Kind::Dev(Device::Latency), 0o600, 0, 0);
     // evdev devices and their sysfs (see drivers/input.rs)
     drivers::input::register(drivers::input::KBD);
     drivers::input::register(drivers::input::MOUSE);
     fs::procfs::init();
-    let _ = vfs::write_file("/proc/misc", b"200 tun\n223 uinput\n236 device-mapper\n239 uhid\n242 rfkill\n", 0o444);
+    let _ = vfs::write_file("/proc/misc", b"200 tun\n223 uinput\n236 device-mapper\n239 uhid\n242 rfkill\n259 cpu_dma_latency\n", 0o444);
     let _ = vfs::write_file("/proc/devices", b"Character devices:\n  1 mem\n  4 tty\n  5 /dev/tty\n 10 misc\n 13 input\n 29 fb\n 81 video4linux\n116 alsa\n128 ptm\n136 pts\n166 ttyACM\n188 ttyUSB\n189 usb_device\n195 nvidia\n195 nvidiactl\n195 nvidia-modeset\n226 drm\n\nBlock devices:\n  8 sd\n179 mmc\n253 device-mapper\n254 virtblk\n259 blkext\n", 0o444);
     klog!("procfs: mounted on /proc");
     sysctl::init();

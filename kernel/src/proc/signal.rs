@@ -164,15 +164,17 @@ pub fn action_ignores(sig: u32, handler: u64) -> bool { handler == SIG_IGN || ha
 pub fn send_locked(procs: &mut BTreeMap<u32, Process>, pid: u32, sig: u32) -> bool { send_info(procs, pid, Info::new(sig, SI_KERNEL)) }
 
 /// The thread that takes a signal sent to its process: the first one that has
-/// not blocked it, else the first one that lives.
+/// not blocked it or waits for it, else the first one that lives.
 pub fn receiver(procs: &BTreeMap<u32, Process>, tgid: u32, sig: u32) -> u32 {
     let bit = 1u64 << (sig.max(1) - 1);
     let lives = |q: &&Process| !matches!(q.state, super::State::Zombie(_)) && q.done.is_none();
-    if procs.get(&tgid).as_ref().is_some_and(|q| lives(q) && q.sig.mask & bit == 0) { return tgid; }
+    // (sigwait takes one that is blocked)
+    let takes = |q: &Process| q.sig.mask & bit == 0 || matches!(q.state, super::State::Blocked(super::Block::Signal(set, _)) if set & bit != 0);
+    if procs.get(&tgid).as_ref().is_some_and(|q| lives(q) && takes(q)) { return tgid; }
     // (threads have higher numbers than the first one, unless they wrapped)
     let mut any = None;
     for q in procs.values().filter(|q| q.tgid == tgid).filter(lives) {
-        if q.sig.mask & bit == 0 { return q.pid; }
+        if takes(q) { return q.pid; }
         any = any.or(Some(q.pid));
     }
     if procs.get(&tgid).as_ref().is_some_and(lives) { tgid } else { any.unwrap_or(tgid) }
@@ -193,7 +195,7 @@ fn tell_parent(procs: &mut BTreeMap<u32, Process>, tgid: u32, status: i32) {
 
 /// Job control: every thread of the process stops, wherever it is.
 fn stop_group(procs: &mut BTreeMap<u32, Process>, tgid: u32, sig: u32) {
-    for p in procs.values_mut() { if p.tgid == tgid && p.trace.is_none() && !matches!(p.state, super::State::Zombie(_)) { p.stop = sig as u8; } }
+    for p in procs.values_mut() { if p.tgid == tgid && p.trace.is_none() && !matches!(p.state, super::State::Zombie(_)) { p.stop = sig as u8; super::nudge(p); } }
     if crate::ptrace::any() {
         let traced: Vec<u32> = procs.values().filter(|p| p.tgid == tgid && p.trace.is_some() && !matches!(p.state, super::State::Zombie(_))).map(|p| p.pid).collect();
         for t in traced { crate::ptrace::group_stop(procs, t, sig); }
@@ -256,8 +258,10 @@ pub fn send_info(procs: &mut BTreeMap<u32, Process>, pid: u32, info: Info) -> bo
     let bit = 1u64 << (sig - 1);
     // an ordinary signal is pending once, with what was said first
     if (p.sig.pending & bit == 0 || sig >= 32) && p.sig.queue.len() < QUEUE_MAX { p.sig.queue.push(info); }
+    let new = p.sig.pending & bit == 0;
     p.sig.pending |= bit;
     super::mark(p.pid);
+    if new && !blocked { super::nudge(p); }
     crate::fs::anonfd::signal_sent(tgid, sig);
     true
 }
@@ -336,21 +340,56 @@ pub fn bad_frame() {
 /// to user mode. Called at the very end of trap handling. False: the task
 /// ended or stopped, another one has to run.
 pub fn deliver(tf: &mut TrapFrame) -> bool {
+    let (space, frame) = match next(tf) { Next::Go => return true, Next::Stay => return false, Next::Handler(s, f) => (s, f) };
+    // The process table is no longer locked: the stack may be in memory that
+    // has to be fetched, from the disk or by the driver of a device. Nobody
+    // else touches this task meanwhile, but it can be told to end.
+    let there = !frame.is_empty() && frame.iter().all(|(at, b)| space.write(*at, b));
+    // fresh FPU state for the handler
+    super::fxrstor_from(&super::fresh_fpu());
+    if there && !super::kill_pending() { return true; }
+    super::deferred_exit();
+    if there { return false; }
     let mut procs = PROCS.lock();
     let pid = super::current_pid();
-    let Some(p) = procs.get_mut(&pid) else { return true };
-    if p.stop != 0 && p.kill.is_none() { return false; }
+    let Some(p) = procs.get(&pid) else { return false };
+    if matches!(p.state, super::State::Zombie(_)) { return false; }
+    let tgid = p.tgid;
+    crate::klog!("{}[{}]: cannot build signal frame - killed", p.name, pid);
+    exit_group_locked(&mut procs, tgid, SIGSEGV as i32);
+    false
+}
+
+/// Pieces of a program's stack that are to be written.
+pub type Frame = alloc::vec::Vec<(u64, alloc::vec::Vec<u8>)>;
+
+enum Next {
+    /// back to the program
+    Go,
+    /// not back to it: it ended or stopped
+    Stay,
+    /// into a handler, when its frame is on the stack
+    Handler(alloc::sync::Arc<crate::mm::paging::AddressSpace>, Frame),
+}
+
+/// What the pending signals of the current task lead to. For a handler `tf`
+/// is set up already.
+fn next(tf: &mut TrapFrame) -> Next {
+    let mut procs = PROCS.lock();
+    let pid = super::current_pid();
+    let Some(p) = procs.get_mut(&pid) else { return Next::Go };
+    if p.stop != 0 && p.kill.is_none() { return Next::Stay; }
     let interrupted = core::mem::replace(&mut p.interrupted, false);
     loop {
         if crate::ptrace::pause(&mut procs, pid, interrupted) {
             if let Some(p) = procs.get_mut(&pid) { p.interrupted = interrupted; }
             tf.step(false); // a single step is over
-            return false;
+            return Next::Stay;
         }
-        let Some(p) = procs.get_mut(&pid) else { return true };
+        let Some(p) = procs.get_mut(&pid) else { return Next::Go };
         let injected = crate::ptrace::injected(p);
         let d = p.sig.deliverable();
-        if d == 0 && injected.is_none() { return true; }
+        if d == 0 && injected.is_none() { return Next::Go; }
         // what the thread did itself comes first
         const SYNC: u64 = 1 << 3 | 1 << 4 | 1 << 6 | 1 << 7 | 1 << 10 | 1 << 30;
         let sig = if d & SYNC != 0 { d & SYNC } else { d }.trailing_zeros().min(63) + 1;
@@ -361,13 +400,13 @@ pub fn deliver(tf: &mut TrapFrame) -> bool {
                 if crate::ptrace::any() && crate::ptrace::signalled(&mut procs, pid, i) {
                     if let Some(p) = procs.get_mut(&pid) { p.interrupted = interrupted; }
                     tf.step(false);
-                    return false;
+                    return Next::Stay;
                 }
                 i
             }
         };
         let sig = info.sig;
-        let Some(p) = procs.get_mut(&pid) else { return true };
+        let Some(p) = procs.get_mut(&pid) else { return Next::Go };
         let act = p.sig.actions[sig as usize];
         if act.handler == SIG_IGN { continue; }
         if act.handler == SIG_DFL {
@@ -379,7 +418,7 @@ pub fn deliver(tf: &mut TrapFrame) -> bool {
                     // (a call it was in the middle of goes on after SIGCONT)
                     if let Some(p) = procs.get_mut(&pid) { p.interrupted = interrupted; }
                     stop_group(&mut procs, tgid, sig);
-                    return false;
+                    return Next::Stay;
                 }
                 d => {
                     let tgid = p.tgid;
@@ -389,41 +428,42 @@ pub fn deliver(tf: &mut TrapFrame) -> bool {
                     }
                     let st = sig as i32 | if d == Default::Core { 0x80 } else { 0 };
                     exit_group_locked(&mut procs, tgid, st);
-                    return false;
+                    return Next::Stay;
                 }
             }
         }
         if crate::arch::user::NEEDS_RESTORER && (act.flags & SA_RESTORER == 0 || act.restorer == 0) {
             let tgid = p.tgid;
             exit_group_locked(&mut procs, tgid, sig as i32);
-            return false;
+            return Next::Stay;
         }
         if interrupted {
+            // (a wait for a time that was given from its start on would begin
+            // anew: futex, sockets with a timeout)
+            let timed = p.deadline != 0 && !(if p.c32.on { matches!(tf.nr(), 279 | 280 | 418 | 419) } else { matches!(tf.nr(), 242 | 243) });
             p.deadline = 0;
+            p.rem = 0;
+            p.by_clock = 0;
+            p.waited = false;
             p.opening = None;
             let in_suspend = p.sig.saved_mask.is_some();
             // signal(7): waits that never restart, whatever the handler asks for
             // (poll, select, nanosleep, epoll, sigtimedwait, semop, msgrcv, msgsnd)
-            let never = !p.c32.on && matches!(tf.nr(), 7 | 23 | 35 | 65 | 69 | 70 | 128 | 220 | 230 | 232 | 270 | 271 | 281 | 441);
+            let never = timed || if p.c32.on { matches!(tf.nr(), 142 | 162 | 168 | 177 | 256 | 267 | 308 | 309 | 319 | 407 | 413 | 414 | 421) }
+                else { matches!(tf.nr(), 7 | 23 | 35 | 65 | 69 | 70 | 128 | 220 | 230 | 232 | 270 | 271 | 281 | 441) };
             // (io_uring_enter: what it submitted counts, not that it could not wait)
             let sent = p.uring.entered.take().filter(|_| tf.nr() == 426).map(|n| n as u64);
             if sent.is_some() || act.flags & SA_RESTART == 0 || in_suspend || never { tf.go_on(); tf.set_ret(sent.filter(|n| *n != 0).unwrap_or((-4i64) as u64)); } // EINTR
         }
-        let Some(space) = p.space.clone() else { return true };
-        if !crate::arch::user::build(p, tf, &space, sig, act, &info) {
-            let tgid = p.tgid;
-            crate::klog!("{}[{}]: cannot build signal frame - killed", p.name, pid);
-            exit_group_locked(&mut procs, tgid, SIGSEGV as i32);
-            return false;
-        }
+        let Some(space) = p.space.clone() else { return Next::Go };
+        // (none: there is no such place)
+        let frame = crate::arch::user::build(p, tf, &space, sig, act, &info);
         p.sig.mask |= act.mask;
         if act.flags & SA_NODEFER == 0 { p.sig.mask |= 1u64 << (sig - 1); }
         p.sig.mask &= !UNMASKABLE;
         if act.flags & SA_RESETHAND != 0 { p.sig.actions[sig as usize] = SigAction::default(); }
         p.sig.fault_addr = 0;
-        // fresh FPU state for the handler
-        super::fxrstor_from(&super::fresh_fpu());
-        return true;
+        return Next::Handler(space, frame);
     }
 }
 const UNMASKABLE: u64 = 1 << (SIGKILL - 1) | 1 << (SIGSTOP - 1);

@@ -9,9 +9,8 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 static X2: AtomicBool = AtomicBool::new(false);
 static MMIO: AtomicU64 = AtomicU64::new(0);
 static PER_TICK: AtomicU64 = AtomicU64::new(0);
-/// TSC-deadline mode (CPUID.1:ECX[24]): the application processors' timers
-/// are one-shot deadlines in TSC cycles, re-armed on every tick and not
-/// armed at all while the CPU is idle (tickless idle: an IPI wakes it).
+/// TSC-deadline mode (CPUID.1:ECX[24]): the timers are set to a value of the
+/// time stamp counter. Without it they count down.
 static TSC_DL: AtomicBool = AtomicBool::new(false);
 const MSR_TSC_DEADLINE: u32 = 0x6E0;
 
@@ -57,21 +56,67 @@ fn delay_us(us: u64) {
     while rdtsc() - start < span { core::hint::spin_loop(); }
 }
 
-/// Start the LAPIC timer at `hz`. Returns false if there is no usable APIC.
+/// The timer interrupts once for each time it is set (`alarm`).
+fn once(vector: u32) {
+    if TSC_DL.load(Ordering::Relaxed) {
+        wr(LVT_TIMER, 0b10 << 17 | vector);
+        // the LVT write must be visible before the first deadline (SDM 10.5.4.1)
+        unsafe { core::arch::asm!("mfence", options(nostack)); }
+        unsafe { wrmsr(MSR_TSC_DEADLINE, 0); }
+    } else {
+        wr(LVT_TIMER, vector);
+        wr(TMR_INIT, 0);
+    }
+}
+/// `once` for the first processor. Some processors have the deadlines in name
+/// only, until they get new microcode: see one arrive before they are trusted.
+fn begin(vector: u32) {
+    once(vector);
+    if !TSC_DL.load(Ordering::Relaxed) { return; }
+    let (reg, bit) = (0x200 + (vector / 32) * 0x10, 1 << (vector % 32));
+    unsafe { wrmsr(MSR_TSC_DEADLINE, rdtsc() + super::pit::tsc_mhz().max(1) * 100); }
+    let start = rdtsc();
+    // (it is not served yet: interrupts are off, or that one does nothing)
+    while rd(reg) & bit == 0 && unsafe { rdmsr(MSR_TSC_DEADLINE) } != 0 && rdtsc() - start < super::pit::tsc_mhz().max(1) * 20_000 { core::hint::spin_loop(); }
+    if rdtsc() - start < super::pit::tsc_mhz().max(1) * 20_000 { return; }
+    crate::klog!("lapic: no deadline came, counting instead");
+    TSC_DL.store(false, Ordering::Relaxed);
+    once(vector);
+}
+
+/// The LAPIC timer is the clock, `hz` times a second. Returns false if there is
+/// no usable APIC.
 pub fn start_timer(hz: u64) -> bool {
     let Some(per_tick) = setup(hz) else { return false };
-    wr(LVT_TIMER, 1 << 17 | TIMER_VECTOR); // periodic, unmasked
-    wr(TMR_INIT, per_tick as u32);
+    begin(TIMER_VECTOR);
     ACTIVE.store(true, Ordering::Relaxed);
-    crate::klog!("lapic: timer tick at {} Hz ({}, {} counts per tick)", hz, if X2.load(Ordering::Relaxed) { "x2APIC" } else { "xAPIC" }, per_tick);
+    crate::proc::alarm::tick_every(1);
+    crate::klog!("lapic: timer tick at {} Hz ({}, {})", hz, if X2.load(Ordering::Relaxed) { "x2APIC" } else { "xAPIC" },
+        if tsc_deadline() { alloc::string::String::from("deadlines") } else { alloc::format!("{} counts per tick", per_tick) });
     true
 }
 
-/// The BSP keeps the PIT as its tick, but the other CPUs need the local
-/// APIC (IPIs, their own timers): enable it and calibrate, timer masked.
+/// The BSP keeps the PIT as its tick, but the other CPUs need the local APIC
+/// (IPIs, their own timers), and its own timer ends the sleeps here.
 pub fn setup_for_smp(hz: u64) -> bool {
     if ACTIVE.load(Ordering::Relaxed) || PER_TICK.load(Ordering::Relaxed) != 0 { return true; }
-    setup(hz).is_some()
+    if setup(hz).is_none() { return false; }
+    begin(crate::proc::alarm::VECTOR as u32);
+    true
+}
+
+/// This processor's timer interrupts at `at` (uptime in ns), once; NEVER: not
+/// at all. It may come too early when that is far away or it counts a little
+/// too fast: whoever is waiting for it looks at the clock.
+pub fn alarm(at: u64) {
+    let per_tick = PER_TICK.load(Ordering::Relaxed);
+    if per_tick == 0 { return; } // (no timer)
+    let deadlines = TSC_DL.load(Ordering::Relaxed);
+    if at == u64::MAX { if deadlines { unsafe { wrmsr(MSR_TSC_DEADLINE, 0); } } else { wr(TMR_INIT, 0); } return; }
+    // (an hour at most, which cannot overflow)
+    let left = at.saturating_sub(super::pit::uptime_ns()).min(3_600_000_000_000);
+    if deadlines { unsafe { wrmsr(MSR_TSC_DEADLINE, rdtsc() + (left as u128 * super::pit::tsc_khz() as u128 / 1_000_000) as u64 + 1); } }
+    else { wr(TMR_INIT, (left as u128 * per_tick as u128 * super::pit::HZ as u128 / 1_000_000_000 + 1).min(u32::MAX as u128) as u32); }
 }
 
 /// This CPU's local APIC id.
@@ -144,10 +189,6 @@ pub fn send_nmi(dest: u32) { icr(dest, 1 << 14 | 4 << 8); }
 
 /// Registers of the boot processor's APIC that suspend to RAM loses.
 const SAVED: [u32; 9] = [0x80, 0xD0, 0xE0, LVT_LINT0, LVT_LINT1, 0x370, 0x340, 0x330, TMR_DIV];
-/// The boot processor's tick every `ms` (1: as always).
-pub fn tick_every(ms: u64) {
-    if ACTIVE.load(Ordering::Relaxed) { wr(TMR_INIT, (PER_TICK.load(Ordering::Relaxed) * ms).min(u32::MAX as u64) as u32); }
-}
 
 pub fn save() -> Option<[u32; 9]> {
     if !ACTIVE.load(Ordering::Relaxed) && PER_TICK.load(Ordering::Relaxed) == 0 { return None; }
@@ -162,11 +203,9 @@ pub fn restore(s: &[u32; 9]) {
     for (r, v) in SAVED.iter().zip(s) { if !(x2 && matches!(*r, 0xD0 | 0xE0)) { wr(*r, *v); } }
     // forget what the firmware left unfinished
     for _ in 0..8 { wr(EOI, 0); }
-    wr(TMR_INIT, 0);
-    if ACTIVE.load(Ordering::Relaxed) {
-        wr(LVT_TIMER, 1 << 17 | TIMER_VECTOR);
-        wr(TMR_INIT, PER_TICK.load(Ordering::Relaxed) as u32);
-    } else { wr(LVT_TIMER, 1 << 16 | TIMER_VECTOR); }
+    once(if active() { TIMER_VECTOR } else { crate::proc::alarm::VECTOR as u32 });
+    crate::proc::alarm::tick_every(1);
+    crate::proc::alarm::again();
 }
 
 /// Enable this CPU's APIC in the mode the kernel uses: from off to x2APIC
@@ -179,40 +218,15 @@ fn on(x2: bool) {
 
 pub fn tsc_deadline() -> bool { TSC_DL.load(Ordering::Relaxed) }
 
-fn tsc_period() -> u64 { (super::pit::tsc_mhz().max(1) * 1_000_000 / super::pit::HZ).max(1000) }
-
-/// Arm this AP's timer for the next tick (TSC-deadline mode) or restart
-/// its periodic count.
-pub fn ap_timer_arm() {
-    if TSC_DL.load(Ordering::Relaxed) {
-        unsafe { wrmsr(MSR_TSC_DEADLINE, rdtsc() + tsc_period()); }
-    } else {
-        wr(TMR_INIT, PER_TICK.load(Ordering::Relaxed).max(1) as u32);
-    }
-}
-
-/// Stop this AP's timer (it is going idle).
-pub fn ap_timer_stop() {
-    if TSC_DL.load(Ordering::Relaxed) { unsafe { wrmsr(MSR_TSC_DEADLINE, 0); } } else { wr(TMR_INIT, 0); }
-}
-
 /// Local APIC of an application processor: same mode as the BSP; its timer
-/// uses TSC deadlines when the CPU has them (else the periodic mode with the
-/// BSP's calibration: the APIC timers share the bus clock). The timer is
-/// left stopped: the CPU starts idle.
+/// uses TSC deadlines when the CPU has them (else it counts, with the BSP's
+/// calibration: the APIC timers share the bus clock). The timer is left
+/// stopped: the CPU starts idle.
 pub fn ap_init() {
     on(X2.load(Ordering::Relaxed));
     wr(SVR, rd(SVR) | 0x1FF);
     wr(LVT_LINT0, 1 << 16);
     wr(LVT_LINT1, 0x400); // NMI
     wr(TMR_DIV, 0x3);
-    if TSC_DL.load(Ordering::Relaxed) {
-        wr(LVT_TIMER, 0b10 << 17 | TIMER_VECTOR);
-        // the LVT write must be visible before the first deadline (SDM 10.5.4.1)
-        unsafe { core::arch::asm!("mfence", options(nostack)); }
-        unsafe { wrmsr(MSR_TSC_DEADLINE, 0); }
-    } else {
-        wr(LVT_TIMER, 1 << 17 | TIMER_VECTOR);
-        wr(TMR_INIT, 0);
-    }
+    once(TIMER_VECTOR);
 }

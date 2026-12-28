@@ -1,0 +1,14 @@
+# Real-time priorities (tests/progs/rt.c): who goes first, who may ask for them, and that nobody starves
+#   tests/progs/build.sh; QS_PORT=4690 python3 tools/qemu_script.py build/freetnu.iso tests/qemu/rt.txt --out build/test/rt.log --qemu-args "-smp 4 -cpu max -drive file=build/test/progs/progs.img,format=raw,if=ide,index=1"
+WAIT login:
+SEND root\n
+WAIT assword
+SEND freetnu\n
+WAIT #
+SEND mkdir -p /mnt/p; mount /dev/sda /mnt/p; cp /mnt/p/rt /tmp; sleep 2; /tmp/rt; echo E"ND"\n
+WAIT all passed
+WAIT END
+SEND tsh /mnt/p/rtlimit.sh\n
+WAIT 20 policy: SCHED_RR|SCHED_RESET_ON_FORK priority: 5 policy: SCHED_OTHER priority: 0 chrt: failed to set the policy: Operation not permitted too high
+SEND poweroff\n
+SLEEP 2

@@ -1056,7 +1056,7 @@ pub fn pcm_on(h: &mut dyn Back, p: &mut Pcm, key: usize, nr: u32, b: &mut [u8], 
                 _ => return Done(-77),
             }
             if nonblock { return Done(-11); }
-            Ioctl::Block(crate::arch::pit::uptime_ms() + 10)
+            Ioctl::Block(crate::proc::soon(10))
         }
         0x45 => { // PAUSE
             let push = rd_u32(b, 0) != 0;
@@ -1102,7 +1102,7 @@ pub fn pcm_on(h: &mut dyn Back, p: &mut Pcm, key: usize, nr: u32, b: &mut [u8], 
             if n == 0 {
                 if frames == 0 { wr_u64(b, 0, 0); return Done(0); }
                 if nonblock { return Done(-11); }
-                return Ioctl::Block(crate::arch::pit::uptime_ms() + 5);
+                return Ioctl::Block(crate::proc::soon(5));
             }
             data.bytes = alloc::vec![0u8; (n * FRAME) as usize];
             let size = (p.buffer * FRAME) as usize;

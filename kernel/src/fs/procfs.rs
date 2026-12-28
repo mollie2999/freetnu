@@ -240,10 +240,10 @@ fn stacks(pid: u32, s: &mut String) {
     use crate::proc::{Block, State};
     let procs = crate::proc::PROCS.lock();
     let Some(tgid) = procs.get(&pid).map(|p| p.tgid) else { return };
-    let now = crate::arch::pit::uptime_ms();
+    let now = crate::arch::pit::uptime_ns();
     for (tid, p) in procs.iter().filter(|(_, p)| p.tgid == tgid) {
         let _ = write!(s, "{} {} ", tid, p.name);
-        let left = |dl: u64| if dl == 0 { String::from("no timeout") } else { format!("{} ms left", dl as i64 - now as i64) };
+        let left = |dl: u64| if dl == 0 { String::from("no timeout") } else { format!("{} ms left", (dl as i64 - now as i64) / 1_000_000) };
         let b = match &p.state {
             State::Blocked(b) => b,
             State::Zombie(_) => { s.push_str("zombie\n"); continue }
@@ -265,6 +265,7 @@ fn stacks(pid: u32, s: &mut String) {
             Block::Vfork(c) => { let _ = writeln!(s, "waits for vfork child {}", c); }
             Block::Seq(_, _, dl) => { let _ = writeln!(s, "waits for a lock or a message, {}", left(*dl)); }
             Block::Forever => s.push_str("waits for a signal\n"),
+            Block::Signal(set, dl) => { let _ = writeln!(s, "waits for the signals {:x}, {}", set, left(*dl)); }
             Block::Sleep(dl, intr) => { let _ = writeln!(s, "sleeps in the kernel{}, {}", if *intr { " (a signal ends it)" } else { "" }, left(*dl)); }
         }
         let Some(sp) = p.space.as_ref() else { continue };
@@ -471,7 +472,7 @@ pub fn generate(p: ProcFile, space: u64) -> Vec<u8> {
                         let prio = if pr.rtprio != 0 { -1 - pr.rtprio as i64 } else { 20 + pr.nice as i64 };
                         let _ = writeln!(s, "{} ({}) {} {} {} {} {} {} 0 0 0 0 0 {} 0 {} 0 {} {} {} 0 {} {} {} 18446744073709551615 0 0 0 0 0 {} {} 0 0 0 0 0 17 {} {} {} 0 0 0 0 0 0 0 0 0 0 0",
                             num(pid), comm(&pr.name), state_of(pr), num(pr.ppid), num(pr.pgid), num(pr.sid), tty, if fg > 0 { num(fg as u32) as i64 } else { fg }, (pr.cpu_us + pr.dead_us) / 10_000, pr.child_us / 10_000, prio, pr.nice, threads, pr.start_ms / 10,
-                            vsize(pr), pr.mem_kb() / 4, pr.sig.pending & 0x7fff_ffff, pr.sig.mask & 0x7fff_ffff, pr.home, pr.rtprio, pr.policy);
+                            vsize(pr), pr.mem_kb() / 4, pr.sig.pending & 0x7fff_ffff, pr.sig.mask & 0x7fff_ffff, pr.home.load(core::sync::atomic::Ordering::Relaxed), pr.rtprio, pr.policy);
                     }
                     ProcFile::PidComm(_) => { let _ = writeln!(s, "{}", comm(&pr.name)); }
                     ProcFile::PidMaps(_) => if let Some(sp) = &pr.space { for v in sp.vmas.lock().iter() { mapping(&mut s, v, &pr.exe); } },

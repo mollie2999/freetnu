@@ -314,9 +314,9 @@ fn read_file(f: &FileRef, buf: &mut [u8]) -> Io {
         FileKind::TimerFd(t) => {
             if buf.len() < 8 { return Io::Done(-22); }
             let mut g = t.lock();
-            let n = g.take();
+            let n = match g.take() { Ok(n) => n, Err(e) => return Io::Done(e) };
             if n == 0 {
-                let dl = g.deadline_ms();
+                let dl = g.deadline();
                 drop(g); drop(of);
                 return would_block(flags, crate::proc::Block::Files(alloc::vec![(f.clone(), POLLIN)], dl));
             }
@@ -448,7 +448,7 @@ fn read_file(f: &FileRef, buf: &mut [u8]) -> Io {
                         let n = crate::drivers::xhci::usbfs_read(u, uid, off as u64, buf);
                         (Io::Done(n), n.max(0) as usize)
                     }
-                    Device::Tun | Device::Uhid | Device::Hidraw(_) | Device::Uinput | Device::TtyUsb(..) | Device::Rfkill | Device::DmControl | Device::Snd(_) | Device::Video(_) | Device::Tty | Device::Num(..) => (Io::Done(-22), 0),
+                    Device::Tun | Device::Uhid | Device::Hidraw(_) | Device::Uinput | Device::Latency | Device::TtyUsb(..) | Device::Rfkill | Device::DmControl | Device::Snd(_) | Device::Video(_) | Device::Tty | Device::Num(..) => (Io::Done(-22), 0),
                     Device::Efi(id) => {
                         drop(g);
                         match crate::drivers::efi::read(id) {
@@ -793,7 +793,7 @@ pub fn depends(f: &FileRef, g: &mut crate::proc::Gate) {
     let e = match &f.lock().kind { FileKind::Epoll(e) => Some(e.clone()), _ => None };
     if let Some(e) = e { return super::epoll::depends(&e, g); }
     if let FileKind::TimerFd(t) = &f.lock().kind {
-        let t = t.lock().deadline_ms();
+        let t = t.lock().deadline();
         if t != 0 && (g.until == 0 || t < g.until) { g.until = t; }
     }
     // (the simple display driver's events have a time)

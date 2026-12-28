@@ -44,11 +44,14 @@ pub fn dispatch(tf: &mut TrapFrame, n: u64, a: u64, b: u64, c: u64, d: u64, e: u
         297 => sys_sigqueue(a as u32, b as u32, c as u32, d),
         222 => sys_timer_create(a, b, c),
         223 => sys_timer_settime(a as i32, b as u32, c, d),
-        224 => match timers::get(tgid(), a as i32) { Some((left, every)) if a as i32 >= 0 => put_itimer(b, left, every, 1000), _ => EINVAL },
+        224 => match timers::get(tgid(), a as i32) { Some((left, every)) if a as i32 >= 0 => put_itimer(b, left, every, 1), _ => EINVAL },
         225 => timers::with(tgid(), a as i32, |t| t.overrun as i64).unwrap_or(EINVAL),
         226 => if a as i32 >= 0 && timers::delete(tgid(), a as i32) { 0 } else { EINVAL },
         317 => crate::seccomp::sys_seccomp(a as u32, b, c, false),
         449 => crate::futex::sys_futex_waitv(tf, a, b, c as u32, d, e as u32),
+        454 => crate::futex::sys_futex_wake(a, b, c as i32, d as u32),
+        455 => crate::futex::sys_futex_wait(tf, a, b, c, d as u32, e, _f as u32),
+        456 => crate::futex::sys_futex_requeue(a, b as u32, c as i32, d as i32),
         111 => proc::with_current(|p| p.pgid) as i64,
         112 => sys_setsid(),
         113 => sys_setreuid(a as u32, b as u32),
@@ -208,15 +211,8 @@ fn sys_sigtimedwait(tf: &mut TrapFrame, set: u64, info: u64, ts: u64) -> i64 {
         if info != 0 { if let Err(e) = put_bytes(info, &hit.seen(&proc::with_current(|p| p.ns.pid.clone()))) { return e; } }
         return hit.sig as i64;
     }
-    let ms = match timespec_ms(ts) { Ok(m) => m, Err(e) => return e };
-    match wait_deadline(ms) {
-        Err(()) => EAGAIN,
-        Ok(dl) => {
-            let next = crate::arch::pit::uptime_ms() + 10;
-            proc::block_current(tf, Block::Until(if dl == 0 { next } else { dl.min(next) }));
-            0
-        }
-    }
+    let ns = match timespec_ns(ts) { Ok(n) => n, Err(e) => return e };
+    match wait_deadline(ns) { Err(()) => EAGAIN, Ok(dl) => { proc::block_current(tf, Block::Signal(s, dl)); 0 } }
 }
 
 fn sys_sigaltstack(ss: u64, old: u64) -> i64 {
@@ -318,15 +314,16 @@ fn sys_sigqueue(tg: u32, pid: u32, sig: u32, info: u64) -> i64 {
 
 // ------------------------------------------------------------ timers
 
-/// struct itimerval (`unit` 1: µs) or itimerspec (1000: ns), in µs. Rounded
-/// up: a timer never runs out early.
+/// struct itimerspec (`unit` 1) or itimerval (1000: µs), in ns.
 fn get_itimer(at: u64, unit: u64) -> Result<(u64, u64), i64> {
     let v: [i64; 4] = get(at)?;
-    let us = |s: i64, f: i64| if s < 0 || f < 0 || f as u64 >= 1_000_000 * unit { Err(EINVAL) } else { Ok((s as u64).saturating_mul(1_000_000).saturating_add((f as u64).div_ceil(unit))) };
-    Ok((us(v[2], v[3])?, us(v[0], v[1])?))
+    // (years are as good as for ever, and can be added)
+    let ns = |s: i64, f: i64| if s < 0 || f < 0 || f as u64 >= 1_000_000_000 / unit { Err(EINVAL) } else { Ok((s as u64).saturating_mul(1_000_000_000).saturating_add(f as u64 * unit).min(u64::MAX / 4)) };
+    Ok((ns(v[2], v[3])?, ns(v[0], v[1])?))
 }
 fn put_itimer(at: u64, first: u64, every: u64, unit: u64) -> i64 {
-    let p = |us: u64| [us / 1_000_000, us % 1_000_000 * unit];
+    // (never less than what is left)
+    let p = |ns: u64| { let n = ns.div_ceil(unit); [n / (1_000_000_000 / unit), n % (1_000_000_000 / unit)] };
     let (a, b) = (p(every), p(first));
     match put(at, [a[0], a[1], b[0], b[1]]) { Ok(()) => 0, Err(e) => e }
 }
@@ -348,22 +345,17 @@ fn sys_timer_create(clock: u64, ev: u64, out: u64) -> i64 {
     let me = tgid();
     let tid = if tid != 0 { proc::ns::real(tid) } else { 0 };
     if tid != 0 && proc::PROCS.lock().get(&tid).map(|p| p.tgid) != Some(me) { return EINVAL; }
-    let id = timers::create(timers::Timer { tgid: me, id: 0, clock, sig, tid, value, next: 0, interval: 0, missed: 0, overrun: 0 });
+    let id = timers::create(timers::Timer { tgid: me, id: 0, clock, sig, tid, value, next: 0, by: clock, interval: 0, missed: 0, overrun: 0 });
     if id < 0 { return id; }
     match put(out, id as i32) { Ok(()) => 0, Err(e) => { timers::delete(me, id as i32); e } }
 }
 
 fn sys_timer_settime(id: i32, flags: u32, new: u64, old: u64) -> i64 {
     let me = tgid();
-    let (mut first, every) = match get_itimer(new, 1000) { Ok(x) => x, Err(e) => return e };
+    let (first, every) = match get_itimer(new, 1) { Ok(x) => x, Err(e) => return e };
     let Some(was) = timers::get(me, id).filter(|_| id >= 0) else { return EINVAL };
-    if flags & 1 != 0 && first != 0 {
-        // absolute: one that is past runs out at once
-        let clock = timers::with(me, id, |t| t.clock).unwrap_or(timers::Clock::Uptime);
-        first = first.saturating_sub(timers::now(clock, me)).max(1);
-    }
-    if old != 0 { let r = put_itimer(old, was.0, was.1, 1000); if r < 0 { return r; } }
-    timers::set(me, id, first, every);
+    if old != 0 { let r = put_itimer(old, was.0, was.1, 1); if r < 0 { return r; } }
+    timers::set(me, id, first, every, flags & 1 != 0);
     0
 }
 
@@ -374,41 +366,54 @@ fn itimer(which: u32, new: Option<(u64, u64)>) -> (u64, u64) {
     if let Some((first, every)) = new {
         if first == 0 { timers::delete(me, id); return old; }
         let (clock, sig) = match which { 0 => (timers::Clock::Uptime, 14), 1 => (timers::Clock::Cpu, 26), _ => (timers::Clock::Cpu, 27) };
-        if timers::with(me, id, |_| ()).is_none() { timers::create(timers::Timer { tgid: me, id, clock, sig, tid: 0, value: 0, next: 0, interval: 0, missed: 0, overrun: 0 }); }
-        timers::set(me, id, first, every);
+        if timers::with(me, id, |_| ()).is_none() { timers::create(timers::Timer { tgid: me, id, clock, sig, tid: 0, value: 0, next: 0, by: clock, interval: 0, missed: 0, overrun: 0 }); }
+        timers::set(me, id, first, every, false);
     }
     old
 }
 
 // ------------------------------------------------------------ time
 
-fn sys_nanosleep(tf: &mut TrapFrame, req: u64, _rem: u64, abs: bool, clk: u64) -> i64 {
-    let dl_set = proc::with_current(|p| p.deadline != 0);
-    let ms = if dl_set { 0 } else {
-        let ms = match timespec_ms(req) { Ok(m) => m, Err(e) => return e };
-        if abs {
-            let now_ms = if clk == 0 { (crate::time::now_us() / 1000) as i64 } else { crate::arch::pit::uptime_ms() as i64 };
-            (ms - now_ms).max(0)
-        } else { ms }
-    };
-    if !dl_set && ms == 0 { return 0; }
-    match wait_deadline(ms) {
+/// nanosleep, clock_nanosleep. A handler that ends it early finds the rest of
+/// the time at `rem` (proc::rest_of_sleep), unless the time was absolute.
+fn sys_nanosleep(tf: &mut TrapFrame, req: u64, rem: u64, abs: bool, clk: u64) -> i64 {
+    let begun = proc::with_current(|p| p.deadline != 0);
+    let mut ns = 0;
+    if !begun {
+        let slept = crate::time::slept_us() as i64 * 1000;
+        ns = match (abs, clk) {
+            // (processor time: not to sleep by)
+            (_, 2 | 4..=6) => return EOPNOTSUPP,
+            (_, 3 | 10 | 12..) => return EINVAL,
+            (false, _) => match timespec_ns(req) { Ok(n) => n, Err(e) => return e },
+            // the wall clock, TAI and the like; the clock that goes on while the machine sleeps
+            (true, 0 | 8 | 11) => match until_ns(req, true) { Ok(n) => n, Err(e) => return e },
+            (true, _) => match until_ns(req, false) { Ok(n) => if matches!(clk, 7 | 9) { proc::with_current(|p| p.by_clock = 2); (n - slept).max(0) } else { n }, Err(e) => return e },
+        };
+        if ns < 0 { return EFAULT; }
+        if ns == 0 { return 0; }
+    }
+    match wait_deadline(ns) {
         Err(()) => 0,
-        Ok(dl) => { proc::block_current(tf, Block::Until(dl)); 0 }
+        Ok(dl) => {
+            proc::with_current(|p| p.rem = if abs { 0 } else { rem });
+            proc::block_current(tf, Block::Until(dl));
+            0
+        }
     }
 }
 
-fn sys_alarm(secs: u64) -> i64 { itimer(0, Some((secs * 1_000_000, 0))).0.div_ceil(1_000_000) as i64 }
+fn sys_alarm(secs: u64) -> i64 { itimer(0, Some((secs.min(1 << 33) * 1_000_000_000, 0))).0.div_ceil(1_000_000_000) as i64 }
 
 fn sys_getitimer(which: u32, out: u64) -> i64 {
     if which > 2 { return EINVAL; }
     let (left, every) = itimer(which, None);
-    put_itimer(out, left, every, 1)
+    put_itimer(out, left, every, 1000)
 }
 
 fn sys_setitimer(which: u32, new: u64, old: u64) -> i64 {
     if which > 2 { return EINVAL; }
-    let v = if new == 0 { (0, 0) } else { match get_itimer(new, 1) { Ok(v) => v, Err(e) => return e } };
+    let v = if new == 0 { (0, 0) } else { match get_itimer(new, 1000) { Ok(v) => v, Err(e) => return e } };
     if old != 0 { let r = sys_getitimer(which, old); if r < 0 { return r; } }
     itimer(which, Some(v));
     0
@@ -668,8 +673,9 @@ fn sys_prctl(opt: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
         2 => { let v = { let g = proc::PROCS.lock(); let t = g.get(&proc::current_pid()).map_or(0, |p| p.tgid); g.get(&t).map_or(0, |p| p.pdeath) }; match put(a, v as i32) { Ok(()) => 0, Err(e) => e } }
         3 => proc::with_current(|p| p.dumpable) as i64,
         4 => { if a > 1 { return EINVAL; } proc::with_current(|p| p.dumpable = a as u32); 0 }
-        29 => 0, // SET_TIMERSLACK: timers have a fixed resolution
-        30 => 50_000,
+        // SET_TIMERSLACK, GET_TIMERSLACK (ns); 0: what it began with
+        29 => { proc::with_current(|p| p.slack.0 = if a as i64 <= 0 { p.slack.1 } else { a.min(4_000_000_000) }); 0 }
+        30 => proc::with_current(|p| p.slack.0) as i64,
         36 => leader(&|p| p.subreaper = a != 0),
         37 => { let v = { let g = proc::PROCS.lock(); let t = g.get(&proc::current_pid()).map_or(0, |p| p.tgid); g.get(&t).map_or(false, |p| p.subreaper) }; match put(a, v as i32) { Ok(()) => 0, Err(e) => e } }
         _ => EINVAL,
@@ -1035,6 +1041,8 @@ fn sys_execve(tf: &mut TrapFrame, dirfd: i64, p: u64, argv: u64, envp: u64, flag
     let exe_in = at.loc();
     let exe = at.settled();
     let exe_at = at.pos();
+    // (the locks it held in the old memory, before that is gone)
+    proc::leave_memory();
     // de-thread: other threads of the group die, and this one gets the
     // process's number if it was not the first
     let was = proc::current_pid();

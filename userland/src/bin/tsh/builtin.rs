@@ -411,7 +411,7 @@ impl Shell {
     }
 
     fn ulimit(&mut self, a: &[String]) -> i32 {
-        const L: [(char, u32, u64, &str); 9] = [('c', 4, 512, "core file size (blocks)"), ('d', 2, 1024, "data size (KiB)"), ('f', 1, 512, "file size (blocks)"), ('l', 8, 1024, "locked memory (KiB)"), ('n', 7, 1, "open files"), ('s', 3, 1024, "stack size (KiB)"), ('t', 0, 1, "CPU time (seconds)"), ('u', 6, 1, "processes"), ('v', 9, 1024, "address space (KiB)")];
+        const L: [(char, u32, u64, &str); 11] = [('c', 4, 512, "core file size (blocks)"), ('d', 2, 1024, "data size (KiB)"), ('e', 13, 1, "nice (20 less it)"), ('f', 1, 512, "file size (blocks)"), ('l', 8, 1024, "locked memory (KiB)"), ('n', 7, 1, "open files"), ('r', 14, 1, "real-time priority"), ('s', 3, 1024, "stack size (KiB)"), ('t', 0, 1, "CPU time (seconds)"), ('u', 6, 1, "processes"), ('v', 9, 1024, "address space (KiB)")];
         let (mut which, mut hard, mut soft, mut all, mut value) = ('f', false, false, false, None);
         for w in &a[1..] { if w.starts_with('-') { for c in w[1..].chars() { match c { 'H' => hard = true, 'S' => soft = true, 'a' => all = true, c => which = c } } } else { value = Some(w.clone()); } }
         let show = |v: u64, unit: u64| if v == u64::MAX { String::from("unlimited") } else { format!("{}", v / unit) };

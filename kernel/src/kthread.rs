@@ -106,15 +106,16 @@ pub fn kwakeup(chan: usize) -> usize {
     for (pid, s) in SLEEPERS.lock().iter_mut() {
         if s.chan == chan && !s.woken { s.woken = true; n += 1; proc::mark(*pid); if s.kthread { mark_urgent(*pid); } }
     }
-    // this CPU may go back to what it was doing: let an idle one take them
-    if n > 0 { crate::arch::smp::kick_idle(); }
+    // this CPU takes one of them as soon as it is done here, unless it runs a
+    // kernel thread
+    if n > 1 || n == 1 && crate::arch::smp::this().kthread { crate::arch::smp::kick_idle(); }
     n
 }
 
 /// Wake one task sleeping on `chan` (the one with the lowest pid).
 pub fn kwakeup_one(chan: usize) -> bool {
     for (pid, s) in SLEEPERS.lock().iter_mut() {
-        if s.chan == chan && !s.woken { s.woken = true; proc::mark(*pid); if s.kthread { mark_urgent(*pid); } crate::arch::smp::kick_idle(); return true; }
+        if s.chan == chan && !s.woken { s.woken = true; proc::mark(*pid); if s.kthread { mark_urgent(*pid); } if crate::arch::smp::this().kthread { crate::arch::smp::kick_idle(); } return true; }
     }
     false
 }
@@ -148,7 +149,7 @@ fn switch_away() {
 /// takes it away: one that always finds more to do has to ask (OpenBSD's
 /// sched_pause()).
 pub fn should_yield() -> bool {
-    can_sleep() && crate::arch::pit::uptime_us().saturating_sub(crate::arch::smp::this().slice_us) > 4000
+    can_sleep() && crate::arch::pit::uptime_ns().saturating_sub(crate::arch::smp::this().ran_from) > 4_000_000
 }
 
 /// Does something wait for `p` that ends a sleep with `intr`?
@@ -163,7 +164,7 @@ pub fn signal_pending() -> bool { can_sleep() && proc::with_current(|p| has_sign
 pub fn ksleep(chan: usize, timeout_ms: u64, intr: bool) -> Wake {
     if !can_sleep() { panic!("ksleep({:#x}) where the kernel cannot sleep (interrupt, boot or idle context)", chan); }
     let pid = proc::current_pid();
-    let deadline = if timeout_ms == 0 { 0 } else { crate::arch::pit::uptime_ms() + timeout_ms };
+    let deadline = if timeout_ms == 0 { 0 } else { proc::soon(timeout_ms) };
     {
         let mut procs = PROCS.lock();
         let p = procs.get_mut(&pid).expect("no current process");
@@ -182,7 +183,7 @@ pub fn ksleep(chan: usize, timeout_ms: u64, intr: bool) -> Wake {
     });
     match s {
         Some(s) if s.woken => Wake::Woken,
-        _ if deadline != 0 && crate::arch::pit::uptime_ms() >= deadline => Wake::Timeout,
+        _ if deadline != 0 && crate::arch::pit::uptime_ns() >= deadline => Wake::Timeout,
         Some(_) if intr => Wake::Interrupted,
         // an uninterruptible sleep that ended early cannot happen (the
         // scheduler only picks it when woken or due); say "woken" so that
@@ -353,6 +354,7 @@ pub fn init() {
     READY.store(true, Ordering::Release);
     WORK.start("kworker");
     spawn("reaper", crate::mm::paging::undertaker);
+    crate::services::start();
     let early: alloc::vec::Vec<_> = core::mem::take(&mut *EARLY.lock());
     for (name, f) in early { spawn_entry(&name, f); }
 }

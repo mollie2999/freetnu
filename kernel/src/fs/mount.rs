@@ -89,7 +89,7 @@ impl Volume { pub fn new(id: u16) -> Arc<Volume> { Arc::new(Volume(id)) } }
 static DEAD_VOLUMES: Mutex<Vec<u16>> = Mutex::new(Vec::new());
 static HAVE_DEAD: AtomicBool = AtomicBool::new(false);
 impl Drop for Volume {
-    fn drop(&mut self) { DEAD_VOLUMES.lock().push(self.0); HAVE_DEAD.store(true, Relaxed); }
+    fn drop(&mut self) { DEAD_VOLUMES.lock().push(self.0); HAVE_DEAD.store(true, Relaxed); crate::services::ask(crate::services::VOLUMES); }
 }
 /// At system call entry: finish the unmounts of volumes nobody uses.
 pub fn service() {
