@@ -1,0 +1,11 @@
+# The root image was read badly by the firmware (boot option hurtimage=): the damaged parts are
+# taken from the stick again, and the system is whole.   ISO: FREETNU_GZIP=1 FREETNU_CMDLINE=hurtimage=2
+WAIT login:
+SEND root\n
+WAIT assword
+SEND freetnu\n
+WAIT #
+SEND dmesg | grep -i "initramfs\|corrupt"; cat /proc/bootimage; echo A"A1"\n
+WAIT AA1
+SEND cat /usr/lib/*.so* /bin/* /sbin/* /lib/firmware/*/* 2>/dev/null | sha256sum; dmesg | grep -c "damaged:"; cat /proc/bootimage; echo A"A2"\n
+WAIT AA2

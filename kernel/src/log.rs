@@ -53,6 +53,7 @@ pub fn _log(args: fmt::Arguments) {
     let _ = write!(w, "\x1b[32m[{:5}.{:06}]\x1b[0m ", us / 1_000_000, us % 1_000_000);
     let _ = w.write_fmt(args);
     let _ = w.write_str("\n");
+    crate::drivers::splash::messages();
 }
 
 /// The last whole lines, `max` bytes at most.
@@ -61,6 +62,17 @@ pub fn tail(max: usize) -> Vec<u8> {
     let mut v: Vec<u8> = d.iter().skip(d.len().saturating_sub(max)).copied().collect();
     if d.len() > max { let n = v.iter().position(|b| *b == b'\n').map_or(0, |n| n + 1); v.drain(..n); }
     v
+}
+
+/// The same into `out`, if nobody is writing just now: how much it is.
+pub fn try_tail(out: &mut [u8]) -> Option<usize> {
+    let d = DMESG.try_lock()?;
+    let n = out.len().min(d.len());
+    for (i, b) in d.iter().skip(d.len() - n).enumerate() { out[i] = *b; }
+    if d.len() == n { return Some(n); }
+    let cut = out[..n].iter().position(|b| *b == b'\n').map_or(0, |i| i + 1);
+    out.copy_within(cut..n, 0);
+    Some(n - cut)
 }
 
 pub fn dmesg(out: &mut [u8]) -> usize {

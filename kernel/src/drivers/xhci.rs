@@ -1534,13 +1534,16 @@ pub fn service() { disks(true); }
 /// The system starts from a disk that is not there yet: USB disks take
 /// seconds to appear. They are not mounted anywhere before the root is.
 pub fn wait_for_root(spec: &str) -> Option<usize> {
+    let b = wait_for(|| crate::drivers::block::find(spec))?;
+    LATE.lock().retain(|d| !crate::drivers::block::volumes_of(*d).contains(&b));
+    Some(b)
+}
+/// The same for something else that is looked for on the disks.
+pub fn wait_for<T>(mut look: impl FnMut() -> Option<T>) -> Option<T> {
     let t = pit::uptime_ms();
     let mut said = false;
     loop {
-        if let Some(b) = crate::drivers::block::find(spec) {
-            LATE.lock().retain(|d| !crate::drivers::block::volumes_of(*d).contains(&b));
-            return Some(b);
-        }
+        if let Some(b) = look() { return Some(b); }
         if HCS.lock().is_empty() || pit::uptime_ms() - t > 15_000 { return None; }
         if !said { crate::klog!("usb: waiting for the disk with the root filesystem"); said = true; }
         poll();

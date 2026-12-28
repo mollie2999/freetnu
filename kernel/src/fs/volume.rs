@@ -109,6 +109,86 @@ fn own_image(dev: usize) -> bool {
     for name in ["boot", "freetnu"] { match f.read_dir(at).ok().and_then(|l| l.into_iter().find(|e| e.0 == name)) { Some(e) => at = e.1, None => return false } }
     true
 }
+/// Where a file lies on a device: its byte, the byte there, how many.
+pub type Pieces = Vec<(u64, u64, u64)>;
+pub fn read_pieces(dev: usize, at: &Pieces, off: u64, buf: &mut [u8]) -> bool {
+    let mut done = 0;
+    while done < buf.len() {
+        let pos = off + done as u64;
+        let Some(p) = at.get(at.partition_point(|p| p.0 + p.2 <= pos)).filter(|p| p.0 <= pos) else { return false };
+        let k = ((p.2 - (pos - p.0)) as usize).min(buf.len() - done);
+        if block::read(dev, p.1 + pos - p.0, &mut buf[done..done + k]) != k as i64 { return false; }
+        done += k;
+    }
+    true
+}
+/// A file with a file system in it: the image of a disc on a stick that starts several.
+struct Within { dev: usize, at: Pieces }
+impl Source for Within {
+    fn read(&self, _: usize, off: u64, buf: &mut [u8]) -> bool { read_pieces(self.dev, &self.at, off, buf) }
+    fn all(&self) -> Vec<usize> { Vec::new() }
+    fn say(&self, _: &str) {}
+    fn size(&self, _: usize) -> u64 { self.at.last().map_or(0, |p| p.0 + p.2) }
+}
+fn in_iso(src: Box<dyn Source>, dev: usize, path: &str, size: u64) -> Option<Pieces> {
+    let mut f = iso9660::Iso::mount(src, dev, 0).ok()?;
+    let mut at = f.root();
+    for name in path.split('/').filter(|n| !n.is_empty()) { at = f.read_dir(at).ok()?.into_iter().find(|e| e.0.eq_ignore_ascii_case(name))?.1; }
+    if f.meta(at).ok()?.size != size { return None; }
+    let mut from = 0;
+    Some(f.where_is(at, 0, size as usize)?.into_iter().map(|(_, to, n)| { let p = (from, to, n as u64); from += n as u64; p }).collect())
+}
+/// Look for the file `path` of `size` bytes without mounting anything: on a
+/// disc or the image of one, on a FAT volume its files were copied to, or in
+/// an image (`*.iso`) that lies on such a volume. Returns also what to call it.
+pub fn find_file(dev: usize, path: &str, size: u64) -> Option<(String, Pieces)> {
+    let mut head = vec![0u8; 4096];
+    if block::read(dev, 0, &mut head) < 2048 { return None; }
+    if let Some(at) = in_iso(Box::new(Disks), dev, path, size) { return Some((block::name(dev), at)); }
+    if !fat_like(&head) || ntfs::probe(&head) { return None; }
+    let mut f = Fat::open(dev, &head).ok()?;
+    let list = |f: &mut Fat, clus: u32| -> Vec<Ent> {
+        let Ok(d) = f.read_dir_bytes(clus) else { return Vec::new() };
+        let cs = f.cs;
+        match f.ex.as_mut() { Some(x) => parse_exdir(&d, cs, &mut x.contig), None => parse_dir(&d) }
+    };
+    let whole = |f: &mut Fat, e: &Ent| -> Option<Pieces> {
+        let at: Pieces = f.where_is(e.clus, 0, e.size as usize).into_iter().map(|(at, off, k)| (at as u64, off, k as u64)).collect();
+        (at.last().map_or(0, |p| p.0 + p.2) == e.size).then_some(at)
+    };
+    let root = f.root_clus;
+    let (mut at, mut names) = (root, path.split('/').filter(|n| !n.is_empty()).peekable());
+    while let Some(n) = names.next() {
+        let Some(e) = list(&mut f, at).into_iter().find(|e| e.name.eq_ignore_ascii_case(n)) else { break };
+        if names.peek().is_some() { if e.attr & 0x10 == 0 { break; } at = e.clus; }
+        else if e.size == size { return whole(&mut f, &e).map(|p| (block::name(dev), p)); }
+    }
+    // (in the volume itself and in its folders)
+    let mut dirs = vec![root];
+    let mut first = true;
+    while let Some(d) = dirs.pop() {
+        for e in list(&mut f, d) {
+            if e.attr & 0x10 != 0 { if first && !e.name.starts_with('.') { dirs.push(e.clus); } continue; }
+            if e.size < size || !e.name.to_ascii_lowercase().ends_with(".iso") { continue; }
+            let Some(at) = whole(&mut f, &e) else { continue };
+            let Some(p) = in_iso(Box::new(Within { dev, at: at.clone() }), dev, path, size) else { continue };
+            // the places in the image, as places on the device
+            let mut out = Pieces::new();
+            for (from, to, n) in p {
+                let mut done = 0;
+                while done < n {
+                    let q = at.get(at.partition_point(|q| q.0 + q.2 <= to + done))?;
+                    let k = (q.2 - (to + done - q.0)).min(n - done);
+                    out.push((from + done, q.1 + to + done - q.0, k));
+                    done += k;
+                }
+            }
+            return Some((format!("{} ({})", block::name(dev), e.name), out));
+        }
+        first = false;
+    }
+    None
+}
 /// Does it begin like a FAT volume? (Behind it may be what a disk held before.)
 fn fat_like(head: &[u8]) -> bool { head[510] == 0x55 && head[511] == 0xAA && (&head[3..11] == b"EXFAT   " || &head[82..87] == b"FAT32" || &head[54..57] == b"FAT") }
 

@@ -11,15 +11,41 @@
 //! What was unpacked last stays for a moment (`BUFS`): programs are read a few
 //! pages at a time, mostly in a row.
 use alloc::boxed::Box;
+use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 use miniz_oxide::inflate::core::{decompress, inflate_flags::TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF, DecompressorOxide};
 use miniz_oxide::inflate::TINFLStatus;
 use spin::Mutex;
 
-/// A gzip member whose length is known: where its data starts and ends, and
-/// where what is in it goes.
-pub struct Part { pub data: usize, pub end: usize, pub to: usize, pub len: usize }
+/// A gzip member whose length is known: where its data starts and ends (its sum
+/// and length follow), where what is in it goes, and the sum of that.
+pub struct Part { pub data: usize, pub end: usize, pub to: usize, pub len: usize, pub crc: u32 }
+impl Part {
+    /// Unpack it from `from`. False: it is damaged.
+    pub fn unpack(&self, from: &[u8], to: &mut [u8], st: &mut DecompressorOxide) -> bool {
+        st.init();
+        let (r, _, k) = decompress(st, from, to, 0, TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF);
+        r == TINFLStatus::Done && k == self.len && super::reader::crc32(&to[..k]) == self.crc
+    }
+    /// It was damaged: try once more, then take it from the stick (fs::medium).
+    /// What was right goes into the image in memory, for the next time.
+    pub fn mend(&mut self, n: usize, raw: &'static [u8], to: &mut [u8], st: &mut DecompressorOxide) -> Result<(), String> {
+        if self.unpack(&raw[self.data..self.end], to, st) {
+            crate::klog!("\x1b[33minitramfs: part {} of the root image came out right the second time\x1b[0m", n);
+            return Ok(());
+        }
+        let good = super::medium::again(raw, self.data, self.end + 8)?;
+        let body = self.end - self.data;
+        self.crc = u32::from_le_bytes([good[body], good[body + 1], good[body + 2], good[body + 3]]);
+        if !self.unpack(&good[..body], to, st) { return Err(String::from("on the stick it is damaged too")); }
+        let at = raw[self.data..].as_ptr() as *mut u8;
+        for (i, b) in good.iter().enumerate() { unsafe { at.add(i).write_volatile(*b); } }
+        let lost = good.iter().enumerate().filter(|(i, b)| unsafe { at.add(*i).read_volatile() } != **b).count();
+        if lost != 0 { crate::klog!("\x1b[31minitramfs: {} bytes at {:#x} do not keep what is written there: the memory of this computer is faulty\x1b[0m", lost, (at as u64).wrapping_sub(crate::mm::hhdm())); }
+        Ok(())
+    }
+}
 
 /// An unpacked member.
 struct Buf { part: usize, used: u64, data: Vec<u8> }
@@ -56,13 +82,13 @@ pub fn size() -> u64 { IMAGE.lock().as_ref().map_or(0, |i| i.size) }
 
 impl Image {
     fn unpack(&mut self, n: usize, to: &mut [u8]) -> bool {
-        let p = &self.parts[n];
-        self.state.init();
-        let (r, _, k) = decompress(&mut self.state, &self.raw[p.data..p.end], to, 0, TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF);
+        let p = &mut self.parts[n];
         UNPACKED.fetch_add(1, Ordering::Relaxed);
-        let ok = r == TINFLStatus::Done && k == p.len;
-        if !ok { crate::klog!("\x1b[31minitramfs: part {} of the root image is damaged\x1b[0m", n); }
-        ok
+        if p.unpack(&self.raw[p.data..p.end], to, &mut self.state) { return true; }
+        match p.mend(n, self.raw, to, &mut self.state) {
+            Ok(()) => true,
+            Err(e) => { crate::klog!("\x1b[31minitramfs: part {} of the root image is damaged: {}\x1b[0m", n, e); false }
+        }
     }
 
     /// The unpacked member `n`: its place in `bufs`.
@@ -128,6 +154,6 @@ pub fn shrink() -> usize {
 pub fn status() -> alloc::string::String {
     let g = IMAGE.lock();
     let Some(im) = g.as_ref() else { return alloc::string::String::from("no root image\n") };
-    alloc::format!("size {} KiB\nin memory {} KiB\nparts {}\nunpacked now {}\nunpacked {}\nstill there {}\n", im.size / 1024, im.raw.len() / 1024,
-        im.parts.len(), im.bufs.len(), UNPACKED.load(Ordering::Relaxed), KEPT.load(Ordering::Relaxed))
+    alloc::format!("size {} KiB\nin memory {} KiB\nparts {}\nunpacked now {}\nunpacked {}\nstill there {}\n{}", im.size / 1024, im.raw.len() / 1024,
+        im.parts.len(), im.bufs.len(), UNPACKED.load(Ordering::Relaxed), KEPT.load(Ordering::Relaxed), super::medium::status())
 }

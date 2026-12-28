@@ -11,6 +11,10 @@
 //! `/proc/sys/kernel/splash`: then the text console is seen after all (for a
 //! system whose desktop does not start, and that has something to say).
 //!
+//! Who presses Esc meanwhile sees the last messages of the kernel, small and at
+//! the bottom; so does everybody when the start has not come further for a while:
+//! a photo of that is what there is to go by when a computer does not start.
+//!
 //! The file: "TNUSPL1\n", then as 16-bit little endian numbers the width and
 //! height of the picture, the distance of the line's top from the middle of the
 //! screen, its width and height, three bytes of the colour of its track, three
@@ -32,6 +36,11 @@ static ASKING: AtomicBool = AtomicBool::new(false);
 static GOAL: AtomicU32 = AtomicU32::new(0);
 static AT: AtomicU32 = AtomicU32::new(0);
 static LAST: AtomicU64 = AtomicU64::new(0);
+/// When the start last came further, and which messages are on the screen (log::end).
+static NEWS: AtomicU64 = AtomicU64::new(0);
+static SAID: AtomicU64 = AtomicU64::new(0);
+/// So long (ms) nobody is shown the messages without asking.
+const STUCK: u64 = 25_000;
 /// What is on the screen: the filled length in 1/16 pixel.
 static DRAWN: Mutex<usize> = Mutex::new(0);
 
@@ -65,7 +74,8 @@ pub fn plain() -> bool { ART.get().is_some() }
 /// The start has come so far (0 to 100); never backwards.
 pub fn at(percent: u32) {
     if !ON.load(Relaxed) { return; }
-    GOAL.fetch_max(percent.min(100) * 65536 / 100, SeqCst);
+    let goal = percent.min(100) * 65536 / 100;
+    if GOAL.fetch_max(goal, SeqCst) < goal { NEWS.store(crate::arch::pit::uptime_ms(), Relaxed); }
     step();
 }
 /// /proc/sys/kernel/splash
@@ -101,6 +111,48 @@ fn step() {
     AT.store(new as u32, Relaxed);
     let Some(a) = ART.get() else { return };
     line(a, new as usize, false);
+    messages();
+}
+
+/// The last messages of the kernel, if they are to be seen. Also called when there is a
+/// new one: before the first program runs there is no tick. (No memory is asked for here,
+/// and no lock waited for: this can be an interrupt.)
+pub fn messages() {
+    use noto_sans_mono_bitmap::{get_raster, get_raster_width, FontWeight, RasterHeight};
+    if !ON.load(Relaxed) { return; }
+    let end = crate::log::end();
+    if SAID.load(Relaxed) == end { return; }
+    if !super::keyboard::escape_seen() && crate::arch::pit::uptime_ms().saturating_sub(NEWS.load(Relaxed)) < STUCK { return; }
+    const ROWS: usize = 10;
+    const HIGH: usize = 20;
+    let Some(_only) = DRAWN.try_lock() else { return };
+    let mut text = [0u8; 2048];
+    let Some(n) = crate::log::try_tail(&mut text) else { return };
+    let (Some(a), Some((fb, w, h, stride, col))) = (ART.get(), screen()) else { return };
+    let cw = get_raster_width(FontWeight::Regular, RasterHeight::Size16);
+    // (below the line, whatever the size of the screen)
+    let rows = ROWS.min(h.saturating_sub(h / 2 + a.gap + a.bh + 24) / HIGH);
+    if rows == 0 || w < 40 * cw { return; }
+    let top = h - 12 - rows * HIGH;
+    for y in top..h { for x in 0..w { unsafe { fb.add(y * stride + x).write_volatile(0); } } }
+    let text = core::str::from_utf8(&text[..n]).unwrap_or_else(|e| core::str::from_utf8(&text[..e.valid_up_to()]).unwrap_or(""));
+    let count = text.lines().count();
+    for (i, l) in text.lines().skip(count.saturating_sub(rows)).enumerate() {
+        let (mut x, mut esc) = (2 * cw, false);
+        for ch in l.chars() {
+            if esc { esc = !ch.is_ascii_alphabetic(); continue; }
+            if ch == '\x1b' { esc = true; continue; }
+            if x + 3 * cw > w { break; }
+            if let Some(r) = get_raster(ch, FontWeight::Regular, RasterHeight::Size16) {
+                for (gy, row) in r.raster().iter().enumerate() { for (gx, v) in row.iter().enumerate() {
+                    if *v != 0 { let v = *v as u32 * 5 / 8; unsafe { fb.add((top + i * HIGH + gy) * stride + x + gx).write_volatile(col([v; 3])); } }
+                } }
+            }
+            x += cw;
+        }
+    }
+    super::fb::painted(top, h);
+    SAID.store(end, Relaxed);
 }
 
 fn screen() -> Option<(*mut u32, usize, usize, usize, impl Fn([u32; 3]) -> u32)> {
