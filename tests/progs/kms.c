@@ -54,8 +54,9 @@ int main(int argc, char **argv) {
         char e[256]; CHECK(read(fd, e, sizeof e));
         n++;
     }
-    printf("KMS-OK %d pictures, %.0f a second\n", n, n / (now() - t0));
+    printf("KMS-OK %d pictures, %.0f a second\n", n, n / (now() - t0)); fflush(stdout);
     close(fd);
+    usleep(500000); /* (tests/qemu/virtgpu.sh counts what came to the host until here) */
     int f = open("/dev/fb0", O_RDWR); CHECK(f);
     struct fb_var_screeninfo v; struct fb_fix_screeninfo x;
     CHECK(ioctl(f, FBIOGET_VSCREENINFO, &v)); CHECK(ioctl(f, FBIOGET_FSCREENINFO, &x));
