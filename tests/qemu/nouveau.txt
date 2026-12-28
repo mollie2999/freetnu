@@ -1,5 +1,5 @@
 # nouveau on the simulated Kepler card of devices/dev-testnv.c (docs/testing.md), on the minimal ISO:
-#   -m 4G -vga vmware -device nvidia-test,addr=0x10
+#   -smp 4 -m 4G -vga vmware -device nvidia-test,addr=0x10
 # /dev/sda has build/kmods/{drm,nouveau}.kmod, modules.pci and nouveautest
 WAIT login:
 SEND root\n
@@ -17,9 +17,10 @@ WAIT A2 0
 SEND /mnt/d/nouveautest; echo A"3" $?\n
 WAIT checks passed
 WAIT A3 0
-# twice at once: two channels, two address spaces
-SEND /mnt/d/nouveautest > /tmp/1 & /mnt/d/nouveautest > /tmp/2; wait; tail -n1 /tmp/1 /tmp/2; echo A"4"\n
-WAIT A4
+# twice at once: two channels, two address spaces; only one has the screen.
+# (Needs -smp 4 to say anything: with one processor the two take turns.)
+SEND /mnt/d/nouveautest > /tmp/1 & /mnt/d/nouveautest /dev/dri/renderD128 > /tmp/2; wait; grep -h -A1 FAILED /tmp/1 /tmp/2; test $(cat /tmp/1 /tmp/2 | grep -c "checks passed") = 2; echo A"4" $?\n
+WAIT A4 0
 SEND dmesg | grep -cE "PANIC|Page Fault|KERNEL BUG|WARNING|timeout"; echo A"5"\n
 WAIT 0
 WAIT A5

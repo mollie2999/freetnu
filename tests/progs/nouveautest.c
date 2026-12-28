@@ -19,6 +19,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 #include <drm/drm.h>
@@ -152,6 +153,38 @@ out:
     close(fd); fd = old;
 }
 
+/* What a program has in the card's memory stays readable and writable while
+   another one maps buffers. (The card's windows were measured again for every
+   buffer mapped, and it answers nobody meanwhile: zeros were read, and writes
+   were lost. Shows only with several processors.) */
+static void neighbours(void)
+{
+    struct bo b = bo_new(256 << 10, NOUVEAU_GEM_DOMAIN_VRAM, "a buffer beside another program");
+    if (!b.map) return;
+    fflush(stdout);
+    pid_t p = fork();
+    if (p == 0) {
+        failed = 0;
+        if ((fd = open(dev, O_RDWR | O_CLOEXEC)) < 0) _exit(1);
+        for (int i = 0; i < 400 && !failed; i++) {
+            struct bo o = bo_new(64 << 10, NOUVEAU_GEM_DOMAIN_VRAM, "a buffer of the other program");
+            if (!o.map) _exit(1);
+            for (uint32_t k = 0; k < o.size / 4; k += 1024) o.map[k] = i;
+            bo_free(&o);
+        }
+        _exit(failed != 0);
+    }
+    if (!check(p > 0, "another program")) { bo_free(&b); return; }
+    unsigned long wrong = 0, words = 0; uint32_t seed = 0; int st = 1;
+    do {
+        fill(&b, ++seed);
+        for (uint32_t i = 0; i < b.size / 4; i++, words++) wrong += b.map[i] != seed + i * 2654435761u;
+    } while (waitpid(p, &st, WNOHANG) == 0);
+    check(st == 0, "the other program maps its buffers");
+    if (!check(wrong == 0, "the card's memory is there while another program maps buffers")) printf("%lu of %lu words were wrong\n", wrong, words);
+    bo_free(&b);
+}
+
 struct fb { uint32_t handle, id, pitch, *map; uint64_t size; };
 static struct fb screen(uint32_t w, uint32_t h)
 {
@@ -232,7 +265,8 @@ int main(int argc, char **argv)
     old_way();
     new_way();
     moving(vram);
-    picture(keep);
+    neighbours();
+    if (!strstr(dev, "render")) picture(keep);    /* a render node has no screen */
     close(fd);
     if (failed) printf("nouveautest: %d of %d checks failed\n", failed, checks);
     else printf("nouveautest: all %d checks passed\n", checks);

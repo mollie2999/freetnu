@@ -149,7 +149,9 @@ that answers over I2C, and a display that shows its picture in a console of
 QEMU's (`id=nv`, then `screendump FILE nv` in the monitor). It draws nothing by
 itself. `tests/qemu/nouveau.txt` loads the driver and runs
 `tests/progs/nouveautest.c`: copies both ways, more buffers than the card has
-memory, the older and the newer way to hand in commands, page flips and a cursor.
+memory, the older and the newer way to hand in commands, page flips and a cursor,
+the card's memory while another program maps buffers, and two programs at once
+(with `-smp 4`: with one processor they take turns and nothing can go wrong).
 Driver mistakes are printed as `nv: ERROR`. Newer cards need NVIDIA's firmware on
 the card, which nothing here simulates.
 
