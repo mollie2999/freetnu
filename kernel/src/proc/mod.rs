@@ -1081,15 +1081,18 @@ fn ready(p: &Process, procs: &BTreeMap<u32, Process>) -> bool {
 /// program that never stops cannot take the rest from the others.
 fn level(p: &Process) -> u8 {
     if p.rtprio == 0 || !matches!(p.policy, 1 | 2) { return 0; }
-    if FAST_US.load(Ordering::Relaxed) > 950_000 * crate::arch::smp::count() as u64 && pit::uptime_ms() < FAST_SINCE.load(Ordering::Relaxed) + 1000 { 0 } else { p.rtprio }
+    if FAST_US.load(Ordering::Relaxed) > 950_000 * crate::arch::smp::count() as u64 && pit::uptime_us() / 1_000_000 == FAST_SECOND.load(Ordering::Relaxed) { 0 } else { p.rtprio }
 }
 static FAST_US: AtomicU64 = AtomicU64::new(0);
-static FAST_SINCE: AtomicU64 = AtomicU64::new(0);
+static FAST_SECOND: AtomicU64 = AtomicU64::new(0);
 fn fast_ran(us: u64) {
-    let now = pit::uptime_ms();
-    let since = now.saturating_sub(FAST_SINCE.load(Ordering::Relaxed));
-    if since >= 1000 { FAST_SINCE.store(now, Ordering::Relaxed); FAST_US.store(0, Ordering::Relaxed); }
-    else { FAST_US.fetch_add(us.min(since * 1000), Ordering::Relaxed); }
+    let now = pit::uptime_us();
+    let second = now / 1_000_000;
+    if FAST_SECOND.swap(second, Ordering::Relaxed) != second { FAST_US.store(0, Ordering::Relaxed); }
+    // (what of it was in the second before is not in that one's sum: a little
+    // of it counts now, or two such seconds could follow each other in which
+    // the others get nothing)
+    FAST_US.fetch_add(us.min(now % 1_000_000 + 50_000), Ordering::Relaxed);
 }
 
 /// The last real-time task that got its turn on each processor.
