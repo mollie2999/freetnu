@@ -31,7 +31,7 @@ IMAGES = {
     "rtw89": (["rtw89"], LAX),
     "ath9k": (["ath/ath9k", "ath"], LAX + ["-DCONFIG_ATH9K_PCI", "-DCONFIG_ATH9K_BTCOEX_SUPPORT", "-DCONFIG_ATH9K_PCOEM"]),
     "ath10k": (["ath/ath10k", "ath"], LAX + ["-DCONFIG_ATH10K_DEBUG", "-DCONFIG_ATH10K_PCI"]),
-    "mt76": (["mt76"] + [f"mt76/mt{x}" for x in ("76x2", "7603", "7615", "7921", "7925")] + ["own/mt76"], LAX + ["-DCONFIG_PM"]),
+    "mt76": (["mt76"] + [f"mt76/mt{x}" for x in ("76x0", "76x2", "7603", "7615", "7921", "7925")] + ["own/mt76"], LAX + ["-DCONFIG_PM", f"-I{TOP}/own/mt76"]),
     "brcmsmac": (["brcmsmac", "brcmsmac/phy", "brcmsmac/brcmutil", "own/brcmsmac"],
                  LAX + ['-DKBUILD_MODNAME="brcmsmac"'] + [f"-I{TOP}/brcmsmac{x}" for x in ("", "/phy", "/include")]),
     "iwlwifi": (["iwlwifi"] + [f"iwlwifi/{d}" for d in ("cfg", "fw", "mld", "pcie", "pcie/gen1_2")] + ["own/iwlwifi"],

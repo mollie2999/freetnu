@@ -2,6 +2,9 @@
 """Build FreeTNU's wireless device database from the BSD kernels' sources.
 
 usage: tools/gen_wlandevs.py <dir with freebsd/ openbsd/ netbsd/ checkouts>
+       tools/gen_wlandevs.py --more     (what is there, and the cards that the
+              images in build/kmods/modules.wlan and the second numbers in
+              kernel/compat/bsd/freetnu/usb.c and pci_machdep.c add)
 
 It reads the match tables of every 802.11 driver of OpenBSD, NetBSD and
 FreeBSD (native net80211 drivers and FreeBSD's LinuxKPI ports: iwlwifi,
@@ -34,7 +37,7 @@ DRIVERS = {
     "ath10k":  ("Qualcomm Atheros QCA988x/QCA6174/QCA9377/QCA99x0 (802.11ac, FreeBSD LinuxKPI)", "ath10k-firmware", "qualcomm"),
     "ath11k":  ("Qualcomm QCA6390/WCN6855/QCN9074 (802.11ax, FreeBSD LinuxKPI)", "ath11k-firmware", "qualcomm"),
     "ath12k":  ("Qualcomm WCN7850/QCN9274 (802.11be, FreeBSD LinuxKPI)", "ath12k-firmware", "qualcomm"),
-    "qwx":     ("Qualcomm QCA6390/WCN6855 802.11ax (OpenBSD)", "qwx-firmware", "qualcomm"),
+    "qwx":     ("Qualcomm QCA6390/WCN6855/QCA2066/QCA6698AQ 802.11ax (OpenBSD)", "qwx-firmware", "qualcomm"),
     "qwz":     ("Qualcomm WCN7850 802.11be (OpenBSD)", "qwz-firmware", "qualcomm"),
     "bwfm":    ("Broadcom/Cypress FullMAC BCM43xx (PCIe, USB, SDIO)", "bwfm-firmware (brcmfmac)", "broadcom"),
     "brcmsmac": ("Broadcom BCM4313/BCM43224/BCM43225 (802.11n softmac, from Linux)", "brcmsmac-firmware", "broadcom"),
@@ -43,7 +46,7 @@ DRIVERS = {
     "malo":    ("Marvell Libertas 88W8335/88W8310", "malo-firmware", "marvell"),
     "mwl":     ("Marvell 88W8363 802.11n (FreeBSD)", "mwl-firmware", "marvell"),
     "mwx":     ("MediaTek MT7921/MT7922 802.11ax (OpenBSD)", "mwx-firmware", "mediatek"),
-    "mt76":    ("MediaTek MT76x0/MT7615/MT7663/MT7915/MT7921/MT7922/MT7925/MT7996 (FreeBSD LinuxKPI)", "mt76-firmware", "mediatek"),
+    "mt76":    ("MediaTek MT7603/MT7610/MT7612/MT7615/MT7630/MT7650/MT7663/MT7902/MT7921/MT7922/MT7925/MT7927 (Linux)", "mt76-firmware", "mediatek"),
     "mtw":     ("MediaTek MT7601U USB", "mtw-firmware", "mediatek"),
     "ral":     ("Ralink RT2560/RT2561/RT2661/RT2860/RT3090/RT3290/RT3592/RT5390", "ral-firmware", "ralink"),
     "ural":    ("Ralink RT2500USB", "", "ralink"),
@@ -73,13 +76,57 @@ LINUX = [
     ("pci", 0x10ec, 0x8821, "rtw88", "rtw8821ae"),
     ("pci", 0x10ec, 0x818b, "rtw88", "rtw8192ee"),
     ("pci", 0x10ec, 0xb723, "rtw88", "rtw8723be"),
+    ("pci", 0x17cb, 0x1101, "qwx", "Qualcomm QCA6390"),
     ("pci", 0x14e4, 0x0576, "brcmsmac", "Broadcom BCM43224"),
     ("pci", 0x14e4, 0x4313, "brcmsmac", "Broadcom BCM4313"),
     ("pci", 0x14e4, 0x4353, "brcmsmac", "Broadcom BCM43224"),
     ("pci", 0x14e4, 0x4357, "brcmsmac", "Broadcom BCM43225"),
     ("pci", 0x14e4, 0x4727, "brcmsmac", "Broadcom BCM4313"),
     ("pci", 0x14e4, 0xa8d8, "brcmsmac", "Broadcom BCM43224"),
+    ("pci", 0x14e4, 0x4354, "bwfm", "Broadcom BCM4354"),
+    ("pci", 0x14e4, 0x4355, "bwfm", "Broadcom BCM4355"),
+    ("pci", 0x14e4, 0x4365, "bwfm", "Broadcom BCM4365"),
+    ("pci", 0x14e4, 0x43c3, "bwfm", "Broadcom BCM4366"),
+    ("pci", 0x14e4, 0x43c4, "bwfm", "Broadcom BCM4366"),
+    ("pci", 0x14e4, 0x43c5, "bwfm", "Broadcom BCM4366"),
+    ("pci", 0x14e4, 0x43ca, "bwfm", "Broadcom BCM4365"),
+    ("pci", 0x14e4, 0x43cb, "bwfm", "Broadcom BCM4365"),
+    ("pci", 0x14e4, 0x43cc, "bwfm", "Broadcom BCM4365"),
+    ("pci", 0x14e4, 0x43d3, "bwfm", "Broadcom BCM43567"),
+    ("pci", 0x14e4, 0x43d9, "bwfm", "Broadcom BCM43570"),
+    ("pci", 0x14e4, 0x43dc, "bwfm", "Broadcom BCM4355"),
+    ("pci", 0x14e4, 0x43df, "bwfm", "Broadcom BCM4354"),
+    ("pci", 0x14e4, 0x43e9, "bwfm", "Broadcom BCM4358"),
+    ("pci", 0x14e4, 0x43ef, "bwfm", "Broadcom BCM4359"),
+    ("pci", 0x14e4, 0x4415, "bwfm", "Broadcom BCM43596"),
+    ("pci", 0x14e4, 0x4417, "bwfm", "Broadcom BCM54591"),
+    ("pci", 0x14e4, 0x4464, "bwfm", "Broadcom BCM4364"),
+    ("pci", 0x14e4, 0x4488, "bwfm", "Broadcom BCM4377"),
+    ("pci", 0x14e4, 0x449d, "bwfm", "Broadcom BCM43752"),
+    ("pci", 0x14e4, 0xaa31, "bwfm", "Broadcom BCM43570"),
 ]
+
+# who made a card, and the chips on those of which no database has a name
+VENDORS = {
+    0x03f0: "HP", 0x0409: "NEC", 0x0411: "Buffalo", 0x043e: "LG", 0x045e: "Microsoft", 0x0471: "Philips", 0x04bb: "I-O Data",
+    0x04da: "Panasonic", 0x04e8: "Samsung", 0x050d: "Belkin", 0x056e: "Elecom", 0x057c: "AVM", 0x0586: "ZyXEL", 0x06f8: "Hercules",
+    0x0777: "Ubiquiti", 0x0789: "Logitec", 0x079b: "Sagem", 0x07b8: "AboCom", 0x07d1: "D-Link", 0x083a: "Accton", 0x0846: "Netgear",
+    0x08dd: "Billionton", 0x0930: "Toshiba", 0x0b05: "ASUS", 0x0b48: "ITTIM", 0x0bda: "Realtek", 0x0cde: "Z-Com", 0x0cf3: "Atheros",
+    0x0db0: "MSI", 0x0df6: "Sitecom", 0x0e66: "Hawking", 0x0e8d: "MediaTek", 0x1058: "Western Digital", 0x1186: "D-Link",
+    0x13b1: "Linksys", 0x13d3: "AzureWave", 0x1432: "Edimax", 0x1462: "MSI", 0x148f: "Ralink", 0x14b2: "Ralink", 0x14c3: "MediaTek",
+    0x157e: "TRENDnet", 0x168c: "Qualcomm Atheros", 0x1690: "Askey", 0x1740: "Senao", 0x177f: "Sweex", 0x1799: "Belkin",
+    0x1814: "Ralink", 0x18e8: "Qcom", 0x1b75: "AirLive", 0x1eda: "AirTies", 0x2001: "D-Link", 0x2019: "Planex", 0x20f4: "TRENDnet",
+    0x2357: "TP-Link", 0x293c: "Comcast", 0x2c4e: "Mercusys", 0x35bc: "TP-Link", 0x7392: "Edimax", 0x8086: "Intel",
+}
+CHIPS = {
+    (0x14c3, 0x0738): "MediaTek MT7927", (0x14c3, 0x6639): "MediaTek MT6639", (0x0b48, 0x7922): "ITTIM MT7922",
+    (0x168c, 0x003c): "Qualcomm Atheros QCA988x", (0x168c, 0x003e): "Qualcomm Atheros QCA6174", (0x168c, 0x0040): "Qualcomm Atheros QCA99x0",
+    (0x168c, 0x0041): "Qualcomm Atheros QCA6164", (0x168c, 0x0042): "Qualcomm Atheros QCA9377", (0x168c, 0x0046): "Qualcomm Atheros QCA9984",
+    (0x168c, 0x0050): "Qualcomm Atheros QCA9887", (0x168c, 0x0056): "Qualcomm Atheros QCA9888", (0x0777, 0x11ac): "Ubiquiti QCA988x",
+    (0x8086, 0x272b): "Intel Wi-Fi 7 BE200",
+}
+CHIPS.update({(0x14c3, p): f"MediaTek MT{p:04X}" for p in (0x7602, 0x7603, 0x7610, 0x7611, 0x7612, 0x7615, 0x7630, 0x7650, 0x7662, 0x7663, 0x7902, 0x7927, 0x7928, 0x7935)})
+CHIPS.update({(0x8086, p): "Intel Wi-Fi 7" for p in (0x4d40, 0x6e70, 0xa840, 0xd240, 0xd340, 0xe340, 0xe440)})
 
 def numeric(s):
     s = s.strip().strip("()")
@@ -222,10 +269,33 @@ def linuxkpi(base, entries):
                 if v and p is not None:
                     k = ("usb", v, p); entries[k][drv].add("freebsd"); entries[k].setdefault("@desc", f"{chip}")
 
+def more(entries):
+    """The database as it is, and what our own drivers know besides."""
+    for l in open(f"{ROOT}/rootfs/usr/share/misc/wlandevs"):
+        f = l.rstrip("\n").split("\t")
+        if l[0] == "#" or len(f) < 5: continue
+        v, p = (int(x, 16) for x in f[1].split(":")); e = entries[f[0], v, p]
+        e[f[2]].update(f[3].split(",")); e.setdefault("@desc", f[4] if f[4] not in ("pci", "usb") else "")
+    name = lambda v, p: CHIPS.get((v, p)) or f"{VENDORS.get(v, 'Wireless')} {p:04x}"
+    for l in open(f"{ROOT}/build/kmods/modules.wlan"):
+        f = l.split()
+        if len(f) < 3: continue
+        v, p = (int(x, 16) for x in f[1].split(":")); e = entries[f[0], v, p]
+        if not e[f[2]]: e[f[2]].add("linux")
+        if not e.get("@desc"): e["@desc"] = name(v, p)
+    # { its numbers, those of a card with the same chip that a driver of OpenBSD knows }
+    for bus, path in (("usb", "usb.c"), ("pci", "pci_machdep.c")):
+        for m in re.finditer(r"\{\s*0x(\w{4}), 0x(\w{4}), 0x(\w{4}), 0x(\w{4})\s*\}", read(f"{ROOT}/kernel/compat/bsd/freetnu/{path}")):
+            a, b, c, d = (int(x, 16) for x in m.groups()); like = entries.get((bus, c, d))
+            if not like: continue
+            for drv in [k for k, o in like.items() if not k.startswith("@") and "openbsd" in o]: entries[bus, a, b][drv].add("openbsd")
+            if not entries[bus, a, b].get("@desc"): entries[bus, a, b]["@desc"] = f"{name(a, b)}, as {like.get('@desc') or f'{c:04x}:{d:04x}'}"
+
 def main():
     if len(sys.argv) < 2: print(__doc__); return 2
     src = sys.argv[1]
     entries = defaultdict(lambda: defaultdict(set))
+    if src == "--more": more(entries)
     for osname in ("openbsd", "netbsd", "freebsd"):
         if os.path.isdir(f"{src}/{osname}"): bsd_native(osname, f"{src}/{osname}", entries)
     linuxkpi(f"{src}/freebsd", entries)
