@@ -157,8 +157,8 @@ fn mask(l: &Line) {
 
 // ---------------------------------------------------------------- GSIs
 
-/// The interrupts in use: number, registers of the I/O APIC, pin.
-static ROUTES: Mutex<Vec<(u32, usize, u32)>> = Mutex::new(Vec::new());
+/// The interrupts in use: number, registers of the I/O APIC, pin, what is written there.
+static ROUTES: Mutex<Vec<(u32, usize, u32, u32)>> = Mutex::new(Vec::new());
 
 /// The I/O APIC that has interrupt `gsi`: its registers and the pin.
 fn ioapic(gsi: u32) -> Option<(usize, u32)> {
@@ -191,9 +191,10 @@ pub fn gsi_mask(gsi: u32, held: bool) {
 }
 #[cfg(target_arch = "x86_64")]
 fn ioapic_mask(gsi: u32, held: bool) {
-    let Some((_, base, pin)) = ROUTES.lock().iter().copied().find(|r| r.0 == gsi) else { return };
-    let v = io_read(base, 0x10 + pin * 2);
-    io_write(base, 0x10 + pin * 2, if held { v | 1 << 16 } else { v & !(1 << 16) });
+    let mut routes = ROUTES.lock();
+    let Some(r) = routes.iter_mut().find(|r| r.0 == gsi) else { return };
+    r.3 = if held { r.3 | 1 << 16 } else { r.3 & !(1 << 16) };
+    io_write(r.1, 0x10 + r.2 * 2, r.3);
 }
 
 /// Route interrupt `gsi` of the I/O APICs to a new vector.
@@ -208,11 +209,13 @@ pub fn establish_gsi(gsi: u32, level: bool, active_low: bool, name: &'static str
     #[cfg(target_arch = "x86_64")]
     {
     let mut routes = ROUTES.lock();
-    if !routes.iter().any(|r| r.0 == gsi) { routes.push((gsi, base, pin)); }
+    let how = vector as u32 | (active_low as u32) << 13 | (level as u32) << 15;
+    routes.retain(|r| r.0 != gsi);
+    routes.push((gsi, base, pin, how));
     drop(routes);
     io_write(base, 0x10 + pin * 2, 1 << 16);
     io_write(base, 0x11 + pin * 2, crate::arch::lapic::id() << 24);
-    io_write(base, 0x10 + pin * 2, vector as u32 | (active_low as u32) << 13 | (level as u32) << 15);
+    io_write(base, 0x10 + pin * 2, how);
     }
     crate::klog!("irq: {} uses interrupt {} ({}, active {}) on vector {:#x}", name, gsi, if level { "level" } else { "edge" }, if active_low { "low" } else { "high" }, vector);
     Some(vector)
@@ -302,8 +305,15 @@ pub fn disestablish(vector: u8) {
 }
 
 /// After suspend to RAM: the messages of MSI-X are in the devices' memory
-/// (those of MSI in the configuration space, which is back already).
+/// (those of MSI in the configuration space, which is back already), and the
+/// I/O APICs have forgotten everything.
 pub fn resume() {
+    #[cfg(target_arch = "x86_64")]
+    for r in ROUTES.lock().iter() {
+        io_write(r.1, 0x10 + r.2 * 2, 1 << 16);
+        io_write(r.1, 0x11 + r.2 * 2, crate::arch::lapic::id() << 24);
+        io_write(r.1, 0x10 + r.2 * 2, r.3);
+    }
     let lines = MSI.lock();
     let mut seen: Vec<(u8, u8, u8)> = Vec::new();
     for (i, l) in lines.iter().enumerate() {

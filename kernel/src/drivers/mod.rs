@@ -43,6 +43,7 @@ pub mod sound;
 pub mod sof;
 pub mod power;
 pub mod cpufreq;
+pub mod gpio;
 pub mod sleep;
 
 /// A program was ended in the middle of a request to a driver (guard.rs): what it had locked is free

@@ -12,6 +12,10 @@
  * screen=1 puts a touch screen on the same controller, at address 0x10: a
  * finger draws a line for a second in every three.
  *
+ * gpio=amd or gpio=tgl puts the interrupt of the pad (gsi=1 then) on pin 9 of an AMDI0030 or on
+ * GPP_C15 (271) of Tiger Lake's INT34C5, at 0xfe500000, whose interrupt is GSI 22 (ssdt.py says the
+ * same). edge=1: it only says when the line goes down. deaf=N: after N interrupts none comes any more.
+ *
  * What the driver does wrong is reported on standard error as "pad: ERROR".
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
@@ -40,7 +44,7 @@ struct TestPad {
     bool awake, powered, blob, reset_answer; int mode; int64_t t0, last; int down; uint8_t part[2][32]; int parts, len;
     unsigned reports;
     uint32_t screen; bool screen_on, screen_told, screen_down; int64_t screen_last;
-    uint32_t gsi, vendor, noaddr; int part_at; QEMUTimer *tick; bool up;         /* the interrupt line, if it has one */
+    uint32_t gsi, vendor, noaddr; int part_at; char *gpio; uint32_t edge, deaf, told; uint32_t pin[0x10000 / 4]; MemoryRegion pins; int chip; QEMUTimer *tick; bool up;         /* the interrupt line, if it has one */
 };
 
 static const uint8_t rdesc[] = {
@@ -144,10 +148,47 @@ static void screen_command(TestPad *s)
     else if (s->w[3] == 3) { s->screen_told = s->w[2] == 0x39 && s->nw == 11 && s->w[8] == 9 && s->w[9] == 2; PLOG("screen: mode %d", s->w[9]); }
 }
 
+/* The GPIO controller: 1 AMD's (pin 9), 2 Tiger Lake's (community 4, the third area, group C is bank 0, its 15th pad) */
+static void chip(TestPad *s, bool went_down)
+{
+    bool out;
+    if (s->chip == 1) {
+        uint32_t *p = &s->pin[9]; *p = (*p & ~(1u << 16)) | (s->up ? 0 : 1u << 16);
+        bool low = (*p >> 9 & 3) == 1, level = *p >> 8 & 1;
+        if (low && (*p & 1 << 11) && (level ? s->up : went_down)) *p |= 1u << 28;
+        out = (*p & 1u << 28) && (*p & 1u << 12);
+    } else {
+        uint32_t *p = &s->pin[(0x2700 + 15 * 16) / 4], *is = &s->pin[0x2100 / 4], ie = s->pin[0x2120 / 4]; *p = (*p & ~2u) | (s->up ? 0 : 2);
+        if ((*p & 1 << 23) && (*p >> 25 & 3 ? went_down : s->up)) *is |= 1 << 15;
+        out = *is & ie;
+    }
+    if (out && s->deaf && s->told >= s->deaf) return;
+    if (out && went_down) s->told++;
+    qemu_set_irq(X86_MACHINE(current_machine)->gsi[22], out);
+}
+static uint64_t pins_read(void *op, hwaddr a, unsigned size)
+{
+    TestPad *s = op;
+    if (s->chip == 1) { if (a == 0x2f8) return s->pin[9] >> 28 & 1 ? 1 << 2 : 0; return s->pin[a / 4]; }
+    if ((a & 0xfff) == 0) return 0x00a00000;
+    if ((a & 0xfff) == 0xc) return 0x700;
+    return s->pin[a / 4];
+}
+static void pins_write(void *op, hwaddr a, uint64_t v, unsigned size)
+{
+    TestPad *s = op;
+    if (s->chip == 1) { if (a == 36) s->pin[9] = (v & ~(1u << 28 | 1u << 16)) | (s->pin[9] & (1u << 28 | 1u << 16) & ~(v & 1u << 28)); else if (a != 0xfc) PERR("gpio: write of %x to %x", (int)v, (int)a); else if (!(v & 1u << 29)) PERR("gpio: no end of interrupt"); }
+    else if (a == 0x2100) s->pin[a / 4] &= ~v;
+    else { if (a != 0x2120 && a != 0x2700 + 15 * 16) PERR("gpio: write of %x to %x", (int)v, (int)a); s->pin[a / 4] = v; }
+    chip(s, false);
+}
+static const MemoryRegionOps pins_ops = { .read = pins_read, .write = pins_write, .endianness = DEVICE_LITTLE_ENDIAN, .valid = { 4, 4 } };
+
 static void line(TestPad *s, bool up)
 {
     if (!s->gsi || up == s->up) return;
     s->up = up;
+    if (s->chip) { chip(s, up); return; }
     qemu_set_irq(X86_MACHINE(current_machine)->gsi[s->gsi], up);
 }
 static void tick(void *op)
@@ -249,11 +290,18 @@ static void pad_realize(PCIDevice *pci, Error **errp)
 {
     TestPad *s = TESTPAD(pci);
     if (s->gsi) { s->tick = timer_new_ms(QEMU_CLOCK_VIRTUAL, tick, s); timer_mod(s->tick, now_ms() + 8); }
+    s->chip = !s->gpio ? 0 : !strcmp(s->gpio, "amd") ? 1 : 2;
+    if (s->chip) {
+        s->gsi = 1; s->pin[9] = 0x00140000; s->pin[(0x2700 + 15 * 16) / 4] = 0x80880102;
+        memory_region_init_io(&s->pins, OBJECT(s), &pins_ops, s, "testpad-gpio", 0x10000);
+        memory_region_add_subregion_overlap(get_system_memory(), 0xfe500000, &s->pins, 1);
+        s->tick = timer_new_ms(QEMU_CLOCK_VIRTUAL, tick, s); timer_mod(s->tick, now_ms() + 8);
+    }
     memory_region_init_io(&s->bar, OBJECT(s), &pad_ops, s, "testpad", 0x1000);
     pci_register_bar(pci, 0, PCI_BASE_ADDRESS_SPACE_MEMORY | PCI_BASE_ADDRESS_MEM_TYPE_64, &s->bar);
 }
 static void pad_reset(DeviceState *d) { TestPad *s = TESTPAD(d); s->resets = s->raw = s->nrx = 0; s->busy = s->awake = s->powered = s->blob = false; s->mode = 0; memset(s->reg, 0, sizeof s->reg); }
-static const Property pad_props[] = { DEFINE_PROP_UINT32("gsi", TestPad, gsi, 0), DEFINE_PROP_UINT32("screen", TestPad, screen, 0), DEFINE_PROP_UINT32("noaddr", TestPad, noaddr, 0), DEFINE_PROP_UINT32("vendor", TestPad, vendor, 0x04f3) };
+static const Property pad_props[] = { DEFINE_PROP_UINT32("gsi", TestPad, gsi, 0), DEFINE_PROP_STRING("gpio", TestPad, gpio), DEFINE_PROP_UINT32("edge", TestPad, edge, 0), DEFINE_PROP_UINT32("deaf", TestPad, deaf, 0), DEFINE_PROP_UINT32("screen", TestPad, screen, 0), DEFINE_PROP_UINT32("noaddr", TestPad, noaddr, 0), DEFINE_PROP_UINT32("vendor", TestPad, vendor, 0x04f3) };
 static void pad_class_init(ObjectClass *klass, const void *data)
 {
     PCIDeviceClass *k = PCI_DEVICE_CLASS(klass);

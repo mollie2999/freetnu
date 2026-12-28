@@ -13,12 +13,12 @@
 //!   mouse and feed /dev/input/event1
 //!
 //! A thread owns the pad: a transfer takes a millisecond, which it spends
-//! asleep. It reads when the pad raises its interrupt, if ACPI gives that as a
-//! number (Interrupt in _CRS). A line of the GPIO controller (GpioInt) is not
-//! driven, and a line that never fires is not trusted: then the input register
-//! is read by the clock, every 8 ms while a finger is down and every 25 ms
-//! otherwise. Precision Touchpad reports carry a scan time, so a report read
-//! twice is recognised and dropped.
+//! asleep. It reads when the pad raises its interrupt, an input of the I/O APIC
+//! or a pin of a GPIO controller (gpio.rs). A line is trusted after it has
+//! brought some reports, and no longer when reports come without it (`Trust`).
+//! Until then the input register is read by the clock, every 5 ms while a finger
+//! is down and every 15 ms otherwise. Precision Touchpad reports carry a scan
+//! time, so a report read twice is recognised and dropped.
 //!
 //! A pad that does not answer is tried again for a minute, on a slower bus
 //! too, and then those that the firmware calls absent.
@@ -30,6 +30,7 @@
 //!
 //! Diagnostics: /proc/driver/touchpad
 use super::aml::{self, buf, int};
+use super::gpio;
 use super::hid::Hid;
 use super::input::{self, MT_SLOTS};
 use super::pci::{self, PciDevice};
@@ -155,12 +156,17 @@ impl Dw {
             if crate::arch::pit::uptime_us() > end { return Err(format!("timeout ({}/{} sent, {}/{} read)", sent, total, got, rd.len())); }
             // all of it is in the controller's hands and will fit there: sleep
             // (it would let go of the bus if it had to wait for more to send)
-            if sent == total && rd.len() <= self.rx_depth && crate::kthread::can_sleep() { pause(1); }
+            if !crate::kthread::can_sleep() { continue; }
+            if sent == total && rd.len() <= self.rx_depth { pause(1); }
+            // a longer one: the others go on meanwhile, but we come back before
+            // the controller has nothing left to send
+            else if sent > wr.len() && self.r(IC_TXFLR) >= 16 { crate::arch::smp::away(150); }
         }
         // wait for the STOP
         while self.r(IC_RAW_INTR_STAT) & (1 << 9) == 0 {
             if self.r(IC_RAW_INTR_STAT) & (1 << 6) != 0 { self.r(IC_CLR_TX_ABRT); return Err(String::from("abort after the data")); }
             if crate::arch::pit::uptime_us() > end { break; }
+            if crate::kthread::can_sleep() { crate::arch::smp::away(5); }
         }
         self.r(IC_CLR_STOP_DET);
         let _ = self.r(IC_STATUS);
@@ -433,19 +439,6 @@ fn i2c_resource(crs: &[u8]) -> Option<(u16, u32, String)> {
     None
 }
 
-/// The interrupt of a _CRS: (number, level, active low).
-fn irq_resource(crs: &[u8]) -> Option<(u32, bool, bool)> {
-    let mut i = 0;
-    while i + 3 <= crs.len() {
-        if crs[i] & 0x80 == 0 { if (crs[i] >> 3) & 0xF == 0xF { break; } i += 1 + (crs[i] & 7) as usize; continue; }
-        if crs[i] == 0x89 && i + 9 <= crs.len() && crs[i + 4] > 0 {
-            return Some((u32::from_le_bytes([crs[i + 5], crs[i + 6], crs[i + 7], crs[i + 8]]), crs[i + 3] & 2 == 0, crs[i + 3] & 4 != 0));
-        }
-        i += 3 + u16::from_le_bytes([crs[i + 1], crs[i + 2]]) as usize;
-    }
-    None
-}
-
 /// Power for an ACPI device: the power resources of its D0, then _PS0.
 fn power_on(path: &str) { super::pcipower::acpi_on(path, false, &mut |s| note(&s)); }
 
@@ -561,11 +554,27 @@ static CHAN: u8 = 0;
 /// The pad's line is up: interrupt number of the held back line, plus one.
 static PENDING: AtomicBool = AtomicBool::new(false);
 static IRQS: AtomicU32 = AtomicU32::new(0);
+
+/// Whether an interrupt can be relied on.
+struct Trust { good: u32, missed: u32, wants: u32 }
+impl Trust {
+    const fn new() -> Trust { Trust { good: 0, missed: 0, wants: 3 } }
+    fn yes(&self) -> bool { self.good >= self.wants }
+    /// After a read: did the line call for it, and was there something new? True:
+    /// it was relied on until now, and is no longer.
+    fn look(&mut self, raised: bool, new: bool) -> bool {
+        if raised { self.missed = 0; if new { self.good = self.good.saturating_add(1); } }
+        else if new && self.yes() { self.missed += 1; }
+        if self.missed < 3 { return false; }
+        *self = Trust { good: 0, missed: 0, wants: (self.wants * 16).min(1000) };
+        true
+    }
+}
 static READS: AtomicU32 = AtomicU32::new(0);
 
 /// The line is up and stays up until the pad was read: hold it back.
-fn interrupt(gsi: usize) {
-    super::irq::gsi_mask(gsi as u32, true);
+fn interrupt(line: usize) {
+    gpio::hold(line as u32, true);
     IRQS.fetch_add(1, Ordering::Relaxed);
     PENDING.store(true, Ordering::Release);
     crate::kthread::kwakeup(&CHAN as *const _ as usize);
@@ -602,9 +611,9 @@ fn works(p: &Pad) { let mut k = KNOWN.lock(); if !k.iter().any(|k| k.0 == p.path
 struct Other { path: String, line: AtomicU32, pending: AtomicBool, irqs: AtomicU32, night: AtomicU8, about: String, counts: Mutex<(u64, u64, String)> }
 static OTHERS: Mutex<Vec<Arc<Other>>> = Mutex::new(Vec::new());
 
-fn other_interrupt(gsi: usize) {
-    super::irq::gsi_mask(gsi as u32, true);
-    if let Some(o) = OTHERS.lock().iter().find(|o| o.line.load(Ordering::Relaxed) == gsi as u32 + 1) {
+fn other_interrupt(line: usize) {
+    gpio::hold(line as u32, true);
+    if let Some(o) = OTHERS.lock().iter().find(|o| o.line.load(Ordering::Relaxed) == line as u32 + 1) {
         o.irqs.fetch_add(1, Ordering::Relaxed);
         o.pending.store(true, Ordering::Release);
         crate::kthread::kwakeup(Arc::as_ptr(o) as usize);
@@ -617,27 +626,29 @@ fn begin(mut p: Pad) {
     OTHERS.lock().push(o.clone());
     if let Some((n, level, low)) = p.irq {
         o.line.store(n + 1, Ordering::Release);
-        if super::irq::establish_gsi(n, level, low, "i2c-hid", super::irq::Handler::Rust(other_interrupt), n as usize).is_none() { o.line.store(0, Ordering::Release); }
+        if !gpio::establish(n, level, low, "i2c-hid", other_interrupt) { o.line.store(0, Ordering::Release); }
     }
     crate::kthread::spawn("i2c-hid", move || {
         let chan = Arc::as_ptr(&o) as usize;
         let (mut nothing, mut last, mut reads) = (0, crate::arch::pit::uptime_ms(), 0u64);
+        let mut trust = Trust::new();
         let mut before: Vec<u8> = Vec::new();
         loop {
             let line = o.line.load(Ordering::Relaxed);
             if o.night.load(Ordering::Acquire) == TO_SLEEP {
-                if line != 0 { super::irq::gsi_mask(line - 1, true); }
+                if line != 0 { gpio::hold(line - 1, true); }
                 sleep_until_morning(&mut p, &o.night, chan);
                 o.pending.store(false, Ordering::Release);
-                if line != 0 { super::irq::gsi_mask(line - 1, false); }
+                if line != 0 { gpio::restore(line - 1); gpio::hold(line - 1, false); }
             }
             let now = crate::arch::pit::uptime_ms();
-            let ms = if p.failing > 2 { 100 << p.failing.min(6) } else if line != 0 && o.irqs.load(Ordering::Relaxed) > 0 { 2000 } else if now - last < 500 { 8 } else { 50 };
+            let ms = if p.failing > 2 { 100 << p.failing.min(6) } else if line != 0 && trust.yes() { if now - last < 500 { 100 } else { 2000 } } else if now - last < 500 { 5 } else { 30 };
             if !o.pending.load(Ordering::Acquire) { crate::kthread::ksleep(chan, ms, false); }
             let raised = o.pending.swap(false, Ordering::AcqRel);
             // (read by the clock, the same report can come more than once)
             let got = p.fetch();
             reads += 1;
+            if trust.look(raised, got.as_ref().is_some_and(|r| *r != before)) { note(&format!("{}: reports come without interrupt {}: reading by the clock", p.path, name(line.wrapping_sub(1)))); }
             if let Some(r) = &got {
                 if raised || *r != before {
                     p.reports += 1;
@@ -648,7 +659,7 @@ fn begin(mut p: Pad) {
             }
             if raised {
                 nothing = if got.is_some() { 0 } else { nothing + 1 };
-                if nothing < 200 { super::irq::gsi_mask(line - 1, false); } else { note(&format!("{}: interrupt {} says nothing: reading by the clock", p.path, line - 1)); o.line.store(0, Ordering::Release); }
+                if nothing < 200 { again(line - 1, got.is_some(), &o.pending); } else { note(&format!("{}: interrupt {} says nothing: reading by the clock", p.path, name(line - 1))); o.line.store(0, Ordering::Release); }
             }
             *o.counts.lock() = (p.reports, reads, p.last_err.clone());
         }
@@ -681,31 +692,34 @@ fn find() -> Option<Pad> {
 /// The life of the thread: wait for the pad, read it, hand on what it says.
 fn serve(mut p: Pad) -> ! {
     let mut line = p.irq.and_then(|(n, level, low)| {
-        let v = super::irq::establish_gsi(n, level, low, "touchpad", super::irq::Handler::Rust(interrupt), n as usize);
-        if v.is_none() { note(&format!("interrupt {} cannot be routed", n)); }
-        v.map(|_| n)
+        let v = gpio::establish(n, level, low, "touchpad", interrupt);
+        if !v { note(&format!("interrupt {} cannot be routed", name(n))); }
+        v.then_some(n)
     });
     if line.is_none() { note("reading by the clock"); }
     ACTIVE.store(true, Ordering::Release);
-    let (mut nothing, mut quiet_since) = (0, crate::arch::pit::uptime_ms());
+    let (mut nothing, mut quiet_since, mut trust) = (0, crate::arch::pit::uptime_ms(), Trust::new());
     loop {
         if NIGHT.load(Ordering::Acquire) == TO_SLEEP { night(&mut p, line); quiet_since = crate::arch::pit::uptime_ms(); }
         let now = crate::arch::pit::uptime_ms();
         if now < TOUCHING_UNTIL.load(Ordering::Relaxed) { quiet_since = now; }
         let ms = if p.failing > 2 { 100 << p.failing.min(6) }
-            else if line.is_some() && IRQS.load(Ordering::Relaxed) > 0 { 2000 }
-            else if now < TOUCHING_UNTIL.load(Ordering::Relaxed) { 8 }
-            else if now - quiet_since > 10_000 { 40 } else { 25 };
+            else if line.is_some() && trust.yes() { if now < TOUCHING_UNTIL.load(Ordering::Relaxed) { 100 } else { 2000 } }
+            else if now < TOUCHING_UNTIL.load(Ordering::Relaxed) { 5 }
+            else if now - quiet_since > 10_000 { 30 } else { 15 };
         if !PENDING.load(Ordering::Acquire) { crate::kthread::ksleep(&CHAN as *const _ as usize, ms, false); }
         let raised = PENDING.swap(false, Ordering::AcqRel);
+        let before = p.reports;
         let got = p.read();
         READS.fetch_add(1, Ordering::Relaxed);
+        if trust.look(raised, if p.mode_ok { p.reports != before } else { got }) { note(&format!("reports come without interrupt {}: reading by the clock", name(line.unwrap_or(0)))); }
+        TRUSTED.store(line.is_some() && trust.yes(), Ordering::Relaxed);
         if raised {
             // a line that is up with nothing to read behind it is somebody else's, or broken
             nothing = if got { 0 } else { nothing + 1 };
             let n = line.unwrap_or(0);
-            if nothing < 200 { super::irq::gsi_mask(n, false); } else {
-                note(&format!("interrupt {} says nothing: reading by the clock", n));
+            if nothing < 200 { again(n, got, &PENDING); } else {
+                note(&format!("interrupt {} says nothing: reading by the clock", name(n)));
                 line = None;
             }
         }
@@ -714,6 +728,15 @@ fn serve(mut p: Pad) -> ! {
         if p.last_err != *LAST_ERR.lock() { *LAST_ERR.lock() = p.last_err.clone(); }
     }
 }
+
+/// Let the line come again. One that only says when it goes down does not say so
+/// while the pad has more to read.
+fn again(line: u32, got: bool, pending: &AtomicBool) {
+    gpio::hold(line, false);
+    if got && gpio::active(line) { pending.store(true, Ordering::Release); }
+}
+fn name(line: u32) -> String { if line & gpio::PIN != 0 { format!("of pin {}", line & 0xFFFF) } else { format!("{}", line) } }
+static TRUSTED: AtomicBool = AtomicBool::new(false);
 
 static COUNTS: Mutex<(u64, u64, u64)> = Mutex::new((0, 0, 0));
 static LAST_ERR: Mutex<String> = Mutex::new(String::new());
@@ -781,7 +804,7 @@ fn setup(path: &str, hid: &str, slow: bool, second: bool) -> Result<Pad, String>
     power_on(path);
     let desc_reg = hid_desc_reg(path).unwrap_or(1);
     let mut pad = Pad { dw, path: String::from(path), hid: String::from(hid), input_reg: 0, cmd_reg: 0, data_reg: 0, max_input: 0, vid: 0, pid: 0,
-        irq: irq_resource(&crs), fields: Vec::new(), ptp: None, mode_ok: false, last_scan: None, last_raw: Vec::new(), pending: Vec::new(), expect: 0,
+        irq: gpio::wire(&crs, true, &mut |s| note(s)), fields: Vec::new(), ptp: None, mode_ok: false, last_scan: None, last_raw: Vec::new(), pending: Vec::new(), expect: 0,
         slot_of: [None; MT_SLOTS], track: [-1; MT_SLOTS], next_track: 1, reports: 0, dups: 0, errors: 0, failing: 0, last_err: String::new(), other: None, buttons: 0 };
     // the first address byte may only wake the device up
     let mut d = Err(String::new());
@@ -1010,7 +1033,7 @@ pub fn report() -> String {
         let (frames, dups, errors) = *COUNTS.lock();
         let last = LAST_ERR.lock();
         let _ = writeln!(s, "{}\nnow: {}, {} interrupts, {} reads, {} frames, {} repeated reads dropped, {} errors{}\n{}", head,
-            if ACTIVE.load(Ordering::Relaxed) { "working" } else { "off" }, IRQS.load(Ordering::Relaxed), READS.load(Ordering::Relaxed), frames, dups, errors,
+            if !ACTIVE.load(Ordering::Relaxed) { "off" } else if TRUSTED.load(Ordering::Relaxed) { "working, by its interrupt" } else { "working, by the clock" }, IRQS.load(Ordering::Relaxed), READS.load(Ordering::Relaxed), frames, dups, errors,
             if last.is_empty() { String::new() } else { format!(" (last: {})", last) }, fields);
     } else if s.is_empty() && OTHERS.lock().is_empty() && super::ps2pad::report().is_empty() {
         s.push_str("no HID-over-I2C device found (the ACPI namespace must be loaded: see /sys/firmware/acpi/aml)\n");
@@ -1047,10 +1070,10 @@ pub fn resume() {
 }
 /// In the thread: the pad sleeps until the machine is back.
 fn night(p: &mut Pad, line: Option<u32>) {
-    if let Some(n) = line { super::irq::gsi_mask(n, true); }
+    if let Some(n) = line { gpio::hold(n, true); }
     sleep_until_morning(p, &NIGHT, &CHAN as *const _ as usize);
     PENDING.store(false, Ordering::Release);
-    if let Some(n) = line { super::irq::gsi_mask(n, false); }
+    if let Some(n) = line { gpio::restore(n); gpio::hold(n, false); }
 }
 fn sleep_until_morning(p: &mut Pad, night: &AtomicU8, chan: usize) {
     let _ = p.command(0x08, 0x01, &[]); // SET_POWER, sleep

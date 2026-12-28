@@ -311,6 +311,9 @@ when they are found.
 Do not convert a root partition in the format of FreeTNU 0.2 to ext3.
 .It Cm nocpufreq
 Leave the frequency of the processor to the firmware.
+.It Cm nogpio
+Do not use the GPIO controllers of AMD's and Intel's chipsets.
+Touchpads whose interrupt goes there are read by the clock.
 .It Cm nodisk
 Do not start the AHCI, NVMe and eMMC drivers.
 .It Cm mmc Ns = Ns Cm hs | slow | off

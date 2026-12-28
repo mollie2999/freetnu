@@ -93,6 +93,9 @@ there: `python3 tests/qemu/ssdt.py ssdt.bin` writes the table. Then
 and `tests/qemu/touchpad.txt`. What a real touchpad would not accept is printed
 as `pad: ERROR`. `ssdt.py ssdt.bin 22` and `gsi=22` connect its interrupt to an
 input of the I/O APIC (without them the kernel has to ask by the clock);
+`ssdt.py ssdt.bin 40 amd` or `40 tgl` (and `edge`) with `gpio=amd` or `gpio=tgl`
+connects it to a pin of a GPIO controller instead, and with `deaf=60` no interrupt
+comes after the first 60; `tests/qemu/padsleep.txt` is for all of these;
 `vendor=0x1234` is another maker's; `noaddr=1300` leaves the controller without
 an address for the first 1300 ms, as the firmware of some laptops does.
 `screen=1` (and `ssdt.py ssdt.bin 40 screen`) puts a touch screen beside it on

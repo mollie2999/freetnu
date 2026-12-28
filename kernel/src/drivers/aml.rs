@@ -380,7 +380,7 @@ pub fn eval_int(path: &str) -> Option<u64> {
     match &*eval(path, Vec::new()).ok()? { Object::Integer(v) => Some(*v), _ => None }
 }
 
-fn id_of(path: &str) -> Option<String> {
+pub fn id_of(path: &str) -> Option<String> {
     match &*eval(path, Vec::new()).ok()? {
         Object::Integer(v) => Some(eisa(*v)),
         Object::String(s) => Some(s.clone()),
