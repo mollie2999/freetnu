@@ -97,9 +97,11 @@ impl Ppd {
         let _ = fs::write(&format!("{}/scaling_governor", POLICY), gov.as_bytes());
         let _ = fs::write(&format!("{}/energy_performance_preference", POLICY), epp.as_bytes());
         let _ = fs::write("/sys/devices/system/cpu/intel_pstate/no_turbo", turbo.as_bytes());
+        let _ = fs::write("/sys/devices/system/cpu/cpufreq/boost", if turbo == "1" { b"0" } else { b"1" }); // (not Intel)
     }
     fn props(&self) -> Vec<(&'static str, Val)> {
-        let drv = if self.cpufreq { "intel_pstate" } else if self.platform { "platform_profile" } else { "placeholder" };
+        let name = fs::read_to_string(&format!("{}/scaling_driver", POLICY)).unwrap_or_default();
+        let drv = if self.cpufreq { match name.trim() { "amd-pstate-epp" => "amd_pstate", "acpi-cpufreq" => "acpi-cpufreq", _ => "intel_pstate" } } else if self.platform { "platform_profile" } else { "placeholder" };
         let profiles: Vec<Val> = self.offered().into_iter().map(|p| {
             let mut v = vec![("Profile", s(p)), ("Driver", s(drv))];
             if self.cpufreq { v.push(("CpuDriver", s(drv))); } else { v.push(("PlatformDriver", s(drv))); }

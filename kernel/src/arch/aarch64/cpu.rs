@@ -206,6 +206,9 @@ pub struct CpuidResult { pub eax: u32, pub ebx: u32, pub ecx: u32, pub edx: u32 
 pub fn place(id: u32) -> (u32, u32, bool) { (id, 0, false) }
 pub fn cpuid(_: u32, _: u32) -> CpuidResult { CpuidResult { eax: 0, ebx: 0, ecx: 0, edx: 0 } }
 pub unsafe fn rdmsr(_: u32) -> u64 { 0 }
+pub fn rdmsr_try(_: u32) -> Option<u64> { None }
+pub fn wrmsr_try(_: u32, _: u64) -> bool { false }
+pub fn msr_fault(_: u64) -> Option<u64> { None }
 pub unsafe fn wrmsr(_: u32, _: u64) {}
 
 static HAS_PAN: AtomicBool = AtomicBool::new(false);

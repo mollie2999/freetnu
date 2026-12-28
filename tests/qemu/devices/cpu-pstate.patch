@@ -1,0 +1,74 @@
+--- a/target/i386/tcg/system/misc_helper.c
++++ b/target/i386/tcg/system/misc_helper.c
+@@ -130,6 +130,38 @@
+     }
+ }
+ 
++
++/* (local, for tests of the frequency driver) */
++static uint64_t ps_msr[64][16]; static int ps_kind(void) { static int k = -1; if (k < 0) { const char *e = getenv("QEMU_PSTATE"); k = !e ? 0 : *e == 'i' ? 1 : *e == 'n' ? 2 : *e == 's' ? 3 : *e == 'a' ? 4 : 5; } return k; }
++static bool ps_get(CPUX86State *env, uint32_t n, uint64_t *v)
++{
++    int c = env_cpu(env)->cpu_index & 63, k = ps_kind(); if (!k) { return false; }
++    if (n == 0xE7 || n == 0xE8) {
++        static struct { int64_t t, w, h; double sum; } l[64]; struct timespec q; clock_gettime(CLOCK_THREAD_CPUTIME_ID, &q);
++        int64_t w = q.tv_sec * 1000000000LL + q.tv_nsec, h = get_clock(), t = cpu_get_tsc(env); if (l[c].h && h > l[c].h) { l[c].sum += (double)(t - l[c].t) * (w - l[c].w) / (h - l[c].h); } l[c].t = t; l[c].w = w; l[c].h = h; *v = l[c].sum; return true;
++    }
++    if (k <= 3) switch (n) {
++        case 0x1AA: *v = 0; return true;
++        case 0x1A0: *v = env->msr_ia32_misc_enable | ps_msr[c][0]; return true;
++        case 0xCE: if (k == 3) { return false; } *v = 8ULL << 40 | 24 << 8; return true;
++        case 0x1AD: *v = 34; return true;
++        case 0x198: *v = k == 2 ? 24 : 24 << 8; return true;
++        case 0x66A: *v = 20 << 16 | 8 << 8; return true; case 0x66B: *v = 64 << 16 | 40 << 8; return true; case 0x66C: *v = 27; return true; case 0x66D: *v = 80; return true; case 0xCD: *v = 0; return true;
++    } else switch (n) {
++        case 0xC0010061: *v = 2 << 4; return true;
++        case 0xC0010064: *v = 1ULL << 63 | 8 << 8 | 0x88; return true; case 0xC0010065: *v = 1ULL << 63 | 8 << 8 | 0x58; return true; case 0xC0010066: *v = 1ULL << 63 | 8 << 8 | 0x37; return true;
++        case 0xC0010015: *v = ps_msr[c][1]; return true;
++        case 0xC00102B0: *v = 200u << 24 | 150 << 16 | 60 << 8 | 20; return true; case 0xC00102B3: *v = ps_msr[c][2]; return true;
++    }
++    return false;
++}
++static bool ps_put(CPUX86State *env, uint32_t n, uint64_t v)
++{
++    int c = env_cpu(env)->cpu_index & 63, k = ps_kind(); if (!k) { return false; }
++    if (n == 0x1A0 && k <= 3) { ps_msr[c][0] = v & 1 << 16; } else if (n == 0xC0010015) { ps_msr[c][1] = v; } else if (n == 0xC00102B3) { ps_msr[c][2] = v; } else if (n != 0x199 && n != 0xC0010062 && n != 0xC00102B1) { return false; }
++    if (getenv("QEMU_PSTATE")[1] == '!' && n == 0x199) { raise_exception_err_ra(env, EXCP0D_GPF, 0, GETPC()); }
++    fprintf(stderr, "pstate: %lld cpu%d %x = %llx\n", (long long)(get_clock() / 1000000), c, n, (unsigned long long)v); return true;
++}
+ void helper_wrmsr(CPUX86State *env)
+ {
+     uint64_t val;
+@@ -140,6 +172,7 @@
+     val = ((uint32_t)env->regs[R_EAX]) |
+         ((uint64_t)((uint32_t)env->regs[R_EDX]) << 32);
+ 
++    if (ps_put(env, env->regs[R_ECX], val)) { return; }
+     switch ((uint32_t)env->regs[R_ECX]) {
+     case MSR_IA32_SYSENTER_CS:
+         env->sysenter_cs = val & 0xffff;
+@@ -338,6 +371,7 @@
+ 
+     cpu_svm_check_intercept_param(env, SVM_EXIT_MSR, 0, GETPC());
+ 
++    if (ps_get(env, env->regs[R_ECX], &val)) { env->regs[R_EAX] = (uint32_t)val; env->regs[R_EDX] = (uint32_t)(val >> 32); return; }
+     switch ((uint32_t)env->regs[R_ECX]) {
+     case MSR_IA32_SYSENTER_CS:
+         val = env->sysenter_cs;
+--- a/target/i386/cpu.c
++++ b/target/i386/cpu.c
+@@ -8609,7 +8609,13 @@
+     }
+ }
+ 
+-void cpu_x86_cpuid(CPUX86State *env, uint32_t index, uint32_t count,
++static void cpuid_real(CPUX86State *env, uint32_t index, uint32_t count, uint32_t *eax, uint32_t *ebx, uint32_t *ecx, uint32_t *edx);
++void cpu_x86_cpuid(CPUX86State *env, uint32_t index, uint32_t count, uint32_t *eax, uint32_t *ebx, uint32_t *ecx, uint32_t *edx)
++{
++    const char *e = getenv("QEMU_PSTATE"); cpuid_real(env, index, count, eax, ebx, ecx, edx); if (!e) { return; }
++    if (index == 1) { *ecx |= *e == 'a' || *e == 'c' ? 0 : 1 << 7; } if (index == 6) { *eax |= 2; *ecx |= 1; } if (index == 0x80000007) { *edx |= *e == 'a' || *e == 'c' ? 1 << 7 | 1 << 9 : 0; } if (index == 0x80000008) { *ebx |= *e == 'c' ? 1 << 27 : 0; }
++}
++static void cpuid_real(CPUX86State *env, uint32_t index, uint32_t count,
+                    uint32_t *eax, uint32_t *ebx,
+                    uint32_t *ecx, uint32_t *edx)
+ {

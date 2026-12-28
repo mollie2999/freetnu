@@ -1,0 +1,19 @@
+# How fast the processors run where they do not choose for themselves (kernel/src/drivers/cpufreq.rs): what is found, the files, up with
+# work and down without, the preferences, turbo off, and again after a suspend. QEMU with devices/cpu-pstate.patch; it prints what is set.
+#   QEMU_PSTATE=intel (-cpu Haswell), nehalem (Nehalem), silver (Nehalem,model=55), amd or cppc (EPYC), i! (Haswell; it refuses all)
+#   QEMU_PSTATE=intel QS_PORT=4690 QEMU=... python3 tools/qemu_script.py build/freetnu.iso tests/qemu/cpufreq.txt --out build/test/cpufreq.log --qemu-args "-smp 2 -cpu Haswell,-hypervisor"
+WAIT login:
+SEND root\n
+WAIT assword
+SEND freetnu\n
+WAIT #
+SEND cd /sys/devices/system/cpu/cpufreq/policy0 && grep . scaling_driver scaling_governor energy_performance_preference cpuinfo_* base_frequency; echo A"ONE" $(cat scaling_governor)\n
+WAIT AONE powersave
+SEND timeout 1 sh -c 'while :; do :; done'; echo power > energy_performance_preference; sleep 1; echo performance > scaling_governor; echo B"ONE" $(cat energy_performance_preference)\n
+WAIT BONE performance
+SEND for f in ../boost /sys/devices/system/cpu/intel_pstate/no_turbo; do case $f in *boost) v=0;; *) v=1;; esac; [ -e $f ] && echo $v > $f; done; [ $(cat scaling_max_freq) = $(cat base_frequency) ] && echo C"ONE"\n
+WAIT CONE
+SEND echo +3 > /sys/class/rtc/rtc0/wakealarm; echo freeze > /sys/power/state; sleep 1; dmesg | grep -iE "cpufreq|panic"; echo D"ONE"\n
+WAIT DONE
+SEND poweroff\n
+SLEEP 2

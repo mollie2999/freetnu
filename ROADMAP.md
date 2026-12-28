@@ -72,7 +72,9 @@
 
 - [x] exFAT volumes read-write (USB sticks, SD cards, external disks)
 - [x] Suspend-to-idle (`/sys/power/state`, logind `Suspend`)
-- [x] Intel HWP frequency scaling with EPP profiles (intel_pstate interface)
+- [x] Intel HWP frequency scaling with EPP profiles (intel_pstate interface);
+  since 0.7.0 also Intel processors before Skylake (SpeedStep) and AMD (CPPC,
+  P-states)
 
 ## Done (0.4.2)
 

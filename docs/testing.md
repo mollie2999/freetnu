@@ -136,6 +136,14 @@ and in QEMU's monitor `qom-set /machine/peripheral/lap charge 6000` empties the
 battery (of 50000), `mains 1` and `state 2` plug it in. What the system sets
 (`limit`, `profile`, `light`) is printed on standard error.
 
+With `ec` after the file name the battery and the mains are behind an embedded
+controller that needs `ecdelay=` microseconds for each byte, as in real laptops;
+`tests/qemu/ec.txt` measures how much of that everybody else feels.
+
+`devices/cpu-pstate.patch` gives QEMU's processors the registers for their
+frequency (`QEMU_PSTATE=intel`, `nehalem`, `silver`, `amd`, `cppc`) and prints
+what is written there: `tests/qemu/cpufreq.txt`.
+
 Intel's newer graphics (the `xe` driver) have `dev-testxe.c`, a card with the
 parts that a driver without a display talks to: two GTs, page tables, the GuC
 with its mailbox and command buffers, interrupts, and engines that run copies,

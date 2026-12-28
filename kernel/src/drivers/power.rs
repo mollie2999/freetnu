@@ -6,8 +6,9 @@
 //!   an energy/performance preference (EPP). Profiles: `performance`
 //!   (EPP 0), `balance_performance` (default, 0x80), `balance_power` (0xC0),
 //!   `power` (0xFF, maximum capped at the guaranteed level).
-//! * Elsewhere (older Intel CPUs without HWP, AMD, virtual machines): no
-//!   cpufreq directory; the firmware's default P-state control stays.
+//! * Older Intel processors and AMD: cpufreq.rs, with the same files.
+//! * Virtual machines, and processors that are not known: no cpufreq
+//!   directory; the firmware's P-state control stays.
 //! Every CPU applies a change at its next timer tick.
 //!
 //! Files: /sys/devices/system/cpu/cpufreq/policy0/{scaling_driver,
@@ -15,7 +16,8 @@
 //! energy_performance_preference, energy_performance_available_preferences,
 //! cpuinfo_min_freq, cpuinfo_max_freq, scaling_min_freq, scaling_max_freq,
 //! scaling_cur_freq, base_frequency, affected_cpus, related_cpus},
-//! /sys/devices/system/cpu/intel_pstate/{status, no_turbo}.
+//! /sys/devices/system/cpu/intel_pstate/{status, no_turbo} (Intel),
+//! /sys/devices/system/cpu/cpufreq/boost (the others).
 //!
 //! Suspend: `echo mem > /sys/power/state` does what /sys/power/mem_sleep
 //! says (`deep`: to RAM, S3; `s2idle`), `freeze` is always s2idle. The work
@@ -24,6 +26,7 @@
 //! state, the boot processor looks every 200 ms for a key, the power button,
 //! the lid or the clock's alarm (/sys/class/rtc/rtc0/wakealarm).
 use crate::fs::vfs::{self, Device, Kind};
+use super::cpufreq;
 use alloc::format;
 use alloc::string::String;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering::Relaxed};
@@ -49,14 +52,15 @@ const A_BASE: u16 = 1020;
 const A_CPUS: u16 = 1021;
 const A_STATUS: u16 = 1030;
 const A_NOTURBO: u16 = 1031;
+const A_BOOST: u16 = 1032;
 
 #[derive(Clone, Copy, PartialEq)]
-enum Kind2 { None, Hwp, Eist }
+enum Kind2 { None, Hwp, Own(cpufreq::Way) }
 
-static MODE: AtomicU8 = AtomicU8::new(0); // 0 none, 1 HWP, 2 EIST
+static MODE: spin::Once<Kind2> = spin::Once::new();
 static HAS_EPP: AtomicBool = AtomicBool::new(false);
 static HAS_APERF: AtomicBool = AtomicBool::new(false);
-/// performance levels (HWP) or ratios (EIST): lowest, guaranteed/base, highest
+/// performance levels (HWP, CPPC), ratios or steps (cpufreq.rs): lowest, guaranteed/base, highest
 static LOWEST: AtomicU32 = AtomicU32::new(0);
 static BASE: AtomicU32 = AtomicU32::new(0);
 static HIGHEST: AtomicU32 = AtomicU32::new(0);
@@ -69,7 +73,9 @@ static APPLIED: [AtomicU32; crate::arch::smp::MAX_CPUS] = [const { AtomicU32::ne
 /// APERF/MPERF of the last scaling_cur_freq read, per CPU
 static LAST_AM: [(AtomicU64, AtomicU64); crate::arch::smp::MAX_CPUS] = [const { (AtomicU64::new(0), AtomicU64::new(0)) }; crate::arch::smp::MAX_CPUS];
 
-fn mode() -> Kind2 { match MODE.load(Relaxed) { 1 => Kind2::Hwp, 2 => Kind2::Eist, _ => Kind2::None } }
+fn mode() -> Kind2 { MODE.get().copied().unwrap_or(Kind2::None) }
+/// Are there counters of the work done (APERF, MPERF)?
+pub fn counts() -> bool { HAS_APERF.load(Relaxed) }
 
 const EPPS: [(&str, u8); 4] = [("performance", 0), ("balance_performance", 0x80), ("balance_power", 0xC0), ("power", 0xFF)];
 
@@ -77,23 +83,31 @@ const EPPS: [(&str, u8); 4] = [("performance", 0), ("balance_performance", 0x80)
 pub fn init() {
     use crate::arch::cpu::{cpuid, rdmsr};
     let mut vb = [0u8; 12];
-    let intel = crate::arch::cpu::vendor(&mut vb) == "GenuineIntel";
+    let maker = crate::arch::cpu::vendor(&mut vb);
+    let (intel, amd) = (maker == "GenuineIntel", maker == "AuthenticAMD" || maker == "HygonGenuine");
     let leaf6 = if cpuid(0, 0).eax >= 6 { cpuid(6, 0).eax } else { 0 };
     HAS_APERF.store(cpuid(0, 0).eax >= 6 && cpuid(6, 0).ecx & 1 != 0, Relaxed);
-    if crate::cmdline_arg("nocpufreq").is_some() || !intel {
-        crate::klog!("cpufreq: {}", if intel { "off (nocpufreq)" } else { "no supported frequency control (not Intel)" });
-    } else if leaf6 & (1 << 7) != 0 {
+    if crate::cmdline_arg("nocpufreq").is_some() {
+        crate::klog!("cpufreq: off (nocpufreq)");
+    } else if intel && leaf6 & (1 << 7) != 0 {
         unsafe { crate::arch::cpu::wrmsr(0x770, 1); } // IA32_PM_ENABLE: hand control to HWP
         let cap = unsafe { rdmsr(0x771) };
         HIGHEST.store((cap & 0xff) as u32, Relaxed);
         BASE.store(((cap >> 8) & 0xff) as u32, Relaxed);
         LOWEST.store(((cap >> 24) & 0xff) as u32, Relaxed);
         HAS_EPP.store(leaf6 & (1 << 10) != 0, Relaxed);
-        MODE.store(1, Relaxed);
+        MODE.call_once(|| Kind2::Hwp);
         crate::klog!("cpufreq: Intel HWP (Speed Shift), {}-{} MHz (base {} MHz){}", LOWEST.load(Relaxed) * 100, HIGHEST.load(Relaxed) * 100,
             BASE.load(Relaxed) * 100, if HAS_EPP.load(Relaxed) { ", energy/performance preference" } else { "" });
     } else {
-        crate::klog!("cpufreq: no Intel HWP on this CPU: frequency left to the firmware");
+        match cpufreq::find(intel, amd) {
+            Ok(f) => {
+                LOWEST.store(f.low, Relaxed); BASE.store(f.base, Relaxed); HIGHEST.store(f.high, Relaxed);
+                MODE.call_once(|| Kind2::Own(f.way));
+                crate::klog!("cpufreq: {}, {}-{} MHz (base {} MHz)", f.text, khz(f.low) / 1000, khz(f.high) / 1000, khz(f.base) / 1000);
+            }
+            Err(e) => crate::klog!("cpufreq: {}", e),
+        }
     }
     publish();
     cpu_tick();
@@ -105,7 +119,12 @@ pub fn cpu_tick() {
     if m == Kind2::None { return; }
     let id = crate::arch::smp::id();
     let e = EPOCH.load(Relaxed);
-    if APPLIED[id].swap(e, Relaxed) == e { return; }
+    let new = APPLIED[id].swap(e, Relaxed) != e;
+    if let Kind2::Own(way) = m {
+        cpufreq::tick(way, new, EPP.load(Relaxed), !NO_TURBO.load(Relaxed), (LOWEST.load(Relaxed), BASE.load(Relaxed), HIGHEST.load(Relaxed)));
+        return;
+    }
+    if !new { return; }
     let (lo, base, hi) = (LOWEST.load(Relaxed) as u64, BASE.load(Relaxed) as u64, HIGHEST.load(Relaxed) as u64);
     let epp = EPP.load(Relaxed) as u64;
     let top = if NO_TURBO.load(Relaxed) || epp == 0xFF { base } else { hi };
@@ -118,11 +137,7 @@ pub fn cpu_tick() {
                 if HAS_EPP.load(Relaxed) { req |= epp << 24; }
                 crate::arch::cpu::wrmsr(0x774, req);
             }
-            Kind2::Eist => {
-                let ratio = if epp >= 0xC0 { lo } else { top };
-                crate::arch::cpu::wrmsr(0x199, ratio << 8);
-            }
-            Kind2::None => {}
+            _ => {}
         }
     }
 }
@@ -152,10 +167,12 @@ fn publish() {
         ("affected_cpus", A_CPUS, 0o444), ("related_cpus", A_CPUS, 0o444)] {
         file(&format!("{}/{}", d, n), id, m);
     }
-    if mode() == Kind2::Hwp && HAS_EPP.load(Relaxed) {
+    if mode() != Kind2::Hwp || HAS_EPP.load(Relaxed) {
         file(&format!("{}/energy_performance_preference", d), A_EPP, 0o644);
         file(&format!("{}/energy_performance_available_preferences", d), A_EPPS, 0o444);
     }
+    let mut vb = [0u8; 12];
+    if crate::arch::cpu::vendor(&mut vb) != "GenuineIntel" { file("/sys/devices/system/cpu/cpufreq/boost", A_BOOST, 0o644); return; }
     let p = "/sys/devices/system/cpu/intel_pstate";
     let _ = vfs::mkdir_p(p, 0o755, 0, 0);
     file(&format!("{}/status", p), A_STATUS, 0o444);
@@ -172,7 +189,7 @@ pub fn publish_cpus(n: usize) {
     }
 }
 
-fn khz(level: u32) -> u64 { level as u64 * 100_000 }
+fn khz(level: u32) -> u64 { match mode() { Kind2::Own(w) => cpufreq::khz(w, level), _ => level as u64 * 100_000 } }
 
 /// Current frequency of the calling CPU from APERF/MPERF since the last read.
 fn cur_khz() -> u64 {
@@ -198,14 +215,14 @@ pub fn attr_read(id: u16) -> String {
         A_ALARM => match super::rtc::alarm() { a if a > super::rtc::unix_time() => format!("{}\n", a), _ => String::new() },
         A_EPOCH => format!("{}\n", super::rtc::unix_time()),
         A_RTCNAME => String::from("rtc_cmos rtc_cmos\n"),
-        A_DRIVER => String::from(if mode() == Kind2::Hwp { "intel_pstate\n" } else { "acpi-cpufreq\n" }),
-        A_GOV => String::from(if epp >= 0xC0 || (mode() == Kind2::Hwp && epp != 0) { "powersave\n" } else { "performance\n" }),
+        A_DRIVER => String::from(match mode() { Kind2::Hwp => "intel_pstate\n", Kind2::Own(cpufreq::Way::Cppc) => "amd-pstate-epp\n", Kind2::Own(cpufreq::Way::Steps) => "acpi-cpufreq\n", _ => "intel_cpufreq\n" }),
+        A_GOV => String::from(if epp != 0 { "powersave\n" } else { "performance\n" }),
         A_GOVS => String::from("performance powersave\n"),
         A_EPP => format!("{}\n", EPPS.iter().find(|e| e.1 == epp).map(|e| e.0).unwrap_or("default")),
         A_EPPS => String::from("default performance balance_performance balance_power power\n"),
         A_MIN => format!("{}\n", khz(lo)),
         A_MAX => format!("{}\n", khz(hi)),
-        A_SMIN => format!("{}\n", khz(if mode() == Kind2::Hwp && epp == 0 { base } else { lo })),
+        A_SMIN => format!("{}\n", khz(if epp == 0 { base } else { lo })),
         A_SMAX => format!("{}\n", khz(top)),
         A_CUR => format!("{}\n", cur_khz()),
         A_BASE => format!("{}\n", khz(base)),
@@ -218,6 +235,7 @@ pub fn attr_read(id: u16) -> String {
         }
         A_STATUS => String::from(if mode() == Kind2::Hwp { "active\n" } else { "passive\n" }),
         A_NOTURBO => format!("{}\n", NO_TURBO.load(Relaxed) as u8),
+        A_BOOST => format!("{}\n", !NO_TURBO.load(Relaxed) as u8),
         _ => String::new(),
     }
 }
@@ -248,8 +266,8 @@ pub fn attr_write(id: u16, data: &[u8]) -> i64 {
         A_GOV => {
             match v {
                 "performance" => EPP.store(0, Relaxed),
-                // HWP: powersave = the CPU's own balanced choice, as intel_pstate
-                "powersave" => EPP.store(if mode() == Kind2::Hwp { 0x80 } else { 0xFF }, Relaxed),
+                // the balanced choice, as intel_pstate
+                "powersave" => EPP.store(0x80, Relaxed),
                 _ => return -22,
             }
             EPOCH.fetch_add(1, Relaxed);
@@ -263,8 +281,8 @@ pub fn attr_write(id: u16, data: &[u8]) -> i64 {
             cpu_tick();
             data.len() as i64
         }
-        A_NOTURBO => {
-            NO_TURBO.store(v == "1", Relaxed);
+        A_NOTURBO | A_BOOST => {
+            NO_TURBO.store((v == "1") == (id == A_NOTURBO), Relaxed);
             EPOCH.fetch_add(1, Relaxed);
             cpu_tick();
             data.len() as i64
@@ -402,7 +420,7 @@ fn choose(of: &[Rest], usual: u32, most: i32) -> Option<u32> { of.iter().rev().f
 /// (Only real processors have these states: at least the choice is looked at.)
 pub fn self_test() -> bool {
     let c = |usual, most| choose(&RESTS, usual, most);
-    c(100, i32::MAX).is_none() && c(1_000, i32::MAX) == Some(0x20) && c(9_000, i32::MAX) == Some(0x40) && c(90_000, i32::MAX) == Some(0x60)
+    cpufreq::self_test() && c(100, i32::MAX).is_none() && c(1_000, i32::MAX) == Some(0x20) && c(9_000, i32::MAX) == Some(0x40) && c(90_000, i32::MAX) == Some(0x60)
         && c(90_000, 150) == Some(0x20) && c(90_000, 300) == Some(0x40) && c(90_000, 20).is_none() && c(90_000, 0).is_none()
 }
 

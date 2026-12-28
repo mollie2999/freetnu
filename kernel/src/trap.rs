@@ -98,6 +98,9 @@ pub fn dispatch(frame: *mut TrapFrame) -> *mut TrapFrame {
                     let tgid = procs.get(&pid).map(|p| p.tgid).unwrap_or(pid);
                     proc::exit_group_locked(&mut procs, tgid, sig as i32 | 0x80);
                 }
+            } else if let (13, Some(to)) = (v, cpu::msr_fault(tf.rip)) {
+                // it was asked whether the processor has this register
+                tf.rip = to;
             } else if crate::drivers::efi::inside() && (v != 14 || cpu::read_cr2() < crate::mm::paging::USER_TOP) {
                 // code of the firmware, on a page table of its own
                 if v != 14 || !crate::drivers::efi::fault(cpu::read_cr2(), tf.error & 2 != 0) { kernel_fault(tf); }

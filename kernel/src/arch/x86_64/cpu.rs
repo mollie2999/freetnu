@@ -18,6 +18,20 @@ use core::arch::asm;
     asm!("wrmsr", in("ecx") msr, in("eax") v as u32, in("edx") (v >> 32) as u32, options(nomem, nostack));
 }
 
+// The same for a register that this processor may not have: the exception is
+// noticed (trap.rs asks `msr_fault`), and the answer is that it failed.
+core::arch::global_asm!(".pushsection .text.msr_try, \"ax\"",
+    ".global msr_try_read, msr_try_write, msr_try_read_at, msr_try_write_at, msr_try_no",
+    "msr_try_read:", "mov ecx, edi", "msr_try_read_at: rdmsr", "shl rdx, 32", "or rax, rdx", "mov edx, 1", "ret",
+    "msr_try_write:", "mov ecx, edi", "mov rax, rsi", "mov rdx, rsi", "shr rdx, 32", "msr_try_write_at: wrmsr", "mov edx, 1", "ret",
+    "msr_try_no: xor eax, eax", "xor edx, edx", "ret", ".popsection");
+#[repr(C)] struct Got(u64, u64);
+extern "C" { fn msr_try_read(msr: u32) -> Got; fn msr_try_write(msr: u32, v: u64) -> Got; fn msr_try_read_at(); fn msr_try_write_at(); fn msr_try_no(); }
+pub fn rdmsr_try(msr: u32) -> Option<u64> { let g = unsafe { msr_try_read(msr) }; (g.1 != 0).then_some(g.0) }
+pub fn wrmsr_try(msr: u32, v: u64) -> bool { unsafe { msr_try_write(msr, v) }.1 != 0 }
+/// Where to go on after a general protection fault at `rip`, if it was one of these.
+pub fn msr_fault(rip: u64) -> Option<u64> { (rip == msr_try_read_at as *const () as u64 || rip == msr_try_write_at as *const () as u64).then_some(msr_try_no as *const () as u64) }
+
 #[inline] pub fn read_cr3() -> u64 { let v: u64; unsafe { asm!("mov {}, cr3", out(reg) v, options(nomem, nostack)); } v }
 #[inline] pub unsafe fn write_cr3(v: u64) { asm!("mov cr3, {}", in(reg) v, options(nostack)); }
 #[inline] pub fn read_cr2() -> u64 { let v: u64; unsafe { asm!("mov {}, cr2", out(reg) v, options(nomem, nostack)); } v }
