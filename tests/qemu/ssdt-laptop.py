@@ -3,8 +3,10 @@
 mains, lid and the WMI switches of an ASUS (charge limit, power profile,
 keyboard light), over the ports of devices/dev-testlaptop.c. For QEMU's
 -acpitable sig=SSDT,rev=2,data=FILE -device testlaptop,id=lap.
-usage: ssdt-laptop.py FILE [odd]    (odd: a battery whose names are bytes with
-a zero, a control character and a letter of no alphabet inside, as some have)"""
+usage: ssdt-laptop.py FILE [odd] [ec]
+odd: a battery whose names are bytes with a zero, a control character and a letter
+of no alphabet inside, as some have; ec: battery and mains are behind an embedded
+controller (-device testlaptop,id=lap,ecdelay=300), which says when they change"""
 import struct, sys
 
 def pkg(b):
@@ -36,7 +38,13 @@ ARG = [bytes([0x68 + i]) for i in range(7)]
 def field(n):       # a 32-bit unit of a field: its name, its size in bits as a package length
     return n + bytes([0x40 | 32 & 15, 32 >> 4])
 regs = [b"XSTA", b"XRAT", b"XCHG", b"XVOL", b"XMNS", b"XLIM", b"XPRO", b"XLGT"]
-ports = b"\x5b\x80" + b"XPRT" + b"\x01" + b"\x0b\xc0\x05" + b"\x0a\x20" + b"\x5b\x81" + pkg(b"XPRT" + b"\x03" + b"".join(map(field, regs)))
+EC = "ec" in sys.argv[2:]
+part = lambda r: b"".join(map(field, r))
+ports = b"\x5b\x80" + b"XPRT" + b"\x01" + b"\x0b\xc0\x05" + b"\x0a\x20"
+if EC:      # (the first five at the port are there under other names)
+    ports += b"\x5b\x81" + pkg(b"XPRT" + b"\x03" + part([b"YSTA", b"YRAT", b"YCHG", b"YVOL", b"YMNS"] + regs[5:]))
+    ports += b"\x5b\x80" + b"XECR" + b"\x03" + b"\x00" + b"\x0a\xff" + b"\x5b\x81" + pkg(b"XECR" + b"\x01" + part(regs[:5]))
+else: ports += b"\x5b\x81" + pkg(b"XPRT" + b"\x03" + part(regs))
 
 FULL = 50000
 ODD = "odd" in sys.argv[2:]
@@ -58,4 +66,7 @@ wmi = device(b"ATKD", name(b"_HID", eisa("PNP0C14")) + name(b"_UID", text("ATK")
         when(b"IIA0", num(0x00120057), store(b"IIA1", b"XLIM") + ret(num(1))) + when(b"IIA0", num(0x00120075), store(b"IIA1", b"XPRO") + ret(num(1)))
         + when(b"IIA0", num(0x00050021), store(either(both(b"XLGT", num(0x100)), both(b"IIA1", num(0x7F))), b"XLGT") + ret(num(1))) + ret(num(0)))
     + ret(num(0))))
-open(sys.argv[1], "wb").write(b"\x10" + pkg(b"\\_SB_" + ports + battery + mains + lid + wmi))
+io = lambda p: b"\x47\x01" + struct.pack("<HH", p, p) + b"\x01\x01"
+controller = device(b"EC0_", name(b"_HID", eisa("PNP0C09")) + name(b"_CRS", data(io(0x62) + io(0x66) + b"\x79\0"))
+    + method(b"_Q10", 0, b"\x86" + b"BAT0" + num(0x80) + b"\x86" + b"AC0_" + num(0x80))) if EC else b""
+open(sys.argv[1], "wb").write(b"\x10" + pkg(b"\\_SB_" + ports + battery + mains + lid + wmi + controller))

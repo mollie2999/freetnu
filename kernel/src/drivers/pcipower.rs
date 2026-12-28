@@ -32,7 +32,9 @@ fn wr(a: At, r: u8, v: u32) { pci::write32(a.0, a.1, a.2, r, v) }
 /// A driver asks, on behalf of a program: the others go on meanwhile. (Not
 /// while the machine goes to sleep or starts: there nobody else may run.)
 static GENTLE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0); // the task
-pub fn gentle() -> bool { let g = GENTLE.load(core::sync::atomic::Ordering::Relaxed); g != 0 && g == crate::proc::current_pid() && crate::kthread::can_sleep() }
+/// The thread `laptop`: it has all the time the embedded controller wants.
+pub static PATIENT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+pub fn gentle() -> bool { let p = crate::proc::current_pid(); p != 0 && (GENTLE.load(Relaxed) == p || PATIENT.load(Relaxed) == p) && crate::kthread::can_sleep() }
 fn pause(ms: u64) {
     if gentle() { crate::kthread::ksleep(&GENTLE as *const _ as usize, ms + 1, false); } else { super::net::spin_ms(ms) }
 }

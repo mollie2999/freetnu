@@ -56,12 +56,26 @@ pub mod host {
     fn virt(a: u64, n: usize) -> *mut u8 { crate::mm::paging::map_phys(a, n as u64, true); crate::mm::phys_to_virt(a) }
     fn good(a: u64, n: usize) -> bool { a >= 0x400 && a.checked_add(n as u64).is_some_and(|e| e < 1 << 46) }
     pub fn now_us() -> u64 { crate::arch::pit::uptime_us() }
-    pub fn stall(us: u64) { let end = now_us() + us; while now_us() < end { core::hint::spin_loop(); } }
+    /// The clock without the time that methods slept: nobody waited for them then.
+    pub fn worked_us() -> u64 { now_us().wrapping_sub(SLEPT.load(core::sync::atomic::Ordering::Relaxed)) }
+    static SLEPT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    #[cfg(target_os = "none")]
+    pub fn rest(ms: u64) {
+        let t = now_us();
+        crate::kthread::ksleep(&super::STATE as *const _ as usize, ms, false);
+        SLEPT.fetch_add(now_us() - t, core::sync::atomic::Ordering::Relaxed);
+    }
+    pub fn stall(us: u64) {
+        // (where a thread asks, only its processor waits: the interpreter is all it holds, and nobody spins for that)
+        #[cfg(target_os = "none")]
+        if us >= 5 && crate::drivers::pcipower::gentle() { crate::arch::smp::away(us); return; }
+        let end = now_us() + us; while now_us() < end { core::hint::spin_loop(); }
+    }
     /// Sleep(ms): for a driver that switches its device on, the others run
     /// meanwhile (see `eval`: nobody else gets at the interpreter then).
     pub fn sleep(ms: u64) {
         #[cfg(target_os = "none")]
-        if crate::drivers::pcipower::gentle() { crate::kthread::ksleep(&super::STATE as *const _ as usize, ms + 1, false); return; }
+        if crate::drivers::pcipower::gentle() { rest(ms + 1); return; }
         stall(ms * 1000)
     }
     pub fn mem_read(a: u64, n: usize) -> u64 {
@@ -144,6 +158,16 @@ pub fn loaded() -> bool { LOADED.load(Ordering::Relaxed) }
 /// A method sleeps: the interpreter is taken, for a moment.
 pub fn busy() -> bool { INTERP.is_locked() }
 const BUSY: &str = "the firmware's code is busy";
+/// The laptop's thread sleeps in the interpreter while it waits for the embedded controller: whoever can sleep
+/// too waits until it is through, instead of hearing that there is no such thing. (So nobody comes here with
+/// anything locked.)
+fn turn() {
+    #[cfg(target_os = "none")]
+    for _ in 0..1000 {
+        if !busy() || !crate::kthread::can_sleep() { return; }
+        crate::kthread::ksleep(&STATE as *const _ as usize, 2, false);
+    }
+}
 
 // ------------------------------------------------------------------ Embedded Controller
 
@@ -162,10 +186,16 @@ impl Ec {
     }
     fn status(&self) -> u8 { unsafe { crate::arch::cpu::inb(self.cmd) } }
     fn wait(&self, mask: u8, set: bool) -> bool {
-        let end = crate::arch::pit::uptime_us() + 20_000;
+        let from = crate::arch::pit::uptime_us();
         loop {
             if (self.status() & mask != 0) == set { return true; }
-            if crate::arch::pit::uptime_us() > end { return false; }
+            let t = crate::arch::pit::uptime_us() - from;
+            if t > 20_000 { return false; }
+            // (most answer within a moment; for the others the machine does not stand still)
+            #[cfg(target_os = "none")]
+            if t > 50 && crate::drivers::pcipower::gentle() { host::rest(1); continue; }
+            #[cfg(target_os = "none")]
+            if crate::drivers::pcipower::gentle() { crate::arch::smp::away(5); continue; }
             core::hint::spin_loop();
         }
     }
@@ -307,12 +337,8 @@ static SLOW: Mutex<Vec<(String, u8)>> = Mutex::new(Vec::new());
 /// Evaluate a path (a method is called with `args`).
 pub fn eval(path: &str, args: Vec<WrappedObject>) -> Result<WrappedObject, String> {
     if SLOW.lock().iter().any(|(p, n)| *n >= 2 && p == path) { return Err(String::from("took too long before: not tried again")); }
-    let mut g = loop {
-        if let Some(g) = INTERP.try_lock() { break g; }
-        #[cfg(target_os = "none")]
-        if crate::drivers::pcipower::gentle() { crate::kthread::ksleep(&STATE as *const _ as usize, 2, false); continue; }
-        return Err(String::from(BUSY));
-    };
+    turn();
+    let Some(mut g) = INTERP.try_lock() else { return Err(String::from(BUSY)) };
     let i = g.as_mut().ok_or("the AML namespace is not loaded")?;
     let args = args.iter().map(|a| Vm::import(a)).collect();
     let Some(r) = crate::guard::run("ACPI", || on_stack(|| i.eval(path, args))) else {
@@ -328,12 +354,11 @@ pub fn eval(path: &str, args: Vec<WrappedObject>) -> Result<WrappedObject, Strin
 }
 
 /// Does the path exist in the namespace?
-pub fn exists(path: &str) -> bool { INTERP.try_lock().is_some_and(|g| g.as_ref().is_some_and(|i| i.lookup(path).is_some())) }
+pub fn exists(path: &str) -> bool { turn(); INTERP.try_lock().is_some_and(|g| g.as_ref().is_some_and(|i| i.lookup(path).is_some())) }
 
 /// Evaluate if present: Ok(None) when the object does not exist.
 pub fn eval_opt(path: &str, args: Vec<WrappedObject>) -> Result<Option<WrappedObject>, String> {
-    #[cfg(target_os = "none")]
-    while busy() && crate::drivers::pcipower::gentle() { crate::kthread::ksleep(&STATE as *const _ as usize, 2, false); }
+    turn();
     if busy() { return Err(String::from(BUSY)); }
     if !exists(path) { return Ok(None); }
     eval(path, args).map(Some)
@@ -364,7 +389,7 @@ fn id_of(path: &str) -> Option<String> {
 }
 
 /// The paths of all devices, without asking them anything.
-pub fn device_paths() -> Vec<String> { INTERP.try_lock().as_ref().and_then(|g| g.as_ref()).map(|i| i.devices().into_iter().map(|d| i.path(d)).collect()).unwrap_or_default() }
+pub fn device_paths() -> Vec<String> { turn(); INTERP.try_lock().as_ref().and_then(|g| g.as_ref()).map(|i| i.devices().into_iter().map(|d| i.path(d)).collect()).unwrap_or_default() }
 
 /// A PCI host bridge: PNP0A03 (PCI) or PNP0A08 (PCI Express)?
 pub fn is_pci_root(path: &str) -> bool {

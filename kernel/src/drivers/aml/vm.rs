@@ -541,7 +541,7 @@ impl Vm {
         self.low = self.low.min(&raw const here as usize);
         self.depth += 1;
         if self.depth > NEST { return no("too deeply nested"); }
-        if host::now_us() > self.until { return Err(E::Time); }
+        if host::worked_us() > self.until { return Err(E::Time); }
         Ok(())
     }
     /// Evaluate a term and get its value (no reference).
@@ -650,7 +650,7 @@ impl Vm {
                 *pc = end;
                 if self.dry { return Ok(Flow::Next); }
                 loop {
-                    if host::now_us() > self.until { return Err(E::Time); }
+                    if host::worked_us() > self.until { return Err(E::Time); }
                     let mut p = test;
                     if self.number(f, &mut p)? == 0 { return Ok(Flow::Next); }
                     match self.block(f, p, end)? { Flow::Break => return Ok(Flow::Next), r @ Flow::Return(_) => return Ok(r), _ => {} }
@@ -1139,7 +1139,7 @@ impl Vm {
 
     // ------------------------------------------------------------ from outside
 
-    fn begin(&mut self) { self.until = host::now_us() + LIMIT_US; self.depth = 0; self.calls = 0; self.dry = false; }
+    fn begin(&mut self) { self.until = host::worked_us() + LIMIT_US; self.depth = 0; self.calls = 0; self.dry = false; }
     fn finish(&mut self) { let g = core::mem::take(&mut self.gone); self.free.extend(g); }
 
     /// Load a table's code (without its header).

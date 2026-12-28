@@ -1,6 +1,5 @@
 //! Small jobs that have to wait for a moment when nothing is locked: files for
-//! a device that has come, the end of a mount, what the embedded controller of
-//! a laptop has to say. Whoever has one says so with `ask`, also with locks
+//! a device that has come, the end of a mount. Whoever has one says so with `ask`, also with locks
 //! held. The next system call sees it in one word; it does the short jobs
 //! itself, and leaves to the thread `services` those that take their time, so
 //! that they do not fall on a program that only wanted to know its number. A
@@ -18,14 +17,12 @@ pub const FIRMWARE: u32 = 4;
 pub const DEVICES: u32 = 8;
 /// Threads whose memory was not all there when they ended (proc::settle_ends).
 pub const ENDS: u32 = 16;
-/// Embedded controller, lid, notifications of the firmware (drivers::laptop).
-const LAPTOP: u32 = 32;
 /// Work of the file systems that can wait (diskroot::tend).
 const TEND: u32 = 64;
 /// Caches shrink, for a task that has no time for it (diskroot::relieve).
 const ROOM: u32 = 128;
 /// always for the thread
-const SLOW: u32 = ENDS | LAPTOP | TEND;
+const SLOW: u32 = ENDS | TEND;
 
 /// for the next system call, and for the thread
 static WORK: AtomicU32 = AtomicU32::new(0);
@@ -62,7 +59,9 @@ pub fn tick() {
     let now = crate::arch::pit::uptime_ms();
     if now < NEXT.load(Relaxed) { return; }
     NEXT.store(now + 16, Relaxed);
-    ask(DEVICES | if crate::drivers::laptop::due(now) { LAPTOP } else { 0 } | if crate::fs::ext2::TEND.load(Relaxed) { TEND } else { 0 });
+    ask(DEVICES | if crate::fs::ext2::TEND.load(Relaxed) { TEND } else { 0 });
+    // (the embedded controller of a laptop, the lid, what the firmware has to say)
+    if crate::drivers::laptop::due(now) { crate::drivers::laptop::look(); }
 }
 
 #[cold]
@@ -75,7 +74,6 @@ fn jobs(w: u32) {
         crate::drivers::uvc::service();
         crate::drivers::uaudio::service();
     }
-    if w & LAPTOP != 0 { crate::drivers::laptop::poll(); }
     if w & FIRMWARE != 0 { crate::drivers::firmware::service(); }
     if w & VOLUMES != 0 { crate::fs::mount::service(); }
     if w & ENDS != 0 { crate::proc::settle_ends(); }

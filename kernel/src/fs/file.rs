@@ -457,11 +457,14 @@ fn read_file(f: &FileRef, buf: &mut [u8]) -> Io {
                         }
                     }
                     Device::Attr(id) => {
+                        // (nothing stays locked: a driver may have to wait for its device)
                         drop(g);
+                        drop(of);
                         let t = crate::drivers::attr_read(id);
                         let n = buf.len().min(t.len().saturating_sub(off));
                         if n > 0 { buf[..n].copy_from_slice(&t.as_bytes()[off..off + n]); }
-                        (Io::Done(n as i64), n)
+                        f.lock().offset += n as u64;
+                        return Io::Done(n as i64);
                     }
                     Device::Blk(b) => {
                         drop(g);
@@ -663,7 +666,7 @@ fn write_file(f: &FileRef, data: &[u8]) -> Io {
                 Kind::Dev(Device::Full) => (Io::Done(-28), None),
                 // stirred in; anyone may write, so it counts as nothing more
                 Kind::Dev(Device::Random | Device::Urandom) => { add_entropy(&data[..data.len().min(4096)]); (Io::Done(data.len() as i64), None) }
-                Kind::Dev(Device::Attr(id)) => { let id = *id; drop(g); (Io::Done(crate::drivers::attr_write(id, data)), None) }
+                Kind::Dev(Device::Attr(id)) => { let id = *id; drop(g); drop(of); return Io::Done(crate::drivers::attr_write(id, data)); }
                 Kind::Dev(Device::Efi(id)) => { let id = *id; drop(g); (Io::Done(crate::drivers::efi::write(id, data)), None) }
                 Kind::Dev(Device::Fb) => {
                     drop(g);

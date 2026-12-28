@@ -11,8 +11,10 @@
 //!                         /sys/class/leds/asus::kbd_backlight/brightness (0-3)
 //!   EC events             _Qxx queries are polled (SCI_EVT), no interrupt needed
 //!
-//! Everything here runs from `poll()` (system call entry, a few times a second
-//! at most), never from an interrupt.
+//! The embedded controller answers slowly: tens of milliseconds for a battery.
+//! So a thread of its own (`laptop`) asks it, and sleeps while it waits; who
+//! reads one of these files gets what it heard last. While the computer sleeps
+//! there are no threads, and `poll()` runs from the timer.
 use super::aml::{self, buf, int};
 use super::input;
 use super::aml::Object;
@@ -202,14 +204,22 @@ fn profile_set(n: usize) -> bool {
     ok
 }
 
+/// The level of the keyboard's light: only we change it. (MAX: not known)
+static KBD: AtomicU32 = AtomicU32::new(u32::MAX);
 fn kbd_light_get() -> Option<u32> {
+    let k = KBD.load(Ordering::Relaxed);
+    if k != u32::MAX { return Some(k); }
     let atk = FOUND.lock().as_ref()?.atk.clone()?;
-    wmnb(&atk, 0x5354_5344, 0x0005_0021, 0).map(|v| v & 0x7F)
+    let v = wmnb(&atk, 0x5354_5344, 0x0005_0021, 0).map(|v| v & 0x7F)?;
+    KBD.store(v, Ordering::Relaxed);
+    Some(v)
 }
 
 fn kbd_light_set(v: u32) -> bool {
     let Some(atk) = FOUND.lock().as_ref().and_then(|f| f.atk.clone()) else { return false };
-    wmnb(&atk, 0x5356_4544, 0x0005_0021, 0x80 | v.min(3)).is_some() // DEVS
+    let ok = wmnb(&atk, 0x5356_4544, 0x0005_0021, 0x80 | v.min(3)).is_some(); // DEVS
+    KBD.store(if ok { v.min(3) } else { u32::MAX }, Ordering::Relaxed);
+    ok
 }
 
 /// ASUS hotkey codes (asus-nb-wmi keymap) to what we do with them.
@@ -300,15 +310,90 @@ fn present(path: &str) -> bool { aml::eval_int(&format!("{}._STA", path)).map_or
 /// The values of a battery, by field index (see BAT_NAMES).
 ///
 /// Asking the firmware takes many slow accesses to the embedded controller,
-/// tens of milliseconds, and nothing else runs meanwhile; and who shows the
-/// battery reads twenty files one after the other. So an answer is good for
-/// two seconds, and until something changes the design data for a minute.
+/// tens of milliseconds; and who shows the battery reads twenty files one
+/// after the other. So the thread asks: every other second as long as somebody
+/// reads, and one who comes after a long time waits until it has. The design
+/// data is good for a minute, or until something changes.
 fn battery(i: usize) -> Vec<(String, String)> {
     let now = crate::arch::pit::uptime_ms();
-    if let Some((t, v)) = VALUES.lock().get(&i) { if now < t + 2000 || aml::busy() { return v.clone(); } }
-    let v = ask_battery(i);
-    VALUES.lock().insert(i, (now, v.clone()));
-    v
+    let old = VALUES.lock().get(&i).cloned();
+    let fresh = |t: u64| now < t + 2000;
+    match old {
+        Some((t, v)) if fresh(t) || THREAD.load(Ordering::Relaxed) && now < t + 10_000 => { if !fresh(t) { want(ASK_BATTERY << i.min(7)); } v }
+        // (at the start, or where nobody can wait)
+        old => {
+            if ask_and_wait(ASK_BATTERY << i.min(7)) { if let Some((_, v)) = VALUES.lock().get(&i) { return v.clone(); } }
+            if let Some((_, v)) = old { if THREAD.load(Ordering::Relaxed) { return v; } }
+            let v = ask_battery(i);
+            VALUES.lock().insert(i, (now, v.clone()));
+            v
+        }
+    }
+}
+
+// what the thread is to ask for
+const ASK_EVENTS: u32 = 1;
+const ASK_MAINS: u32 = 2;
+/// (and the seven bits after it: one for each battery)
+const ASK_BATTERY: u32 = 1 << 8;
+static WANTED: AtomicU32 = AtomicU32::new(0);
+/// The thread runs, and is not told to keep still.
+static THREAD: AtomicBool = AtomicBool::new(false);
+static STILL: AtomicBool = AtomicBool::new(false);
+fn chan() -> usize { &WANTED as *const _ as usize }
+fn done() -> usize { &THREAD as *const _ as usize }
+fn want(what: u32) { WANTED.fetch_or(what, Ordering::Release); crate::kthread::kwakeup(chan()); }
+/// Ask, and wait for the answer. false: that is not possible here.
+fn ask_and_wait(what: u32) -> bool {
+    if !THREAD.load(Ordering::Relaxed) || STILL.load(Ordering::Relaxed) || !crate::kthread::can_sleep() || crate::drivers::pcipower::gentle() { return false; }
+    want(what);
+    for _ in 0..100 {
+        if WANTED.load(Ordering::Acquire) & what == 0 && !BUSY.load(Ordering::Relaxed) { return true; }
+        crate::kthread::ksleep(done(), 10, false);
+    }
+    false
+}
+
+/// Once the threads run (services.rs).
+pub fn start() {
+    crate::kthread::spawn("laptop", || {
+        super::pcipower::PATIENT.store(crate::proc::current_pid(), Ordering::Relaxed);
+        loop {
+            let w = if STILL.load(Ordering::Relaxed) { 0 } else { WANTED.load(Ordering::Acquire) };
+            if w == 0 { crate::kthread::ksleep(chan(), 0, false); continue; }
+            if !ACTIVE.load(Ordering::Relaxed) { WANTED.fetch_and(!w, Ordering::AcqRel); continue; }
+            THREAD.store(true, Ordering::Relaxed);
+            // (one that fails does not take the others with it)
+            crate::guard::run("laptop", || {
+                let now = crate::arch::pit::uptime_ms();
+                if w & ASK_EVENTS != 0 { poll(); }
+                if w & ASK_MAINS != 0 {
+                    let n = FOUND.lock().as_ref().map_or(0, |f| f.ac.len());
+                    for i in 0..n { let v = ask_mains(i); MAINS.lock().insert(i, (now, v)); }
+                }
+                for i in (0..8).filter(|i| w & ASK_BATTERY << i != 0) {
+                    let v = ask_battery(i);
+                    if !v.is_empty() { VALUES.lock().insert(i, (now, v)); }
+                }
+            });
+            WANTED.fetch_and(!w, Ordering::AcqRel);
+            crate::kthread::kwakeup(done());
+        }
+    });
+}
+/// It is time to look what the controller has to say (services.rs).
+pub fn look() { want(ASK_EVENTS); }
+/// The computer goes to sleep: the thread stops where it has asked nothing. false: it did not in time.
+pub fn still(on: bool) -> bool {
+    STILL.store(on, Ordering::Release);
+    // (the firmware may have changed it meanwhile)
+    if !on { KBD.store(u32::MAX, Ordering::Relaxed); want(0); return true; }
+    let t = crate::arch::pit::uptime_ms();
+    while aml::busy() || BUSY.load(Ordering::Relaxed) {
+        if crate::arch::pit::uptime_ms() - t > 2000 { return false; }
+        crate::kthread::ksleep(done(), 5, false);
+    }
+    true
 }
 static VALUES: Mutex<alloc::collections::BTreeMap<usize, (u64, Vec<(String, String)>)>> = Mutex::new(alloc::collections::BTreeMap::new());
 static DESIGN: Mutex<alloc::collections::BTreeMap<String, (u64, Bif)>> = Mutex::new(alloc::collections::BTreeMap::new());
@@ -400,12 +485,17 @@ pub fn power_source() -> i32 {
 }
 
 fn ac_online(i: usize) -> Option<bool> {
-    let path = FOUND.lock().as_ref()?.ac.get(i)?.clone();
     let now = crate::arch::pit::uptime_ms();
-    if let Some((t, v)) = MAINS.lock().get(&i) { if now < t + 1000 || aml::busy() { return *v; } }
-    let v = aml::eval_int(&format!("{}._PSR", path)).map(|v| v != 0);
+    let old = MAINS.lock().get(&i).copied();
+    // (that it was plugged in or out is an event, and empties this)
+    if let Some((t, v)) = old { if now < t + 1000 { return v; } if THREAD.load(Ordering::Relaxed) || aml::busy() { want(ASK_MAINS); return v; } }
+    let v = ask_mains(i);
     MAINS.lock().insert(i, (now, v));
     v
+}
+fn ask_mains(i: usize) -> Option<bool> {
+    let path = FOUND.lock().as_ref()?.ac.get(i)?.clone();
+    aml::eval_int(&format!("{}._PSR", path)).map(|v| v != 0)
 }
 
 // ------------------------------------------------------------------ files
@@ -418,8 +508,8 @@ pub fn attr_read(id: u16) -> String {
         A_PROFILE => format!("{}\n", PROFILE_NAMES[PROFILE.load(Ordering::Relaxed) as usize % 3]),
         id if id == A_PROFILE + 1 => format!("{}\n", PROFILE_NAMES.join(" ")),
         A_LID => {
-            let l = FOUND.lock().as_ref().and_then(|f| f.lid.clone());
-            let open = l.and_then(|l| aml::eval_int(&format!("{}._LID", l))).map_or(true, |v| v != 0);
+            // (`poll` asks every second)
+            let open = !input::lid_closed();
             format!("state:      {}\n", if open { "open" } else { "closed" })
         }
         n if (A_AC..A_KBD).contains(&n) => {
@@ -507,9 +597,11 @@ fn handle_notify(path: &str, v: u64) {
             _ => {}
         }
     } else if is_bat {
-        VALUES.lock().clear();
         DESIGN.lock().clear();
-        MAINS.lock().clear();
+        let now = crate::arch::pit::uptime_ms();
+        let (b, a) = FOUND.lock().as_ref().map_or((0, 0), |f| (f.batteries.len(), f.ac.len()));
+        for i in 0..a { let v = ask_mains(i); MAINS.lock().insert(i, (now, v)); }
+        for i in 0..b { let v = ask_battery(i); VALUES.lock().insert(i, (now, v)); }
         mains_changed();
         supplies_changed();
     } else {

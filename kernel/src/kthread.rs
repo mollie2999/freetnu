@@ -355,6 +355,7 @@ pub fn init() {
     WORK.start("kworker");
     spawn("reaper", crate::mm::paging::undertaker);
     crate::services::start();
+    crate::drivers::laptop::start();
     let early: alloc::vec::Vec<_> = core::mem::take(&mut *EARLY.lock());
     for (name, f) in early { spawn_entry(&name, f); }
 }

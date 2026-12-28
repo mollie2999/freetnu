@@ -1,0 +1,39 @@
+# A laptop whose embedded controller takes its time: battery and mains through it, what it says when they change, and how much
+# of that the others feel (tests/progs/latency.c beside a program that reads the battery twice a second)
+#   tests/progs/build.sh; python3 tests/qemu/ssdt-laptop.py build/test/ec.bin ec
+#   QS_PORT=4690 QEMU=... python3 tools/qemu_script.py build/freetnu.iso tests/qemu/ec.txt --out build/test/ec.log --qemu-args "-smp 4 -cpu max -acpitable sig=SSDT,rev=2,data=build/test/ec.bin -device testlaptop,id=lap,ecdelay=300 -drive file=build/test/progs/progs.img,format=raw,if=ide,index=1"
+WAIT login:
+SEND root\n
+WAIT assword
+SEND freetnu\n
+WAIT #
+SEND mkdir -p /mnt/p; mount /dev/sda /mnt/p; cp /mnt/p/latency /tmp; cd /tmp; sleep 3; echo M"NT"\n
+WAIT MNT
+SEND dmesg | grep -iE "laptop|controller"; cat /sys/class/power_supply/BAT0/uevent /sys/class/power_supply/AC/uevent; echo A"ONE" $?\n
+WAIT POWER_SUPPLY_STATUS=Discharging
+WAIT POWER_SUPPLY_CAPACITY=50
+WAIT POWER_SUPPLY_ONLINE=0
+WAIT AONE 0
+SEND ./latency -L clock ping; echo B"ONE" $?\n
+WAIT BONE 0
+SEND (while :; do cat /sys/class/power_supply/BAT0/uevent >/dev/null; sleep 0.5; done) & ./latency -L clock ping; echo C"ONE" $?\n
+WAIT CONE 0
+SEND kill %1; echo EV"ENT"\n
+WAIT EVENT
+MON qom-set /machine/peripheral/lap state 2
+MON qom-set /machine/peripheral/lap charge 30000
+MON qom-set /machine/peripheral/lap mains 1
+SLEEP 2
+SEND cat /sys/class/power_supply/BAT0/uevent /sys/class/power_supply/AC/uevent; echo D"ONE" $?\n
+WAIT POWER_SUPPLY_STATUS=Charging
+WAIT POWER_SUPPLY_CAPACITY=60
+WAIT POWER_SUPPLY_ONLINE=1
+WAIT DONE 0
+SEND for i in 1 2 3 4 5 6; do (for n in 1 2 3 4 5 6 7 8 9 10; do cat /sys/class/power_supply/BAT0/capacity; echo 2 > /sys/class/leds/asus::kbd_backlight/brightness || echo LIGHT FAILED; done) & done | sort | uniq -c; wait; echo E"ONE" $?\n
+WAIT 60 60
+WAIT EONE 0
+SEND dmesg | tail -5; echo +4 > /sys/class/rtc/rtc0/wakealarm; echo freeze > /sys/power/state; sleep 1; cat /sys/class/power_supply/BAT0/status; dmesg | grep PM: | tail -6; echo F"ONE" $?\n
+WAIT Charging
+WAIT FONE 0
+SEND poweroff\n
+SLEEP 3

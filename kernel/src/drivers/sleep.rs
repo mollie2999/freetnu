@@ -67,6 +67,7 @@ fn run(deep: bool) -> bool {
     loop { pause(20); if !super::input::key_down() || pit::uptime_ms() - t > 800 { break; } }
     crate::fs::volume::sync_all();
     let mut ok = smp::id() == 0;
+    if !super::laptop::still(true) { crate::klog!("PM: the embedded controller is busy"); }
     let mut quiet = false;
     if ok {
         quiet = true;
@@ -106,6 +107,7 @@ fn run(deep: bool) -> bool {
         crate::net::with(|n| for i in n.ifs.iter_mut() { i.driver.resume(); });
     }
     acpi::woke();
+    super::laptop::still(false);
     power::freeze(0, 0);
     crate::proc::runq::mark_all();
     smp::kick_idle();
