@@ -1,0 +1,14 @@
+# A question for a name that gets lost is asked again soon (tests/progs/dnslost.c): with the resolv.conf that dhclient
+# writes, and with the one from /etc/network.conf
+#   tests/progs/build.sh; QS_PORT=4694 python3 tools/qemu_script.py build/freetnu.iso tests/qemu/dnslost.txt --out build/test/dnslost.log --qemu-args "-cpu max -drive file=build/test/progs/progs.img,format=raw,if=ide,index=1"
+WAIT login:
+SEND root\n
+WAIT assword
+SEND freetnu\n
+WAIT #
+SEND mkdir -p /mnt/p; mount /dev/sda /mnt/p; for i in 1 2 3 4 5 6 7 8 9; do grep -q nameserver /etc/resolv.conf && break; sleep 1; done; cat /etc/resolv.conf; /mnt/p/dnslost && /mnt/p/dnslost dead; echo A"END" $?\n
+WAIT AEND 0
+SEND echo "dns 10.0.2.3" > /etc/network.conf; echo "dhcp no" >> /etc/network.conf; sh /etc/bootd/scripts/network.sh; cat /etc/resolv.conf; /mnt/p/dnslost; echo B"END" $?\n
+WAIT BEND 0
+SEND poweroff\n
+SLEEP 2

@@ -1,0 +1,16 @@
+# The simulated Broadcom card (brcmsmac.txt) under load: 60 MB from and to a web server on the computer at port 9650 that
+# gives a file /f60, its SHA-1 as /sum, and answers a PUT with the SHA-1 of what came. With air=30 the frames gather into
+# aggregates, with loss=9 some are sent again.   -device testbrcm,netdev=n,log=1,air=30,loss=9
+WAIT login:
+SEND root\n
+WAIT assword
+SEND freetnu\n
+WAIT #
+SEND for i in $(seq 40); do wifi status 2>/dev/null | grep -q brcmsmac && break; sleep 0.5; done; wifi connect FreeTNU-BCM freetnu-wifi --no-save; sleep 2; U=http://10.0.2.2:9650; curl -s $U/sum > /tmp/sum; cat /tmp/sum; echo JOIN E"ND"\n
+WAIT JOIN END
+SEND time curl -s -o /tmp/f $U/f60; [ "$(sha1sum < /tmp/f | cut -c1-40)" = "$(cat /tmp/sum)" ] && echo "60 MB received: o""k"; echo DOWN E"ND"\n
+WAIT DOWN END
+SEND time curl -s -T /tmp/f $U/up > /tmp/up; cmp /tmp/up /tmp/sum && echo "60 MB sent: o""k"; echo UP E"ND"\n
+WAIT UP END
+SEND wifi status; ifconfig wlan0 | grep -i errors; dmesg | grep -q "guard:\|PANIC\|lockup:" || echo "no fault: o""k"; dmesg | tail -15; echo ALL E"ND"\n
+WAIT ALL END

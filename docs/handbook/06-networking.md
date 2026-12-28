@@ -24,8 +24,21 @@ On the desktop, click on the network in the panel. In a terminal:
 | `wifi hw` | which card, which driver, and what is wrong |
 
 Open networks and those with a password work, with WPA2 and with WPA3 (which
-some cards cannot do yet: `wifi` says so). Networks of companies and
-universities that ask for a user name (802.1X) do not work yet.
+some cards cannot do yet: `wifi` says so).
+
+Networks of companies and universities, where one signs in with a name
+(eduroam and others), need the package `wpa_supplicant`, which the desktop has:
+
+    sudo wifi connect eduroam --identity you@university.example
+
+It asks for the password, shows the certificate of the server, and from then on
+accepts only that one. With the certificate that the university gives out it is
+checked the first time as well:
+
+    sudo wifi connect eduroam --identity you@university.example --ca /etc/ssl/university.pem --domain university.example
+
+On the desktop, choose "WPA/WPA2 Enterprise" in the window of the network.
+`man wifi` has the other ways to sign in (TTLS, certificates).
 
 Phones that share their connection over USB work like a network card.
 

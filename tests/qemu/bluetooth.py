@@ -9,8 +9,9 @@ The suites `voice` and `voice1` (a headset with a microphone, spoken to and
 listened to through PipeWire) and `obex` (files, through D-Bus) take packages
 from the network and are not among those that run by default.
 """
-import array, hashlib, http.server, io, math, os, random, struct, subprocess, sys, tempfile, threading, time, wave
+import array, hashlib, http.server, io, math, os, random, struct, subprocess, sys, tarfile, tempfile, threading, time, wave
 from btsim import Sim
+import btchips as chips
 HERE = os.path.dirname(os.path.abspath(__file__)); VM = os.path.join(HERE, "..", "..", "tools", "vm.py")
 PORT = int(os.environ.get("QS_PORT", "4690"))
 RADIO = PORT + 100; bad = []
@@ -118,18 +119,54 @@ def intel(iso, tlv):
 def suite_intel(iso): intel(iso, False)
 def suite_ax210(iso): intel(iso, True)
 
+def chip(iso, c, file=None):
+    """A chip of btchips.py: what it says before its firmware is there, and after"""
+    d = tempfile.mkdtemp(); at = "/mnt/f"; box = io.BytesIO()
+    with tarfile.open(fileobj=box, mode="w") as t:
+        for n, b in c.files.items(): i = tarfile.TarInfo("lib/firmware/" + n); i.size = len(b); t.addfile(i, io.BytesIO(b))
+    s = boot(iso, dict(chip=c), ",vid=0x%04x,pid=0x%04x" % c.ids + c.more, disk({"fw.tar": box.getvalue()})[1])
+    works = lambda: "Bluetooth on" in until(lambda: (o := run("bluetooth 2>&1")) and "Bluetooth on" in o and o or "", 30)
+    if c.alive: check("works from its ROM", works(), run("dmesg | grep btd")); check("and says what is missing", (file or "/lib/firmware/" + [*c.files][0]) in run("dmesg | grep btd"), run("dmesg | grep btd"))
+    else: check("without the file it says what is missing", "bt-firmware" in until(lambda: (o := run("bluetooth 2>&1")) and "bt-firmware" in o and o or "", 20), run("dmesg | grep btd"))
+    run("mkdir -p /mnt/f; mount /dev/sda /mnt/f; tar -xf /mnt/f/fw.tar -C /; bootctl restart bluetooth")
+    return s, works
+def loads(iso, c):
+    s, works = chip(iso, c)
+    check("the firmware arrives whole", until(lambda: "firmware whole" in s.log, 60), s.log[-5:] + [run("dmesg | grep btd")])
+    check("then the controller works", works(), run("dmesg | grep btd"))
+    o = run("bluetooth scan 5"); check("and finds devices", "Test Keyboard" in o, o)
+    check("nothing complained about", not [l for l in s.log if "FAIL" in l], [l for l in s.log if "FAIL" in l])
+    return s
+def suite_mediatek(iso): loads(iso, chips.Mediatek())
+def suite_mediatek2(iso): s = loads(iso, chips.Mediatek(True, 0x7925)); check("after a reset, when it stumbled", s.log.index("stumbles") < s.log.index("reset") < s.log.index("firmware whole"), s.log)
+def suite_mediatek3(iso): s = loads(iso, chips.OldMediatek()); check("turned on, and may sleep", "turned on" in s.log and "sleeps 05400640060000" in s.log, s.log)
+def suite_qualcomm(iso): loads(iso, chips.Qualcomm())
+def suite_qualcomm2(iso): loads(iso, chips.Qualcomm(0x130201))
+def suite_ar3012(iso): loads(iso, chips.Ar3012())
+def suite_ar3011(iso): loads(iso, chips.Ar3011())
+def suite_broadcom(iso): loads(iso, chips.Broadcom())
+def suite_intelrom(iso): loads(iso, chips.IntelRom())
+def suite_intelrom2(iso):
+    """a patch that the chip does not take: it works without"""
+    s, works = chip(iso, chips.IntelRom(True)); check("given up", until(lambda: "patch given up" in s.log, 30), s.log[-5:]); check("works all the same", works(), run("dmesg | grep btd"))
+def suite_inteltwice(iso, c=None):
+    c = c or chips.IntelTwice(); s = loads(iso, c); check("the loader came first", s.log.index("loader whole") < s.log.index("firmware whole"), s.log); check("the settings of the board", c.ddc == c.files[c.names[2]], c.ddc)
+    return c
+def suite_inteltwice1(iso): c = suite_inteltwice(iso); check("the line to the radio, in the second loader", c.line == (2, b"\0\0"), c.line)
+def suite_inteltwice2(iso): suite_inteltwice(iso, chips.IntelTwice(True))
+
 def suite_realtek2(iso): suite_realtek(iso, True)
 def suite_realtek(iso, second=False):
     """An RTL8761BU: the patch for its ROM out of a file with three, in the two formats there are"""
-    rnd = random.Random(2); parts = [rnd.randbytes(n) for n in (3000, 41000, 2000)]; conf = rnd.randbytes(25)
+    rnd = random.Random(2); parts = [rnd.randbytes(n) for n in (3000, 41000, 2000)]; sig = rnd.randbytes(300); conf = rnd.randbytes(25 if not second else 252 - 43300 % 252)
     f = b"Realtech" + b"\x11\x22\x33\x44" + struct.pack("<H", 3) + struct.pack("<3H", 1, 2, 3) + struct.pack("<3H", *map(len, parts))
     at = [len(f) + 12, len(f) + 12 + 3000, len(f) + 12 + 44000]; f += struct.pack("<3I", *at) + b"".join(parts) + b"\x0e\x01\0\x51\x04\xfd\x77"
     whole = parts[1][:-4] + b"\x11\x22\x33\x44"
     if second:
-        piece = lambda rom, rank, b: struct.pack("<BBHI", rom, rank, 0, len(b)) + b; sec = lambda k, *x: (lambda d: struct.pack("<II", k, len(d)) + d)(struct.pack("<HH", len(x), 0) + b"".join(x))
-        f = b"RTBTCore" + bytes(8) + struct.pack("<I", 3) + sec(1, piece(1, 15, parts[0]), piece(2, 15, parts[1])) + sec(2, piece(2, 3, parts[2])) + struct.pack("<II", 8, 0) + b"\xff\2\1\1\x0e\1\0\x51\4\xfd\x77"; whole = parts[2] + parts[1]
+        piece = lambda rom, rank, b, key=0: struct.pack("<BBHI", rom, rank, key, len(b)) + b; sec = lambda k, *x: (lambda d: struct.pack("<II", k, len(d)) + d)(struct.pack("<HH", len(x), 0) + b"".join(x))
+        f = b"RTBTCore" + bytes(8) + struct.pack("<I", 4) + sec(1, piece(1, 15, parts[0]), piece(2, 15, parts[1])) + sec(3, piece(2, 1, parts[0], 4), piece(2, 1, sig, 5)) + sec(2, piece(2, 3, parts[2])) + struct.pack("<II", 8, 0) + b"\xff\2\1\1\x0e\1\0\x51\4\xfd\x77"; whole = sig + parts[2] + parts[1]
     d, img = disk({"rtl8761bu_fw.bin": f, "rtl8761bu_config.bin": conf})
-    s = boot(iso, dict(realtek=whole + conf), "", img)
+    s = boot(iso, dict(realtek=whole + conf, key=5 * second), "", img)
     check("works without its patch", "Bluetooth on" in until(lambda: (o := run("bluetooth")) and "Bluetooth on" in o and o or "", 20))
     run("mkdir -p /mnt/f /lib/firmware/rtl_bt; mount /dev/sda /mnt/f; cp /mnt/f/*.bin /lib/firmware/rtl_bt/; bootctl restart bluetooth")
     check("the patch arrives whole", until(lambda: "patch whole" in s.log, 30), s.log[-5:])
@@ -316,7 +353,7 @@ def suite_obex(iso):
 
 if __name__ == "__main__":
     iso = os.path.abspath(sys.argv[1])
-    for n in sys.argv[2:] or ["basic", "intel", "ax210", "realtek", "realtek2", "files"]:
+    for n in sys.argv[2:] or ["basic", "intel", "ax210", "inteltwice1", "inteltwice2", "intelrom", "intelrom2", "realtek", "realtek2", "mediatek", "mediatek2", "mediatek3", "qualcomm", "qualcomm2", "ar3012", "ar3011", "broadcom", "files"]:
         print("==", n, flush=True)
         try: globals()["suite_" + n](iso)
         except Exception as e: check(f"{n} stopped: {e!r}", False)

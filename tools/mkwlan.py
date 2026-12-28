@@ -27,11 +27,15 @@ OURS = ["-Wall", "-Wno-pointer-sign", "-Wno-address-of-packed-member", "-Wno-unu
 
 # family: (directories, flags)
 IMAGES = {
-    "rtw88": (["rtw88"], LAX),
+    "rtw88": (["rtw88", "own/rtw88"], LAX),
     "rtw89": (["rtw89"], LAX),
     "ath9k": (["ath/ath9k", "ath"], LAX + ["-DCONFIG_ATH9K_PCI", "-DCONFIG_ATH9K_BTCOEX_SUPPORT", "-DCONFIG_ATH9K_PCOEM"]),
     "ath10k": (["ath/ath10k", "ath"], LAX + ["-DCONFIG_ATH10K_DEBUG", "-DCONFIG_ATH10K_PCI"]),
     "mt76": (["mt76"] + [f"mt76/mt{x}" for x in ("76x2", "7603", "7615", "7921", "7925")] + ["own/mt76"], LAX + ["-DCONFIG_PM"]),
+    "brcmsmac": (["brcmsmac", "brcmsmac/phy", "brcmsmac/brcmutil", "own/brcmsmac"],
+                 LAX + ['-DKBUILD_MODNAME="brcmsmac"'] + [f"-I{TOP}/brcmsmac{x}" for x in ("", "/phy", "/include")]),
+    "iwlwifi": (["iwlwifi"] + [f"iwlwifi/{d}" for d in ("cfg", "fw", "mld", "pcie", "pcie/gen1_2")] + ["own/iwlwifi"],
+                LAX + [f"-I{TOP}/iwlwifi", f"-I{TOP}/own/iwlwifi", "-include", "net/ipv6.h", "-include", "iwl-modparams.h", "-DLX_FIRMWARE_QUIET=1", '-DKBUILD_MODNAME="iwlwifi"', "-DCONFIG_IWLMLD=1", "-DCONFIG_IWLWIFI_DEBUG=1", "-DCONFIG_PM", "-DCONFIG_PM_SLEEP"]),
     "wlsimlx": (["sim"], OURS),
 }
 

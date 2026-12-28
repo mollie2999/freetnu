@@ -15,6 +15,7 @@ extern crate alloc;
 mod audio;
 mod avrcp;
 mod bluez;
+mod broadcom;
 mod crypto;
 mod ctl;
 mod dev;
@@ -24,7 +25,9 @@ mod intel;
 mod realtek;
 mod l2cap;
 mod le;
+mod mediatek;
 mod profile;
+mod qualcomm;
 mod rfcomm;
 mod usb;
 
@@ -592,12 +595,24 @@ fn main() -> i32 {
     let mut ctl = ctl::Ctl::new();
     loop {
         // a controller may come later: a dongle, or the card once its driver is there
-        let Some(path) = usb::find() else { ctl.nothing("no Bluetooth controller"); hci::poll(&mut [(ctl.fds()[0], 1, 0)], 3000); continue };
+        let found = usb::find();
+        if found.is_empty() { ctl.nothing("no Bluetooth controller"); hci::poll(&mut [(ctl.fds()[0], 1, 0)], 3000); continue }
         let host = fs::read_to_string("/etc/hostname").map(|s| s.trim().to_string()).ok().filter(|s| !s.is_empty()).unwrap_or_else(|| String::from("freetnu"));
-        let res = usb::Usb::open(&path).and_then(|u| { let mut h = Hci::new(u); let w = h.setup(&host)?; Ok((h, w)) });
-        let (hci, what) = match res {
-            Ok(x) => x,
-            Err(e) => { if e != said { sys::klog(&format!("tnu-btd: {}", e)); said = e.clone(); } for _ in 0..10 { ctl.nothing(&e); hci::poll(&mut [(ctl.fds()[0], 1, 0)], 1000); } continue }
+        // the first that works: one that does not must not keep a dongle from being used
+        let (mut ready, mut why, mut soon) = (None, Vec::new(), false);
+        for (path, id, loader) in found {
+            if loader { match qualcomm::ar3011(&path) { Ok(()) => soon = true, Err(e) => why.push(format!("{:04x}:{:04x}: {}", id.0, id.1, e)) } continue; }
+            let mut gone = false;
+            match usb::Usb::open(&path).and_then(|u| { let mut h = Hci::new(u); let w = h.setup(&host).inspect_err(|_| gone = h.usb.gone)?; Ok((h, w)) }) {
+                Ok(x) => { ready = Some(x); break; }
+                Err(e) => { soon |= gone; why.push(format!("{:04x}:{:04x}: {}", id.0, id.1, e)); }
+            }
+        }
+        let Some((hci, what)) = ready else {
+            let e = why.join("; ");
+            if e != said && !e.is_empty() { sys::klog(&format!("tnu-btd: {}", e)); said = e.clone(); }
+            for _ in 0..if soon { 2 } else { 10 } { ctl.nothing(&e); hci::poll(&mut [(ctl.fds()[0], 1, 0)], 1000); }
+            continue
         };
         sys::klog(&format!("tnu-btd: controller {} ({:04x}:{:04x}, Bluetooth {}{}): {}", dev::show(&hci.addr), hci.usb.vid, hci.usb.pid,
             match hci.version { 6 => "4.0", 7 => "4.1", 8 => "4.2", 9 => "5.0", 10 => "5.1", 11 => "5.2", 12 => "5.3", 13 => "5.4", v if v < 6 => "3.0 or older", _ => "6" }, if hci.le { ", Low Energy" } else { "" }, what));

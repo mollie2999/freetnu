@@ -41,8 +41,42 @@ FreeTNU's own network stack as Ethernet frames, so IPv4/IPv6, DHCP, SLAAC and
 sockets work on `wlan0` as on a cable. Every wireless interface is `wlanN`.
 
 Supported: open networks, WPA2-Personal and WPA3-Personal (CCMP), with
-protected management frames. Not yet: networks of companies and universities
-that ask for a user name (802.1X/EAP), OWE. Refused: WEP, and WPA1/TKIP.
+protected management frames, and networks of companies and universities that ask
+for a user name (802.1X/EAP, with CCMP; not the 192-bit mode of WPA3).
+Networks without a password that encrypt nevertheless (Enhanced Open, OWE) are
+used like open ones, with every card that can do WPA3: `wifi status` says
+`security OWE`. If an open network names a hidden twin that has it, the twin is
+taken; if that does not work, the open one. Refused: WEP, and WPA1/TKIP.
+
+### Networks that ask for a user name (802.1X)
+
+What the station says to the server of the company (PEAP, TTLS, TLS, with
+certificates) is the work of `wpa_supplicant`, the program that Linux has for
+it, unchanged. The kernel shows it `nl80211`, the interface of Linux's wireless
+cards (`kernel/src/net/nl80211.rs`), as a card that does everything else itself:
+
+1. `wpa_supplicant` asks for scans and says which network (`CONNECT`, with an
+   802.1X key management); OpenBSD's net80211 associates.
+2. Frames of EAP pass between the program's packet socket and the access point
+   (`ieee80211_input.c` hands up those that are not keys).
+3. The key that comes out goes to the kernel (`SET_PMK`), which does the
+   four-way handshake, and does it again when the access point wants new keys.
+
+A station that is put out is not let in again by the kernel here: the program
+decides, because servers lock accounts after a few wrong passwords.
+
+`wifi connect NAME --identity WHO` writes the configuration (every value in
+hexadecimal), starts `wpa_supplicant` and watches what it says. Without a
+certificate of the company (`--ca`), the first attempt sends no password: it
+only learns the certificate of the server, which is shown, kept in
+`/etc/wlan.conf`, and from then on the only one that is accepted.
+
+`iw` works as well: `iw list`, `iw dev`, `iw dev wlan0 link`, `scan`,
+`station dump`. So do `wpa_supplicant` and `wpa_cli` by hand, also with
+passphrases (WPA2; WPA3 where the card has it). Older ways
+(`wext`, access points, monitor mode, raw frames) are not there.
+
+Test: `tests/eap/` (an access point in the kernel, hostapd as the RADIUS server).
 
 ### WPA3
 
@@ -112,11 +146,13 @@ drivers are Linux's own, as far as their licence allows it (ISC, BSD):
 
 | Image | Chips |
 |---|---|
-| `rtw88` | Realtek Wi-Fi 5: RTL8723DE, 8821CE, 8822BE, 8822CE, 8814AE; USB 8723DU, 8811AU/8821AU, 8812AU, 8814AU, 8811CU/8821CU, 8822BU, 8822CU |
+| `rtw88` | Realtek Wi-Fi 5: RTL8812AE, 8821AE, 8821CE, 8822BE, 8822CE, 8814AE; Wi-Fi 4 RTL8723BE, 8723DE, 8192EE; USB 8723DU, 8811AU/8821AU, 8812AU, 8814AU, 8811CU/8821CU, 8822BU, 8822CU |
 | `rtw89` | Realtek Wi-Fi 6 and 7: RTL8851BE, 8852AE, 8852BE, 8852BTE, 8852CE, 8922AE; USB 8851BU, 8852AU, 8852BU, 8852CU |
 | `ath9k` | Qualcomm Atheros Wi-Fi 4 that `athn` does not know: AR9462, AR9565, QCA9565 and relatives |
 | `ath10k` | Qualcomm Atheros Wi-Fi 5: QCA6174, QCA9377, QCA988x, QCA9984 |
+| `iwlwifi` | Intel Wi-Fi 7: BE200, BE201, BE202, BE211, BE213 and the like, on a card or in the processors since 2024 (Lunar Lake, Arrow Lake, Panther Lake) |
 | `mt76` | MediaTek MT7603, 7615, 7663, MT76x2; Wi-Fi 6 MT7902, 7920, 7921, 7922; Wi-Fi 7 MT7925, 7927, 7928; USB MT7612U, 7632U, 7902U, 7921U, 7925U |
+| `brcmsmac` | Broadcom Wi-Fi 4 of the laptops of 2009 to 2014: BCM4313, 43224, 43225 |
 
 They run on a layer of our own (`kernel/compat/bsd/linuxwlan`), which is to them
 what Linux's mac80211 is, on top of OpenBSD's net80211. That one still scans, joins
@@ -128,11 +164,18 @@ there is a card for it that no other driver has taken. If one fails, the compute
 goes on without it, and `/proc/driver/failed` says why. `rtw89=off` (or the name
 of another, OpenBSD's too) on the kernel's command line leaves one off for good.
 
+`iwlwifi` joins as a Wi-Fi 6 card: up to 160 MHz and 2.4 Gbit/s, in the bands of 2.4 and
+5 GHz. What is new in Wi-Fi 7 (320 MHz, 4096-QAM, several links at once) and the band of
+6 GHz are not used yet. The processors of 2024 can also have a radio for Wi-Fi 6E
+(AX211): on Bz chips `iwx` takes it, on Sc chips (Panther Lake) nobody does yet.
+
 USB adapters that show a CD with their Windows driver first ("driver-free"
 adapters) are told to become network adapters.
 
-Still without a driver: Broadcom BCM4313, 43142, 43224, 43225, 4352 and 4360,
-Realtek RTL8723BE, 8812AE, 8821AE and 8192EE, Marvell's Wi-Fi 5. Their drivers
+As on Linux, `brcmsmac` uses channels of 20 MHz only and has no power saving.
+
+Still without a driver: Broadcom BCM43142, 43227, 43228, 4352 and 4360, and
+Marvell's Wi-Fi 5. Their drivers
 exist only under licences that we cannot use here, or need parts that do. A small
 USB adapter is the way out. `wifi hw` names the card and says so.
 
@@ -161,7 +204,10 @@ net80211, and on one below the layer for Linux's drivers
 on cards that answer nonsense: they have to give up without harm. `ath10k` also runs
 whole, on a simulated QCA6174 (`tests/qemu/ath10k.txt`): firmware, scan, WPA2, traffic, lost
 interrupts, a firmware that fails; `mt76` the same way on a simulated MT7921 and MT7902
-(`tests/qemu/mtk.txt`). **What is still missing is reports from real cards.** If
+(`tests/qemu/mtk.txt`), `brcmsmac` on a simulated BCM4313 and BCM43224
+(`tests/qemu/brcmsmac.txt`, `brcmsmac-load.txt`), `iwlwifi` on a simulated BE200
+(`tests/qemu/iwlwifi.txt`, `tests/qemu/iwlfail.txt`) and `rtw88` on six simulated Realtek
+cards: RTL8812AE, 8821AE, 8723BE, 8192EE, 8821CE and 8822CE (`tests/qemu/rtl.txt`, `rtlcrash.txt`). **What is still missing is reports from real cards.** If
 yours does not work, please open an issue with `dmesg` and `lspci -nn`; the
 kernel options for finding out more:
 

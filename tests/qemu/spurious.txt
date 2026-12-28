@@ -1,0 +1,13 @@
+# A request for an interrupt that is gone before the CPU has asked whose it was (IRQ 15, "spurious"): the wire of the Wi-Fi card
+# (devices/dev-testrtl.c, intx=2) is touched five times a second. Its real interrupts have to go on arriving; before 0.6.1 none from
+# IRQ 8 to 15 came again after the first such touch, and the card was only asked ten times a second.
+#   QEMU=.../qemu-system-x86_64 QS_PORT=4850 tests/qemu/run.sh build/freetnu.iso tests/qemu/spurious.txt -nic none -netdev user,id=n -device testrtl,chip=8821ae,netdev=n,intx=2
+WAIT login:
+SEND root\n
+WAIT assword
+SEND freetnu\n
+WAIT #
+SEND for i in $(seq 40); do wifi status 2>/dev/null | grep -q rtw88 && break; sleep 0.5; done; wifi connect FreeTNU-RTL-Open --no-save; sleep 2; echo JOIN E"ND"\n
+WAIT JOIN END
+SEND n() { sed -n 's/^ *[0-9]*: *\([0-9]*\).*rtw88.*/\1/p' /proc/interrupts; }; A=$(n); ping -c 10 -i 0.3 10.0.2.2 | tail -2; B=$(n); echo "$A $B"; [ $((B - A)) -ge 10 ] && echo "the wire still works: o""k"; echo ALL E"ND"\n
+WAIT ALL END

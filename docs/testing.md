@@ -43,7 +43,8 @@ Bluetooth has a simulated controller, `tests/qemu/devices/dev-testbt.c`, built
 into QEMU the same way. The radio behind it and the devices around it (a mouse,
 a keyboard that wants a code, headphones, a phone) are `tests/qemu/btsim.py`;
 `python3 tests/qemu/bluetooth.py build/freetnu.iso` pairs with all of them and
-checks the loading of Intel's and Realtek's firmware.
+checks how the chips of Intel, Realtek, MediaTek, Qualcomm, Atheros and Broadcom
+are given their firmware; the side of the chip is `tests/qemu/btchips.py`.
 
 `... bluetooth.py build/freetnu.iso voice voice1` does it with a headset that
 has a microphone: PipeWire (from the network) plays a tone into it while it
@@ -185,6 +186,27 @@ The access point is `testap.h`, the same for both.
 lost, with `hang=300` its transmitter stops once after 300 frames, with `nomac=1` it has no address of its own.
 `dev-testusbeth.c` is a USB Ethernet adapter: `chip=0x9200` (WCH CH9200), `0x9601`, `0x9620` (Davicom)
 or `0x9700` (CoreChip); `yt6801.txt` does for them too.
+`dev-testbrcm.c` is the same for Broadcom's BCM4313, or
+BCM43224 with `chip=43224`, and the driver `brcmsmac` (`tests/qemu/brcmsmac.txt`; `brcmsmac-load.txt`
+moves 60 MB each way): the cores of the chip, its SPROM or fuses (`otp=1`), microcode, shared
+memory and rings, the PHY as registers. `loss=9` loses every 9th frame, `air=30` makes the air
+slow enough for aggregates (`brcmsmac-many.txt`), `irq=0` is without interrupts, `runts=1` sends
+what is no frame, `gone=6000` takes the card away while it is in use (`brcmsmac-gone.txt`).
+`dev-testiwl.c` is the same for Intel's BE200 and the
+driver `iwlwifi` (`tests/qemu/iwlwifi.txt`; start `tests/qemu/file_server.py 9590` first, from
+which it takes 60 MB and to which it sends them back). `swap=7` changes the order of
+frames, `amsdu=5` packs some together and sends them twice, `wide=1` makes the channel
+160 MHz wide (`wifi status` then says 1921 Mbit/s), `vectors=0` leaves it one
+interrupt, `irq=0` none. `tests/qemu/iwlfail.txt` checks that the connection comes back by
+itself: with `crash=4000,crashes=3` the firmware fails, with `mute=45` it falls silent, with
+`away=8000` the access point is gone for 12 s. `tests/qemu/iwlsleep.txt` puts the computer to sleep. The firmware itself does not run in it: the
+file `iwlwifi-gl-c0-fm-c0-c101.ucode` has to be in `/lib/firmware/intel/iwlwifi`, but what
+answers is the simulator.
+`dev-testrtl.c` is six Realtek cards for `rtw88`: `chip=8812ae`, `8821ae`, `8723be`, `8192ee`,
+`8821ce` or `8822ce` (`tests/qemu/rtl.txt`, with `tests/qemu/sum_server.py` at port 9790 of the computer; mistakes of
+the driver as `rtl: ERROR`). `lose=50` loses every 50th interrupt, `msi=0` all that are messages, `intx=1` uses the old
+wire, `hang=1` stops the sender once; `rtlcrash.txt` has the firmware fail three times (`crash=8000`), `rtlwait.txt` looks
+whether the system stands still while the driver waits (`full=1`), `spurious.txt` touches the wire without a reason (`intx=2`).
 `devices/ps2-pad.patch` makes QEMU's PS/2 mouse a touchpad of Synaptics or Elantech
 (`tests/qemu/ps2pad.txt`).
 
@@ -282,7 +304,10 @@ there the whole machine stands still, whatever the kernel does.
   `ktrace off` stops it. Read the result with `dmesg`.
 - `wlansim` on the kernel command line (boot menu: "WiFi test radio") gives
   `wlan0` with simulated open, WPA2 and WPA3 access points; see `docs/wifi.md`
-  and `tests/qemu/wifi.txt`.
+  and `tests/qemu/wifi.txt`. With `wlaneap` too there is an access point that asks for a user name:
+  `tests/eap/disk.py` makes the server for it, `tests/qemu/eap.txt` is the test. With `wlanowe` there are
+  networks of the kind Enhanced Open (`tests/qemu/owe.txt`), with `wlanroam` two access points of one
+  network, the first of which gets weak (`tests/qemu/roam.txt`).
 - `/proc/wlandevs`, `/proc/partitions`, `/proc/rootimage`, `/proc/pci` show
   what the drivers found.
 

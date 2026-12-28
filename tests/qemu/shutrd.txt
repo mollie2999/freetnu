@@ -1,0 +1,13 @@
+# shutdown() wakes whoever waits: readers, writers, accept, connect (tests/progs/shutrd.c); how unixend ends
+#   tests/progs/build.sh; QS_PORT=4694 python3 tools/qemu_script.py build/freetnu.iso tests/qemu/shutrd.txt --out build/test/shutrd.log --qemu-args "-cpu max -drive file=build/test/progs/progs.img,format=raw,if=ide,index=1"
+WAIT login:
+SEND root\n
+WAIT assword
+SEND freetnu\n
+WAIT #
+SEND mkdir -p /mnt/p; mount /dev/sda /mnt/p; /mnt/p/shutrd; echo A"END" $?\n
+WAIT AEND 0
+SEND /mnt/p/unixend; echo B"END" $?\n
+WAIT BEND 0
+SEND poweroff\n
+SLEEP 2

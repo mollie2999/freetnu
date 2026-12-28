@@ -128,9 +128,10 @@ pub fn check(nr: u32, arch: u32, ip: u64, args: [u64; 6]) -> Option<i64> {
         ERRNO => { if log { say("refused"); } Some(-(data.min(4095) as i64)) }
         TRAP => {
             // the program's own handler deals with it; the registers stay as
-            // they were, the number of the call in rax
+            // they were: rax has the number of the call, x0 on ARM the first
+            // argument (the handler does the call in our place with them)
             signal::force(signal::Info { sig: signal::SIGSYS, errno: data, code: 1, f: [ip, nr as u64 | (arch as u64) << 32, 0, 0] });
-            Some(nr as i64)
+            Some(if cfg!(target_arch = "aarch64") { args[0] as i64 } else { nr as i64 })
         }
         // nobody traces
         TRACE => Some(ENOSYS),
@@ -159,10 +160,13 @@ pub fn sys_seccomp(op: u32, flags: u64, arg: u64, narrow: bool) -> i64 {
         1 => {
             // TSYNC, LOG, SPEC_ALLOW, TSYNC_ESRCH; no listener
             if flags & !0b10111 != 0 { return EINVAL; }
-            if !proc::with_current(|p| p.cred.no_new_privs || p.cred.has(proc::cred::CAP_SYS_ADMIN)) { return EACCES; }
             let (n, at) = if narrow { match get::<[u32; 2]>(arg) { Ok(v) => (v[0] & 0xffff, v[1] as u64), Err(e) => return e } }
                 else { match get::<[u64; 2]>(arg) { Ok(v) => (v[0] as u32 & 0xffff, v[1]), Err(e) => return e } };
             if n == 0 || n > 4096 { return EINVAL; }
+            // (only now: browsers ask with no filter at all whether there are
+            // filters, before they give up new rights, and expect EFAULT; at any
+            // other answer they go without their sandbox)
+            if !proc::with_current(|p| p.cred.no_new_privs || p.cred.has(proc::cred::CAP_SYS_ADMIN)) { return EACCES; }
             let prog: Vec<Insn> = match uslice(at, n as usize * 8) { Ok(b) => b.chunks_exact(8).map(|c| Insn { code: u16::from_le_bytes([c[0], c[1]]), jt: c[2], jf: c[3], k: u32::from_le_bytes([c[4], c[5], c[6], c[7]]) }).collect(), Err(e) => return e };
             if !valid(&prog) { return EINVAL; }
             let prev = proc::with_current(|p| p.seccomp.clone());

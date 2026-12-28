@@ -21,7 +21,7 @@ pub const PORTED: &[&str] = &["acx", "an", "ath", "athn", "atu", "atw", "bwfm", 
 /// Drivers written for Linux, under licences that allow it, on our own copy of
 /// what they expect of Linux (compat/bsd/linuxwlan). Each is an image that is
 /// loaded where there is a card for it.
-pub const FROM_LINUX: &[&str] = &["rtw88", "rtw89", "ath9k", "ath10k", "mt76", "wlsimlx"];
+pub const FROM_LINUX: &[&str] = &["rtw88", "rtw89", "ath9k", "ath10k", "mt76", "iwlwifi", "brcmsmac", "wlsimlx"];
 fn has_driver(name: &str) -> bool { PORTED.contains(&name) || FROM_LINUX.contains(&name) }
 
 pub struct Seen { pub bus: &'static str, pub vendor: u16, pub device: u16, pub location: String, pub driver: usize, pub oses: u8 }
@@ -39,6 +39,7 @@ fn oses(bits: u8) -> String {
     if bits & 1 != 0 { v.push("FreeBSD"); }
     if bits & 2 != 0 { v.push("OpenBSD"); }
     if bits & 4 != 0 { v.push("NetBSD"); }
+    if bits & 8 != 0 { v.push("Linux"); }
     v.join("/")
 }
 
@@ -46,14 +47,17 @@ fn report(bus: &'static str, v: u16, d: u16, loc: String) -> bool {
     let m = lookup(if bus == "usb" { ids::USB } else { ids::PCI }, v, d);
     if m.is_empty() { return false; }
     // prefer the native net80211 driver over a LinuxKPI one when both match
-    // (but MediaTek's: dev/pci/if_mwx.c says why)
-    let mt76 = crate::cmdline_arg("mt76") != Some("off");
-    let pick = m.iter().find(|(i, _)| if mt76 && m.iter().any(|(j, _)| ids::DRIVERS[*j].0 == "mt76") { ids::DRIVERS[*i].0 == "mt76" } else { !matches!(ids::DRIVERS[*i].0, "iwlwifi" | "rtw88" | "rtw89" | "mt76" | "ath10k" | "ath11k" | "ath12k") }).unwrap_or(&m[0]);
+    // (but MediaTek's: dev/pci/if_mwx.c says why; and the Intel cards of 2024: only
+    // a few of them have a radio for Wi-Fi 6E, which iwx takes)
+    let is = |i: usize, n: &str| ids::DRIVERS[i].0 == n;
+    let first = if crate::cmdline_arg("mt76") != Some("off") && m.iter().any(|(j, _)| is(*j, "mt76")) { "mt76" }
+        else if bus == "pci" && v == 0x8086 && matches!(d, 0x4d40 | 0x7740 | 0xa840) { "iwlwifi" } else { "" };
+    let pick = m.iter().find(|(i, _)| if first != "" { is(*i, first) } else { !matches!(ids::DRIVERS[*i].0, "iwlwifi" | "rtw88" | "rtw89" | "mt76" | "ath10k" | "ath11k" | "ath12k") }).unwrap_or(&m[0]);
     let (name, desc, fw, _) = ids::DRIVERS[pick.0];
     let others: Vec<&str> = m.iter().filter(|x| x.0 != pick.0).map(|x| ids::DRIVERS[x.0].0).collect();
     let ported = has_driver(name);
-    crate::klog!("wlan: {} {:04x}:{:04x} at {}: {} — BSD driver {}({}){}{}",
-        bus, v, d, loc, desc, name, oses(pick.1),
+    crate::klog!("wlan: {} {:04x}:{:04x} at {}: {} — {}driver {}({}){}{}",
+        bus, v, d, loc, desc, if pick.1 == 0 { "" } else { "BSD " }, name, oses(pick.1),
         if others.is_empty() { String::new() } else { alloc::format!(", also {}", others.join(", ")) },
         if ported { String::new() } else { alloc::format!("; native port pending{}", if fw.is_empty() { String::new() } else { alloc::format!(", needs {}", fw) }) });
     SEEN.lock().push(Seen { bus, vendor: v, device: d, location: loc, driver: pick.0, oses: pick.1 });

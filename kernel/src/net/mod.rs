@@ -27,6 +27,7 @@ pub mod conf;
 pub mod ct;
 pub mod mcast;
 pub mod netlink;
+pub mod nl80211;
 pub mod nft;
 pub mod route;
 pub mod socket;
@@ -213,13 +214,13 @@ pub fn poll() {
     }
     let t = crate::arch::pit::ticks();
     if t % 10 == 0 { tcp::timers(n); }
-    if t % 100 == 0 { wlan::periodic(n); }
+    let air = t % 100 == 0 && { wlan::periodic(n); nl80211::notify(n) };
     if t % 1000 == 0 { n.arp.expire(); n.nd.expire(); n.ct.expire(); n.frags.expire(now_ms()); n.icmp_tokens = ICMP_PER_SEC; ip6::periodic(n); }
     if t % 10_000 == 0 { n.filter.expire(); }
     n.drain_loopback();
     let told = netlink::uevents_waiting() && netlink::send_uevents(n);
     // links, addresses and routes that changed by themselves or by an ioctl
-    if t % 50 == 0 && netlink::notify(n) || told { drop(g); crate::proc::event(); }
+    if t % 50 == 0 && netlink::notify(n) || told || air { drop(g); crate::proc::event(); }
 }
 
 impl NetState {

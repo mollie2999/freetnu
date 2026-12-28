@@ -461,10 +461,13 @@ fn call(op: &mut Op, n: u64, a: [u64; 6]) -> Out {
 /// waits all the same, unless it says that it does not want to.
 fn waiting(op: &mut Op, n: u64, a: [u64; 6], ev: u16, dont: bool) -> Out {
     match call(op, n, a) {
+        // (after shutdown(SHUT_RD) nothing comes that one could wait for)
+        Done(EAGAIN, _) if !dont && ev == POLLIN && op.files[0].as_ref().is_some_and(deaf) => Done(if n == 288 { EINVAL } else { 0 }, 0),
         Done(EAGAIN, _) if !dont => match &op.files[0] { Some(f) if pollable(f) => Wait(Block::Files(alloc::vec![(f.clone(), ev)], 0)), _ => Done(EAGAIN, 0) },
         o => o,
     }
 }
+fn deaf(f: &FileRef) -> bool { let s = match &f.lock().kind { FileKind::Socket(s) => s.clone(), _ => return false }; crate::net::socket::deaf(&s) }
 fn pollable(f: &FileRef) -> bool { !matches!(&f.lock().kind, FileKind::Node(n) if matches!(n.inner.lock().kind, vfs::Kind::File(_) | vfs::Kind::Shm(_) | vfs::Kind::Dir(_))) }
 /// Has it positions one can read at?
 fn seekable(f: &FileRef) -> bool {

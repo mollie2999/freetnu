@@ -43,7 +43,7 @@ const G_ADDR6: u32 = 9;
 const G_ROUTE6: u32 = 11;
 
 /// What a program that does not read may let pile up.
-const QUEUE_MAX: usize = 1024;
+pub(super) const QUEUE_MAX: usize = 1024;
 
 const EPERM: i64 = -1;
 const ESRCH: i64 = -3;
@@ -61,7 +61,7 @@ pub(super) fn attr(v: &mut Vec<u8>, ty: u16, data: &[u8]) {
     v.extend_from_slice(data);
     align4(v);
 }
-fn attr32(v: &mut Vec<u8>, ty: u16, x: u32) { attr(v, ty, &x.to_le_bytes()); }
+pub(super) fn attr32(v: &mut Vec<u8>, ty: u16, x: u32) { attr(v, ty, &x.to_le_bytes()); }
 fn name_attr(v: &mut Vec<u8>, i: &Ifnet) { let mut n = i.name.as_bytes().to_vec(); n.push(0); attr(v, 3, &n); }
 
 pub(super) fn msg(ty: u16, flags: u16, seq: u32, pid: u32, body: &[u8]) -> Vec<u8> {
@@ -87,7 +87,7 @@ pub(super) fn find(d: &[u8], ty: u16) -> Option<&[u8]> {
     }
     None
 }
-fn find32(d: &[u8], ty: u16) -> Option<u32> { find(d, ty).and_then(|v| v.get(..4)).map(|v| u32::from_le_bytes([v[0], v[1], v[2], v[3]])) }
+pub(super) fn find32(d: &[u8], ty: u16) -> Option<u32> { find(d, ty).and_then(|v| v.get(..4)).map(|v| u32::from_le_bytes([v[0], v[1], v[2], v[3]])) }
 fn get32(d: &[u8], at: usize) -> u32 { d.get(at..at + 4).map_or(0, |v| u32::from_le_bytes([v[0], v[1], v[2], v[3]])) }
 
 // ------------------------------------------------------------ what there is
@@ -320,6 +320,8 @@ pub fn autobind(n: &mut NetState, id: usize) -> u32 {
     port
 }
 
+/// Families that have a name instead of a number: nl80211.rs.
+pub const GENERIC: u32 = 16;
 /// What nftables, iptables and conntrack use.
 pub const NETFILTER: u32 = 12;
 
@@ -347,12 +349,11 @@ pub fn request(n: &mut NetState, id: usize, data: &[u8], admin: bool, to: &Named
             0 if ty & 3 == 2 => get(n, ty, flags, &m[16..], &mut out),
             0 if !admin => Err(EPERM),
             0 => set(n, ty, flags, &m[16..], to).map(|_| ()),
-            // generic netlink: no family has a name here
-            16 => Err(-2),
+            GENERIC => super::nl80211::request(n, ty, flags & F_DUMP == F_DUMP, &m[16..], admin, &mut out),
             _ => Err(EOPNOTSUPP),
         };
         let mut replies = Vec::new();
-        let dump = ty & 3 == 2 && (flags & F_DUMP == F_DUMP || ty == GETADDR || ty == GETRULE);
+        let dump = proto == GENERIC && flags & F_DUMP == F_DUMP || proto == 0 && ty & 3 == 2 && (flags & F_DUMP == F_DUMP || ty == GETADDR || ty == GETRULE);
         match r {
             Ok(()) => {
                 // as much as fits a page goes together

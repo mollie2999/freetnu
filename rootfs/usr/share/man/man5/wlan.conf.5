@@ -35,6 +35,18 @@ An empty or missing
 marks an open network.
 The passphrase is kept as it was typed, in clear text: 8 to 63
 characters, or the 64 hexadecimal digits of the key.
+.Pp
+Where one signs in with a name (802.1X), the passphrase is
+.Ql eap:
+and after it, separated by tabs, the options that
+.Dq wifi connect
+was given, as
+.Ar name Ns = Ns Ar value :
+.Cm identity , password , anonymous , method , phase2 , ca , domain ,
+.Cm cert , key , key-password ,
+and
+.Cm pin ,
+the SHA-256 sum of the certificate that the server had the first time.
 .It Cm network Ar ssid passphrase
 The older form, with single blanks in place of the tabs.
 It is still read; the name cannot contain a blank.

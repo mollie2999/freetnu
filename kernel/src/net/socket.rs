@@ -261,9 +261,7 @@ fn close(n: &mut NetState, id: usize) -> Vec<FileRef> {
             super::unix::close(n, id, accept);
         }
         Domain::Inet | Domain::Inet6 if stype == SOCK_STREAM => {
-            // abort embryonic and unaccepted connections of a listener
-            let embryos = n.tcp.half_ids(id);
-            for c in accept.into_iter().chain(embryos) { tcp::abort(n, c); n.sockets.remove(&c); }
+            refuse(n, id, accept);
             tcp::close(n, id, reset);
         }
         _ => {}
@@ -272,6 +270,13 @@ fn close(n: &mut NetState, id: usize) -> Vec<FileRef> {
     n.raws.remove(&id);
     n.sockets.remove(&id);
     out
+}
+
+/// Abort the connections to a listener that nobody took (`accept`) and those
+/// whose handshake is still under way.
+fn refuse(n: &mut NetState, id: usize, accept: Vec<usize>) {
+    let embryos = n.tcp.half_ids(id);
+    for c in accept.into_iter().chain(embryos) { tcp::abort(n, c); n.sockets.remove(&c); }
 }
 
 fn want_v6(so: &Socket) -> bool { so.domain == Domain::Inet6 }
@@ -484,20 +489,42 @@ pub fn accept(s: &SocketRef) -> Result<Option<(SocketRef, Vec<u8>)>, i64> {
     })
 }
 
+/// Nobody can connect to this local socket any more: whoever waits in
+/// accept() for the next one does so in vain.
+pub fn deaf(s: &SocketRef) -> bool { s.with(|n| n.sockets.get(&s.id).is_some_and(|so| so.shut_rd)) }
+
 pub fn shutdown(s: &SocketRef, how: u32) -> i64 {
+    if how > 2 { return EINVAL; }
+    let (rd, wr) = (how != 1, how != 0);
     s.with(|n| {
         let Some(so) = n.sockets.get_mut(&s.id) else { return -9 };
-        if how == 0 || how == 2 { so.shut_rd = true; }
-        if how == 1 || how == 2 { so.shut_wr = true; }
-        let (domain, stype, connected) = (so.domain, so.stype, so.connected || so.state == SoState::Connected);
-        if !connected && stype == SOCK_STREAM { return ENOTCONN; }
-        if how >= 1 {
-            match domain {
-                Domain::Unix => super::unix::shutdown_write(n, s.id),
-                Domain::Inet | Domain::Inet6 if stype == SOCK_STREAM => tcp::shutdown_write(n, s.id),
-                _ => {}
+        let tcp = match so.domain {
+            Domain::Unix => {
+                so.shut_rd |= rd;
+                so.shut_wr |= wr;
+                if wr { super::unix::shutdown_write(n, s.id); }
+                return 0;
             }
+            Domain::Netlink | Domain::Packet => return EOPNOTSUPP,
+            Domain::Inet | Domain::Inet6 => so.stype == SOCK_STREAM,
+        };
+        if tcp && so.state == SoState::Listening {
+            // It stops listening and is a socket with an address again; a
+            // thread in accept() is told so. (SHUT_WR changes nothing.)
+            if rd {
+                so.state = SoState::Idle;
+                let accept = so.accept_q.drain(..).collect();
+                refuse(n, s.id, accept);
+                n.tcp.remove(&s.id);
+            }
+            return 0;
         }
+        if tcp && n.tcp.get(&s.id).is_some_and(|cb| cb.state == tcp::TcpState::SynSent) { tcp::drop_conn(n, s.id, tcp::ECONNRESET); return 0; }
+        so.shut_rd |= rd;
+        so.shut_wr |= wr;
+        // (without a connection too: who waits for a datagram is woken)
+        if !so.connected || so.state == SoState::Closed { return ENOTCONN; }
+        if tcp && wr { tcp::shutdown_write(n, s.id); }
         0
     })
 }
@@ -580,17 +607,19 @@ pub fn recv_n(s: &SocketRef, f: &FileRef, buf: &mut [u8], len: usize, flags: u32
         }
         if so.stype == SOCK_STREAM {
             if so.state == SoState::Listening { return Err(EINVAL); }
-            if so.shut_rd { return Ok(RecvResult { n: 0, from: None, fds: Vec::new(), truncated: false, pktinfo: None, hops: None, cred: None }); }
+            // (after shutdown(SHUT_RD) what is there can still be read, then it ends)
+            let shut = so.shut_rd;
             if !n.tcp.contains_key(&s.id) {
                 let e = so.error; so.error = 0;
-                if so.state == SoState::Idle { return Err(ENOTCONN); }
+                if so.state == SoState::Idle && !shut { return Err(ENOTCONN); }
                 return if e != 0 { Err(e) } else { Ok(RecvResult { n: 0, from: None, fds: Vec::new(), truncated: false, pktinfo: None, hops: None, cred: None }) };
             }
             let from = if peek { Some(so.peek_off.unwrap_or(0)) } else { None };
             so.want = 0;
-            if all && tcp::want(n, s.id, len.min(MAX_WANT)) { if let Some(so) = n.sockets.get_mut(&s.id) { so.want = len.min(MAX_WANT); } return Err(EMORE); }
+            if all && !shut && tcp::want(n, s.id, len.min(MAX_WANT)) { if let Some(so) = n.sockets.get_mut(&s.id) { so.want = len.min(MAX_WANT); } return Err(EMORE); }
             let r = tcp::recv(n, s.id, buf, len, from);
-            if r == EAGAIN { return Err(EAGAIN); }
+            if r == EAGAIN && !shut { return Err(EAGAIN); }
+            let r = if r == EAGAIN { 0 } else { r };
             if r > 0 { if let Some(so) = n.sockets.get_mut(&s.id) { so.looked(r as usize, peek); } }
             if r < 0 { if let Some(cb) = n.tcp.get_mut(&s.id) { if cb.error == r { cb.error = 0; } } if let Some(so) = n.sockets.get_mut(&s.id) { so.error = 0; } return Err(r); }
             return Ok(RecvResult { n: r, from: None, fds: Vec::new(), truncated: false, pktinfo: None, hops: None, cred: None });
@@ -625,7 +654,10 @@ pub fn recv_n(s: &SocketRef, f: &FileRef, buf: &mut [u8], len: usize, flags: u32
     match res {
         Ok(r) => Ok(r),
         Err(EMORE) => wait(f, crate::fs::file::POLL_ALL),
-        Err(EAGAIN) if !nonblock && flags & MSG_DONTWAIT == 0 => wait(f, POLLIN),
+        // (nothing comes any more after shutdown(SHUT_RD): threads are woken with that)
+        Err(EAGAIN) if !nonblock && flags & MSG_DONTWAIT == 0 => if s.with(|n| n.sockets.get(&s.id).is_some_and(|so| so.shut_rd)) {
+            Ok(RecvResult { n: 0, from: None, fds: Vec::new(), truncated: false, pktinfo: None, hops: None, cred: None })
+        } else { wait(f, POLLIN) },
         Err(e) => Err(Io::Done(e)),
     }
 }
@@ -739,23 +771,29 @@ fn poll_in(n: &NetState, s: &SocketRef) -> u16 {
             SoState::Connected => {
                 match n.tcp.get(&s.id) {
                     Some(cb) => {
-                        if cb.rcvbuf.len() >= so.lowat || cb.rcv_fin { r |= POLLIN; }
-                        if so.want != 0 && (cb.rcvbuf.len() >= so.want || cb.rcv_fin || cb.error != 0 || cb.state == tcp::TcpState::Closed) { r |= crate::fs::file::POLL_ALL; }
-                        if cb.rcv_fin { r |= POLLRDHUP; }
+                        if cb.rcvbuf.len() >= so.lowat { r |= POLLIN; }
+                        if so.want != 0 && (cb.rcvbuf.len() >= so.want || cb.rcv_fin || so.shut_rd || cb.error != 0 || cb.state == tcp::TcpState::Closed) { r |= crate::fs::file::POLL_ALL; }
+                        r |= ends(cb.rcv_fin || so.shut_rd, so.shut_wr);
                         if cb.error != 0 { r |= POLLERR | POLLHUP | POLLIN; }
                         if cb.state == tcp::TcpState::Closed { r |= POLLHUP | POLLIN; }
-                        if cb.sndbuf.len() < cb.sndcap / 2 + 1 && !cb.fin_pending { r |= POLLOUT; }
+                        // (a write after shutdown(SHUT_WR) does not wait, it fails)
+                        if cb.sndbuf.len() < cb.sndcap / 2 + 1 && !cb.fin_pending || so.shut_wr { r |= POLLOUT; }
                     }
                     None => r |= POLLIN | POLLHUP | crate::fs::file::POLL_ALL,
                 }
             }
         }
-        if so.shut_rd { r |= POLLIN; }
     } else {
         if !so.rq.is_empty() { r |= POLLIN; }
-        r |= POLLOUT;
+        r |= POLLOUT | ends(so.shut_rd, so.shut_wr);
     }
     r
+}
+/// What poll says of a socket that nothing comes into any more (`rd`), and
+/// nothing goes out of either (`wr`).
+pub(super) fn ends(rd: bool, wr: bool) -> u16 {
+    if !rd { return 0; }
+    POLLIN | POLLRDHUP | if wr { POLLHUP } else { 0 }
 }
 
 /// What changes when something arrives or the connection changes state, for
@@ -770,9 +808,10 @@ fn edge_in(n: &NetState, s: &SocketRef) -> (u64, u64) {
         None => (0, 0, 0, u64::MAX),
     };
     let gone = (so.domain == Domain::Unix && so.peer.is_none()) as u64;
+    let shut = so.shut_rd as u64 | (so.shut_wr as u64) << 1 | (so.peer.and_then(|p| n.sockets.get(&p)).is_some_and(|p| p.shut_rd) as u64) << 2;
     (fold(&[so.stream.len() as u64, so.rq.len() as u64, so.accept_q.len() as u64, so.nl_reply.len() as u64, so.peer_closed as u64,
-            so.shut_rd as u64, so.error as u64, state, gone, len, fin, err, ts]),
-     fold(&[so.error as u64, state, gone, err, (ts == u64::MAX) as u64]))
+            shut, so.error as u64, state, gone, len, fin, err, ts]),
+     fold(&[so.error as u64, state, gone, shut, err, (ts == u64::MAX) as u64]))
 }
 
 /// FIONREAD / SIOCINQ

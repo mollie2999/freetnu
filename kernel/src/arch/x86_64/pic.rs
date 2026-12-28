@@ -54,6 +54,13 @@ pub fn in_service(irq: u8) -> bool {
     }
 }
 
+/// The end of a request that went away before it was acknowledged. The second
+/// 8259 has nothing in service then, but the first one has: IRQ 2, through
+/// which the second one asks. Without its EOI no IRQ from 8 to 15 comes again.
+pub fn spurious(irq: u8) {
+    if irq >= 8 { unsafe { outb(0x20, 0x20); } }
+}
+
 /// Level-triggered (PCI) rather than edge-triggered (ISA), from the ELCR.
 pub fn level_triggered(irq: u8) -> bool {
     unsafe { (inb(0x4D0) as u16 | (inb(0x4D1) as u16) << 8) & (1 << irq) != 0 }

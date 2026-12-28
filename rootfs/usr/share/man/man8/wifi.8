@@ -1,5 +1,5 @@
 .\" FreeTNU manual page. BSD 2-Clause license, see LICENSE in the source tree.
-.Dd December 22, 2026
+.Dd December 28, 2026
 .Dt WIFI 8
 .Os
 .Sh NAME
@@ -19,6 +19,19 @@
 .Cm connect
 .Ar ssid
 .Op Ar passphrase Op Fl -no-save
+.Nm
+.Op Fl i Ar interface
+.Cm connect
+.Ar ssid
+.Fl -identity Ar name
+.Op Fl -stdin | Fl -password Ar password
+.Op Fl -anonymous Ar name
+.Op Fl -method Ar method
+.Op Fl -phase2 Ar method
+.Op Fl -ca Ar file | Cm system | none
+.Op Fl -domain Ar name
+.Op Fl -cert Ar file Fl -key Ar file Op Fl -key-password Ar password
+.Op Fl -no-save
 .Nm
 .Op Fl i Ar interface
 .Cm disconnect
@@ -55,8 +68,12 @@ joins one, gets an address for it with
 and remembers networks in
 .Xr wlan.conf 5
 so that the machine joins them again at boot.
-The kernel does the 802.11 work itself, including the WPA2 handshake
-and the encryption; there is no separate supplicant.
+The kernel does the 802.11 work itself, including the handshake
+and the encryption.
+Only for networks that ask for a user name does
+.Nm
+start the program of the package
+.Ql wpa_supplicant .
 .Pp
 The options, which may stand anywhere on the command line, are:
 .Bl -tag -width Ds
@@ -245,20 +262,83 @@ Everything else is the same; the messages say
 .Ql wifi .
 .Ss Security
 .Nm
-joins open networks and networks with WPA2-Personal: a pre-shared key
-and CCMP (AES) encryption.
-The passphrase has 8 to 63 characters; 64 hexadecimal digits are taken
+joins open networks, networks with a passphrase (WPA2-Personal and
+WPA3-Personal, CCMP encryption) and networks where one signs in with a
+name (802.1X).
+Networks without a passphrase that encrypt nevertheless (Enhanced Open, OWE)
+are joined like open ones.
+A passphrase has 8 to 63 characters; 64 hexadecimal digits are taken
 as the key itself.
 .Pp
-Not supported are WEP, which
+WEP, and WPA with TKIP only, are refused.
+.Ss Networks that ask for a user name
+Companies and universities (eduroam) have no passphrase for all, but a
+name and a password, or a certificate, for each.
 .Nm
-refuses, WPA with TKIP only, WPA2- and WPA3-Enterprise (802.1X), and
-networks that accept only WPA3-Personal (SAE).
-A scan cannot tell all of them apart: every network that announces
-RSN is listed as
-.Ql WPA2 ,
-and a protected network without RSN as
-.Ql WEP .
+asks for the name and the password when they are not given:
+.Bl -tag -width Ds
+.It Fl -identity Ar name
+The name, often with the domain:
+.Ql you@university.example .
+.It Fl -password Ar password , Fl -stdin
+The password; with
+.Fl -stdin
+it is read from standard input, where other users of the computer
+cannot see it.
+.It Fl -anonymous Ar name
+The name that is sent before the encryption begins, if it is another
+one.
+.It Fl -method Ar method
+.Ql peap ,
+.Ql ttls ,
+.Ql tls
+or
+.Ql pwd .
+Without it, the server chooses between the first two;
+with
+.Fl -cert
+it is
+.Ql tls .
+.It Fl -phase2 Ar method
+How the password is shown inside:
+.Ql mschapv2
+(the default),
+.Ql pap
+or
+.Ql gtc .
+.It Fl -ca Ar file
+The certificate of the authority that the server of the network must be
+signed by;
+.Cm system
+stands for all those of web browsers, and then
+.Fl -domain
+is needed;
+.Cm none
+checks nothing: whoever builds an access point with the same name gets
+the password.
+.It Fl -domain Ar name
+The name of the server must end in this.
+.It Fl -cert Ar file , Fl -key Ar file , Fl -key-password Ar password
+One's own certificate and its key.
+.El
+.Pp
+Without
+.Fl -ca ,
+the first connection sends no password at first: the server shows its
+certificate,
+.Nm
+prints its name and its SHA-256 sum and asks whether it is the right
+one (on a terminal).
+From then on it is the only one that is accepted for this network; when
+the network has a new one,
+.Cm forget
+the network and connect again.
+.Pp
+The process stays as long as the connection:
+.Pa /run/wifi-INTERFACE.log
+has what it says.
+A wrong password is tried once, since many servers lock an account
+after a few.
 .Ss Hardware
 The kernel drives the Intel Wi-Fi 6 and 6E adapters (AX200, AX201,
 AX210, AX211 and their relatives) with its

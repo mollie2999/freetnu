@@ -261,7 +261,7 @@ fn refresh(st: &mut St) {
             let mut ids = Vec::new();
             for (bssid, ch, rssi, sec, ssid) in seen {
                 // ("WPA2-PSK (CCMP)": of the network we are on, if the last scan missed it)
-                let sec = if sec.starts_with("WPA2-PSK") { String::from("WPA2") } else if sec.starts_with("WPA3-") { String::from("WPA3") } else { sec };
+                let sec = if sec.starts_with("WPA2-PSK") { String::from("WPA2") } else if sec.starts_with("WPA3-") { String::from("WPA3") } else if sec.starts_with("OWE") { String::from("OWE") } else { sec };
                 match st.aps.iter_mut().find(|a| a.bssid.eq_ignore_ascii_case(&bssid)) {
                     Some(a) => { a.ch = ch; a.rssi = rssi; a.sec = sec; if !ssid.is_empty() { a.ssid = ssid; } a.seen = now; ids.push(a.id); }
                     None => { st.next_ap += 1; st.aps.push(Ap { id: st.next_ap, bssid, ssid, ch, rssi, sec, seen: now }); ids.push(st.next_ap); }
@@ -360,6 +360,32 @@ fn wired_name(st: &St, dev: &str) -> String {
     format!("Wired connection {}", n)
 }
 
+/// 802.1X: what `wifi` keeps where others have their passphrase, and whether
+/// a network is of that kind.
+const EAP: &str = "eap:\t";
+fn field<'a>(e: &'a str, k: &str) -> &'a str { e.strip_prefix(EAP).unwrap_or("").split('\t').filter_map(|f| f.split_once('=')).find(|f| f.0 == k).map_or("", |f| f.1) }
+fn eap(st: &St, c: &Conn) -> bool { c.psk.starts_with(EAP) || c.psk.is_empty() && st.aps.iter().any(|a| a.ssid == c.ssid && a.sec.contains("EAP")) }
+/// ... from the settings that the desktop has for it. `old`: what was known.
+fn eap_from(x: &Val, old: &str) -> Option<String> {
+    let g = x.get("802-1x")?;
+    let mut f: Vec<(&str, String)> = Vec::new();
+    let text = |k: &str| g.get(k).and_then(|v| v.str()).map(String::from).filter(|v| !v.is_empty());
+    for (k, name) in [("identity", "identity"), ("password", "password"), ("anonymous", "anonymous-identity"), ("phase2", "phase2-auth"), ("domain", "domain-suffix-match"), ("key-password", "private-key-password")] { if let Some(v) = text(name) { f.push((k, v)); } }
+    if let Some(m) = g.get("eap").and_then(|e| e.items().first().and_then(|m| m.str()).map(String::from)) { f.push(("method", m)); }
+    for (k, name) in [("ca", "ca-cert"), ("cert", "client-cert"), ("key", "private-key")] {
+        let v = g.get(name).and_then(|b| b.bytes()).map(|b| String::from_utf8_lossy(&b).trim_end_matches('\0').to_string());
+        if let Some(p) = v.as_deref().and_then(|v| v.strip_prefix("file://")) { f.push((k, p.to_string())); }
+    }
+    if g.get("system-ca-certs").and_then(|v| v.bool()) == Some(true) { f.push(("ca", String::from("system"))); }
+    // secrets come alone from the password window; the certificate that was
+    // seen the first time stays as long as it is the same network
+    let same = f.iter().find(|f| f.0 == "identity").is_none_or(|i| i.1 == field(old, "identity"));
+    for k in ["identity", "password", "anonymous", "phase2", "domain", "key-password", "method", "ca", "cert", "key", "pin"] {
+        if !f.iter().any(|f| f.0 == k) && !field(old, k).is_empty() && (k == "pin" || k == "password" && same || f.iter().all(|f| matches!(f.0, "identity" | "password" | "key-password"))) { f.push((k, field(old, k).to_string())); }
+    }
+    Some(format!("{}{}", EAP, f.iter().map(|(k, v)| format!("{}={}", k, v.replace(['\t', '\n', '\r'], " "))).collect::<Vec<_>>().join("\t")))
+}
+
 fn conn_settings(st: &St, c: &Conn, secrets: bool) -> Val {
     let mut g: Vec<(&str, Vec<(&str, Val)>)> = Vec::new();
     match &c.wired {
@@ -373,12 +399,28 @@ fn conn_settings(st: &St, c: &Conn, secrets: bool) -> Val {
                 ("autoconnect", Val::B(true)), ("permissions", Val::A("s".into(), vec![]))]));
             let mut w = vec![("ssid", ay(c.ssid.as_bytes())), ("mode", s("infrastructure"))];
             let secured = !c.psk.is_empty() || st.aps.iter().any(|a| a.ssid == c.ssid && a.sec != "open");
+            let owe = c.psk.is_empty() && st.aps.iter().any(|a| a.ssid == c.ssid) && !st.aps.iter().any(|a| a.ssid == c.ssid && !matches!(a.sec.as_str(), "open" | "OWE"));
             if secured { w.push(("security", s("802-11-wireless-security"))); }
             g.push(("802-11-wireless", w));
             if secured {
                 // (a network with both is one with WPA2 for who asks: the kernel takes the better one)
                 let sae = { let mut l = st.aps.iter().filter(|a| a.ssid == c.ssid).peekable(); l.peek().is_some() && l.all(|a| a.sec == "WPA3") };
-                let mut sec = vec![("key-mgmt", s(if sae { "sae" } else { "wpa-psk" })), ("auth-alg", s("open")), ("psk-flags", Val::U(0))];
+                if eap(st, c) {
+                    let one = |k: &str| field(&c.psk, k).to_string();
+                    let mut x = vec![("eap", as_(&[if one("method").is_empty() { "peap" } else { field(&c.psk, "method") }])), ("identity", s(&one("identity"))),
+                        ("phase2-auth", s(if one("phase2").is_empty() { "mschapv2" } else { field(&c.psk, "phase2") })), ("password-flags", Val::U(0))];
+                    for (k, name) in [("anonymous", "anonymous-identity"), ("domain", "domain-suffix-match")] { if !one(k).is_empty() { x.push((name, s(&one(k)))); } }
+                    for (k, name) in [("ca", "ca-cert"), ("cert", "client-cert"), ("key", "private-key")] { if one(k).starts_with('/') { x.push((name, ay(format!("file://{}\0", one(k)).as_bytes()))); } }
+                    if one("ca") == "system" { x.push(("system-ca-certs", Val::B(true))); }
+                    if secrets { for (k, name) in [("password", "password"), ("key-password", "private-key-password")] { if !one(k).is_empty() { x.push((name, s(&one(k)))); } } }
+                    g.push(("802-11-wireless-security", vec![("key-mgmt", s("wpa-eap"))]));
+                    g.push(("802-1x", x));
+                    if c.stamp >= 1_000_000 { g[0].1.push(("timestamp", Val::T(c.stamp))); }
+                    g.push(("ipv4", vec![("method", s("auto"))]));
+                    g.push(("ipv6", vec![("method", s("ignore"))]));
+                    return asasv(g);
+                }
+                let mut sec = vec![("key-mgmt", s(if owe { "owe" } else if sae { "sae" } else { "wpa-psk" })), ("auth-alg", s("open")), ("psk-flags", Val::U(0))];
                 if secrets && !c.psk.is_empty() { sec.push(("psk", s(&c.psk))); }
                 g.push(("802-11-wireless-security", sec));
             }
@@ -674,7 +716,7 @@ fn ask_secret(bus: &mut Bus, st: &mut St, dev: u32, conn: u32, new_profile: bool
     // flags: ALLOW_INTERACTION (1) | REQUEST_NEW (2) after a failure
     let flags = 1 | if again { 2 } else { 0 };
     let serial = bus.call(&agent, "/org/freedesktop/NetworkManager/SecretAgent", "org.freedesktop.NetworkManager.SecretAgent", "GetSecrets",
-        &[settings, o(&p_conn(conn)), s("802-11-wireless-security"), as_(&["psk"]), Val::U(flags)]);
+        &if eap(st, &c) { [settings, o(&p_conn(conn)), s("802-1x"), as_(&["identity", "password"]), Val::U(flags)] } else { [settings, o(&p_conn(conn)), s("802-11-wireless-security"), as_(&["psk"]), Val::U(flags)] });
     st.ask = Some(Ask { serial, dev, conn, new_profile });
     true
 }
@@ -685,7 +727,7 @@ fn job_done(bus: &mut Bus, st: &mut St, code: i32) {
     let log = fs::read_to_string(JOBLOG).unwrap_or_default();
     let _ = sys::unlink(JOBLOG);
     if code == 0 { sys::klog("tnu-nmd: connected"); return; }
-    let reason = if log.contains("passphrase") { R_NO_SECRETS }
+    let reason = if log.contains("passphrase") || log.contains("needs a password") || log.contains("user name or password") { R_NO_SECRETS }
         else if log.contains("not found") || log.contains("not in range") { R_SSID_NOT_FOUND }
         else if log.contains("DHCP") { R_DHCP_FAILED }
         else if log.contains("handshake") { R_SUPPLICANT_FAILED }
@@ -710,6 +752,9 @@ fn disconnect(st: &mut St, dev: u32) {
     let name = d.name.clone();
     stop_dhcp(&name);
     if d.wifi {
+        // (a network with user names: wpa_supplicant goes with it)
+        let pid = fs::read_to_string(&format!("/run/wifi-{}.pid", name)).ok().and_then(|p| p.trim().parse::<i32>().ok()).filter(|p| *p > 1);
+        if let Some(p) = pid.filter(|p| fs::read_to_string(&format!("/proc/{}/comm", p)).is_ok_and(|c| c.trim() == "wpa_supplicant")) { sys::kill(p, 15); }
         let _ = net::text_ioctl(0x89F3, &name, &[]); // SIOCSWLANLEAVE
     }
     if let Some(a) = net::ifinfo(&name).and_then(|i| i.addr).filter(|a| *a != [0; 4]) { let _ = net::del_addr(&name, a); }
@@ -749,7 +794,8 @@ fn parse_settings(x: &Val, st: &St, ap: Option<&str>) -> Option<(String, Option<
         if let Some(a) = ap.and_then(|p| id_of(p, &format!("{}/AccessPoint", NM))).and_then(|i| st.aps.iter().find(|a| a.id == i)) { ssid = a.ssid.clone(); }
     }
     if ssid.is_empty() { return None; }
-    let psk = x.get("802-11-wireless-security").and_then(|w| w.get("psk")).and_then(|p| p.str()).map(String::from);
+    let old = st.conns.iter().find(|c| c.wired.is_none() && c.ssid == ssid).map_or("", |c| c.psk.as_str());
+    let psk = eap_from(x, old).or_else(|| x.get("802-11-wireless-security").and_then(|w| w.get("psk")).and_then(|p| p.str()).map(String::from));
     Some((ssid, psk, false))
 }
 
@@ -765,7 +811,8 @@ fn add_conn(st: &mut St, ssid: &str, psk: Option<String>, uuid: Option<&str>, sa
 }
 
 fn needs_psk(st: &St, c: &Conn) -> bool {
-    c.wired.is_none() && c.psk.is_empty() && st.aps.iter().any(|a| a.ssid == c.ssid && a.sec != "open")
+    if c.psk.starts_with(EAP) { return field(&c.psk, "identity").is_empty() || field(&c.psk, "password").is_empty() && field(&c.psk, "key").is_empty(); }
+    c.wired.is_none() && c.psk.is_empty() && st.aps.iter().any(|a| a.ssid == c.ssid && !matches!(a.sec.as_str(), "open" | "OWE"))
 }
 
 // ------------------------------------------------------------------ requests
@@ -1039,8 +1086,9 @@ fn handle(bus: &mut Bus, st: &mut St, cache: &mut Cache, m: &Msg) {
 /// The agent answered a GetSecrets request.
 fn secret_reply(bus: &mut Bus, st: &mut St, m: &Msg) {
     let Some(ask) = st.ask.take() else { return };
+    let old = st.conns.iter().find(|c| c.id == ask.conn).map_or("", |c| c.psk.as_str());
     let psk = if m.kind == dbus::RETURN {
-        m.args().first().and_then(|x| x.get("802-11-wireless-security")).and_then(|w| w.get("psk")).and_then(|p| p.str()).map(String::from)
+        m.args().first().and_then(|x| eap_from(x, old)).filter(|e| !field(e, "identity").is_empty()).or_else(|| m.args().first().and_then(|x| x.get("802-11-wireless-security")).and_then(|w| w.get("psk")).and_then(|p| p.str()).map(String::from))
     } else { None };
     match psk.filter(|p| p.len() >= 8) {
         Some(p) => {

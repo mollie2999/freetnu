@@ -43,6 +43,7 @@ pub fn sync() {
         for a in ATTRS { let _ = vfs::unlink(&format!("{}/{}", dir, a), false); }
         for c in COUNTERS { let _ = vfs::unlink(&format!("{}/statistics/{}", dir, c), false); }
         for l in ["subsystem", "device", "phy80211"] { let _ = vfs::unlink(&format!("{}/{}", dir, l), false); }
+        let _ = vfs::unlink(&format!("/sys/class/ieee80211/phy{}", idx), false);
         for d in ["/statistics", "/wireless", ""] { let _ = vfs::unlink(&format!("{}{}", dir, d), true); }
         false
     });
@@ -60,7 +61,10 @@ pub fn sync() {
             let _ = vfs::mkdir_p(&format!("{}/wireless", dir), 0o755, 0, 0);
             let phy = format!("phy{}", idx);
             let _ = vfs::mkdir_p(&format!("{}/ieee80211/{}", parent, phy), 0o755, 0, 0);
+            for (name, text) in [("index", format!("{}\n", idx)), ("name", format!("{}\n", phy))] { let _ = vfs::create(&format!("{}/ieee80211/{}/{}", parent, phy, name), Kind::File(text.into_bytes()), 0o444, 0, 0); }
             link(format!("{}/phy80211", dir), format!("../../ieee80211/{}", phy));
+            let _ = vfs::mkdir_p("/sys/class/ieee80211", 0o755, 0, 0);
+            link(format!("/sys/class/ieee80211/{}", phy), format!("../..{}/ieee80211/{}", &parent["/sys".len()..], phy));
         }
         link(format!("/sys/class/net/{}", name), format!("../..{}", &dir["/sys".len()..]));
         super::uevent("add", &dir, "net", &format!("INTERFACE={}\nIFINDEX={}", name, idx));

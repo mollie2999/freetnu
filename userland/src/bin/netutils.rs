@@ -307,6 +307,14 @@ fn dhcp_exchange(fd: i32, ifname: &str, mac: &[u8; 6], xid: u32, mtype: u8, req:
 const NETCONF: &str = "/etc/network.conf";
 const WLANCONF: &str = "/etc/wlan.conf";
 
+/// A question that got lost is asked again after a second at most, and given
+/// up after five. (Without this it takes 2.5 s with musl and 5 s with glibc:
+/// on a wireless network that loses a few packets the pages stood still that
+/// long, now and then.) musl takes the first time and number of the line and
+/// divides the one by the other, glibc the last ones, a time for each attempt.
+/// The same line is in /etc/bootd/scripts/network.sh.
+const ASK_AGAIN: &str = "options timeout:5 attempts:7 timeout:1 attempts:5\n";
+
 fn apply_lease(ifname: &str, l: &Lease, old: Option<[u8; 4]>) {
     if let Some(o) = old { if o != l.ip { net::del_addr(ifname, o); } }
     net::set_addr(ifname, l.ip, prefix_of(l.mask));
@@ -320,6 +328,7 @@ fn apply_lease(ifname: &str, l: &Lease, old: Option<[u8; 4]>) {
         l.dns.iter().map(|d| ip4(*d)).chain(net::text_ioctl(0x89F5, "", &[]).unwrap_or_default().lines().map(|d| d.trim().to_string()).filter(|d| !d.is_empty())).collect()
     };
     for d in &dns { rc.push_str(&format!("nameserver {}\n", d)); }
+    rc.push_str(ASK_AGAIN);
     let _ = fs::write("/etc/resolv.conf", rc.as_bytes());
     let _ = fs::mkdir_p("/var/db", 0o755);
     let _ = fs::write(&format!("/var/db/dhclient.leases.{}", ifname), format!("ip {}\nmask {}\nrouter {}\nserver {}\nlease {}\n", ip4(l.ip), ip4(l.mask), l.router.map(ip4).unwrap_or_default(), ip4(l.server), l.lease).as_bytes());
