@@ -546,7 +546,7 @@ fn exit_one(procs: &mut BTreeMap<u32, Process>, pid: u32, status: i32, todo: &mu
         return;
     }
     if p.kill.take().is_some() { KILLS.fetch_sub(1, Ordering::Relaxed); }
-    p.state = State::Zombie(status);
+    crate::futex::leave(pid, &core::mem::replace(&mut p.state, State::Zombie(status)));
     nudge(p);
     if p.uring.waiting() { crate::syscall::uring::leave(p, true); }
     // whoever waits for it, or for a file it had
@@ -1091,6 +1091,7 @@ fn level(p: &Process) -> u8 {
     if p.rtprio == 0 || !matches!(p.policy, 1 | 2) { return 0; }
     if FAST_US.load(Ordering::Relaxed) > 950_000 * crate::arch::smp::count() as u64 && pit::uptime_us() / 1_000_000 == FAST_SECOND.load(Ordering::Relaxed) { 0 } else { p.rtprio }
 }
+/// What they had of this second.
 static FAST_US: AtomicU64 = AtomicU64::new(0);
 static FAST_SECOND: AtomicU64 = AtomicU64::new(0);
 fn fast_ran(us: u64) {
@@ -1332,7 +1333,7 @@ pub fn schedule(frame: *mut TrapFrame) -> *mut TrapFrame {
     let p = procs.get_mut(&next).unwrap();
     // woken by a signal, not by its condition
     if !met { p.interrupted = true; c.rem = p.rem != 0; }
-    p.state = State::Running;
+    crate::futex::leave(next, &core::mem::replace(&mut p.state, State::Running));
     p.on_cpu = me as u32 + 1;
     c.hurry = level(p) > 0;
     c.kthread = p.kthread;
