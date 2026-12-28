@@ -62,6 +62,13 @@ run on it, from `bash` and `curl` to KDE Plasma 6 and Firefox.
    ```bash
    sudo dd if=FreeTNU-<version>-x86_64-<edition>.iso of=/dev/sdX bs=4M status=progress && sync
    ```
+   On Windows use a program that writes the image as it is and checks it
+   afterwards, such as balenaEtcher (in Rufus choose "DD Image mode"). A
+   download with the right SHA-256 says nothing about the stick: this compares
+   what is really on it and prints nothing when it is the same.
+   ```bash
+   sudo cmp -n "$(stat -c %s FreeTNU-<version>-x86_64-<edition>.iso)" FreeTNU-<version>-x86_64-<edition>.iso /dev/sdX
+   ```
 3. **Boot it.** Log in as `liveuser` (no password) or `root` (password `freetnu`).
 4. **Connect to Wi-Fi.**
    ```bash

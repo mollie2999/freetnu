@@ -59,11 +59,32 @@ pub fn name() -> Option<String> {
     Some(n)
 }
 
-/// Read the file on the stick.
+/// Read the file on the stick. (Not every stick answers the first time.)
 pub fn read(off: u64, buf: &mut [u8]) -> bool {
     if name().is_none() { return false; }
     let (dev, at) = match FOUND.lock().as_ref() { Some(f) => (f.dev, f.at.clone()), None => return false };
-    volume::read_pieces(dev, &at, off, buf)
+    for t in 0..3 {
+        if volume::read_pieces(dev, &at, off, buf) { return true; }
+        crate::klog!("\x1b[33minitramfs: {} bytes at {:#x} of the image could not be read ({} of 3)\x1b[0m", buf.len(), off, t + 1);
+        crate::arch::pit::udelay(100_000);
+    }
+    false
+}
+
+/// The image makes no sense at the byte `at`, neither in memory nor on the
+/// stick: whose fault is it?
+pub fn compare(raw: &[u8], at: usize) -> String {
+    let Some(on) = name() else { return String::from("the image is damaged in memory, and the stick was not found again") };
+    let from = (at & !4095).min(raw.len());
+    let old = &raw[from..raw.len().min(from + 4096)];
+    let place = format!("{} of {} MiB", at >> 20, raw.len() >> 20);
+    let (mut a, mut b) = (alloc::vec![0u8; old.len()], alloc::vec![0u8; old.len()]);
+    if !read(from as u64, &mut a) || !read(from as u64, &mut b) { return format!("{} cannot be read at {}", on, place); }
+    crate::klog!("initramfs: at {:#x} the memory has {:02x?}, {} has {:02x?}", at, &old[(at - from).min(old.len())..][..16.min(raw.len() - at)], on, &a[(at - from).min(a.len())..][..16.min(raw.len() - at)]);
+    if a != b { return format!("{} cannot be read at {}: it says something else each time", on, place); }
+    if a != old { return format!("the image is damaged at {}, in memory and on {} in different ways", place, on); }
+    let what = if a.iter().all(|c| *c == 0) { ", there are only zeros" } else if a.iter().all(|c| *c == 0xff) { ", nothing was written there" } else { "" };
+    format!("the copy on {} is damaged at {}{}", on, place, what)
 }
 
 /// `raw[from..to]` as it is on the stick; Err: why there is nothing better

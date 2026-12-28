@@ -45,6 +45,7 @@ pub fn load(data: &[u8], bodies: Bodies) -> Stats {
         let h = &data[off..off + 512];
         if h.iter().all(|&b| b == 0) { break; }
         let size = octal(&h[124..136]) as usize;
+        if size > 1 << 40 { crate::klog!("\x1b[31minitramfs: no tar header at {:#x}\x1b[0m", at); break; }
         let typ = h[156];
         let mode = octal(&h[100..108]) as u32 & 0o7777;
         let uid = octal(&h[108..116]) as u32;
@@ -128,12 +129,12 @@ pub fn gunzip(gz: &'static [u8]) -> Result<Unpacked, String> {
     // the trailer has it, if this is a single member
     let plain = matches!(member(gz), Some((_, None, _)));
     let mut known = walk(gz.len(), &mut |at, b| { b.copy_from_slice(&gz[at..at + b.len()]); true });
-    if known.is_none() && !plain {
-        crate::klog!("\x1b[33minitramfs: the image is damaged in memory: looking for it on the stick or disc\x1b[0m");
+    if let (Err(at), false) = (&known, plain) {
+        crate::klog!("\x1b[33minitramfs: the image is damaged in memory at {:#x} of {:#x}: looking for it on the stick or disc\x1b[0m", at, gz.len());
         known = walk(gz.len(), &mut |at, b| super::medium::read(at as u64, b));
-        if known.is_none() { return Err(match super::medium::name() { Some(on) => alloc::format!("corrupt gzip data, and {} has the same", on), None => String::from("corrupt gzip data, and the stick was not found again") }); }
+        if let Err(at) = known { return Err(super::medium::compare(gz, at)); }
     }
-    if let Some((parts, size, index, n)) = known {
+    if let Ok((parts, size, index, n)) = known {
         if !index.is_empty() {
             let (a, n) = together(gz, index, n)?;
             return Ok(Unpacked::Packed(parts, size, (a, n, pages(n))));
@@ -183,28 +184,31 @@ fn member(d: &[u8]) -> Option<(usize, Option<usize>, bool)> {
 
 /// The members of the contents and of the index, each with their length. The
 /// file is `size` bytes long and read with `get`: a little for each member.
-fn walk(size: usize, get: &mut dyn FnMut(usize, &mut [u8]) -> bool) -> Option<(Vec<Part>, u64, Vec<Part>, u64)> {
+/// Err: where it goes wrong.
+fn walk(size: usize, get: &mut dyn FnMut(usize, &mut [u8]) -> bool) -> Result<(Vec<Part>, u64, Vec<Part>, u64), usize> {
     // the end of one member (sum, length) and the beginning of the next
     const END: usize = 8;
     let mut b = [0u8; END + 512];
     let (mut at, mut sum, mut lists) = (0, [0usize; 2], [Vec::new(), Vec::new()]);
-    if !get(0, &mut b[END..END + size.min(512)]) { return None; }
+    if !get(0, &mut b[END..END + size.min(512)]) { return Err(0); }
     while at < size && b[END] != 0 {
-        let (head, n, index) = member(&b[END..END + (size - at).min(512)])?;
-        let n = n.filter(|n| *n >= head + 8 && *n <= size - at)?;
+        let (head, n, index) = member(&b[END..END + (size - at).min(512)]).ok_or(at)?;
+        let n = n.filter(|n| *n >= head + 8 && *n <= size - at).ok_or(at)?;
         let (from, k) = (at + n - END, index as usize);
         b.fill(0);
-        if !get(from, &mut b[..(size - from).min(END + 512)]) { return None; }
+        if !get(from, &mut b[..(size - from).min(END + 512)]) { return Err(from); }
         let word = |i: usize| u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
         let (crc, len) = (word(0), word(4) as usize);
         // (no deflate packs more than 1032 to 1)
-        if len > n * 1032 { return None; }
+        if len > n * 1032 { return Err(from); }
         lists[k].push(Part { data: at + head, end: from, to: sum[k], len, crc });
         sum[k] += len;
         at += n;
     }
+    // a few zeros at the end are padding; more: the rest was never written
+    if size.saturating_sub(at) > 65536 { return Err(at); }
     let [parts, index] = lists;
-    Some((parts, sum[0] as u64, index, sum[1] as u64))
+    Ok((parts, sum[0] as u64, index, sum[1] as u64))
 }
 
 /// What the processors share while they unpack the members side by side.

@@ -428,7 +428,12 @@ extern "C" fn kmain() -> ! {
             // (neither gzip nor tar: its beginning was read badly, perhaps)
             let packed = |d: &[u8]| d[0] == 0x1f && d[1] == 0x8b;
             let mut first = [0u8; 2];
-            if data.len() > 512 && (packed(data) || &data[257..262] != b"ustar" && fs::medium::read(0, &mut first) && packed(&first)) {
+            let known = data.len() > 512 && (packed(data) || &data[257..262] == b"ustar");
+            if !known && data.len() > 512 && i == 0 && !(fs::medium::read(0, &mut first) && packed(&first)) {
+                let e = fs::medium::compare(raw, 0);
+                klog!("\x1b[31minitramfs: {}\x1b[0m", e); why = Some(e); continue;
+            }
+            if data.len() > 512 && (packed(data) || packed(&first)) {
                 let t0 = crate::arch::pit::uptime_us();
                 match fs::initrd::gunzip(data) {
                     Ok(Unpacked::Whole(a, n)) => {
@@ -478,10 +483,10 @@ extern "C" fn kmain() -> ! {
             if let Some(r) = cmdline_arg("root").filter(|_| !root_loaded) { cannot("The disk with the system was not found, or it cannot be read.", "Check that it is connected, then turn the computer off and on again.", alloc::format!("the root filesystem {} was not found, and there is nothing else to start ({} disks)", r, ndisks)); }
             if let Some(e) = why {
                 let (tf, _) = mm::pmm::stats();
-                let why = alloc::format!("the live system cannot start: {} ({} MiB of memory; the desktop edition needs 4 GB, installed 2)", e, tf / 256);
-                if e.starts_with("not enough memory") { cannot("This computer has too little memory to start the system from here.", "4 GB are needed. Once it is installed, 2 GB are enough.", why); }
+                let why = alloc::format!("the live system cannot start: {}", e);
+                if e.starts_with("not enough memory") { let why = alloc::format!("{} ({} MiB of memory; the desktop edition needs 4 GB, installed 2)", why, tf / 256); cannot("This computer has too little memory to start the system from here.", "4 GB are needed. Once it is installed, 2 GB are enough.", why); }
                 if why.contains("not found again") || why.contains("cannot be read") { cannot("The system could not be read from this stick or disc.", "Try another USB port of the computer, then write the stick again.", why); }
-                cannot("The system on this stick or disc is damaged.", "Write it again, or use another stick.", why);
+                cannot("The system on this stick or disc is damaged.", "Write it again with a program that checks it afterwards (balenaEtcher does), or use another stick.", why);
             }
             cannot("The system on this computer is damaged and cannot start.", "Start from the installation stick to repair it.", alloc::format!("no working init found (error {}): try the boot option init=", e));
         }
