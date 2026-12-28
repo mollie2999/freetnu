@@ -532,6 +532,7 @@ fn handle(key: usize, nr: u32, b: &mut [u8]) -> i64 {
         }
         0xB0 => { // PAGE_FLIP
             need!(24);
+            super::latency::used();
             if r32(b, 0) != CRTC { return -2; }
             let fb = r32(b, 4);
             let flags = r32(b, 8);

@@ -34,6 +34,7 @@ pub mod gfxtest;
 pub mod gfxsysfs;
 pub mod aml;
 pub mod laptop;
+pub mod latency;
 pub mod touchpad;
 pub mod ps2pad;
 pub mod sound;

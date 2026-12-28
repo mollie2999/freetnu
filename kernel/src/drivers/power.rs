@@ -372,22 +372,35 @@ fn deepest() -> Option<u32> {
 struct Nap { usual: AtomicU32, since: AtomicU64 }
 static NAPS: [Nap; crate::arch::smp::MAX_CPUS] = [const { Nap { usual: AtomicU32::new(0), since: AtomicU64::new(0) } }; crate::arch::smp::MAX_CPUS];
 
-/// The states below HLT, and how long a processor has to be idle to gain from
-/// each: the deeper, the more it saves (from C6 a core is without power, from
+/// A state below HLT: how long a processor has to be idle to gain from it, how
+/// long it takes to come back (both µs), and its number for MWAIT.
+type Rest = (u32, i32, u32);
+/// The states of this machine: the deeper, the more it saves (from C6 a core is without power, from
 /// C8 on the parts of the chip around the cores too), and the longer it takes
 /// to come back, C10 up to a millisecond. Only where the clock and the timer
 /// of the processor go on in them (invariant TSC, ARAT). `cstate=1`: HLT only.
-fn states() -> &'static [(u32, u32)] {
+fn states() -> &'static [Rest] {
     use crate::arch::cpu::{cpuid, vendor};
-    static S: spin::Once<alloc::vec::Vec<(u32, u32)>> = spin::Once::new();
+    static S: spin::Once<alloc::vec::Vec<Rest>> = spin::Once::new();
     S.call_once(|| {
         let mut vb = [0u8; 12];
         let good = crate::cmdline_arg("cstate") != Some("1") && deepest().is_some() && vendor(&mut vb) == "GenuineIntel"
             && cpuid(6, 0).eax & 1 << 2 != 0 && cpuid(0x8000_0000, 0).eax >= 0x8000_0007 && cpuid(0x8000_0007, 0).edx & 1 << 8 != 0;
         if !good { return alloc::vec::Vec::new(); }
         let has = cpuid(5, 0).edx;
-        [(3u32, 600u32, 0x20u32), (5, 5_000, 0x40), (7, 30_000, 0x60)].iter().filter(|s| has >> (4 * s.0) & 15 != 0).map(|s| (s.1, s.2)).collect()
+        RESTS.iter().filter(|s| has >> (4 * (s.2 >> 4) + 4) & 15 != 0).copied().collect()
     })
+}
+/// C6, C8, C10
+const RESTS: [Rest; 3] = [(600, 100, 0x20), (5_000, 250, 0x40), (30_000, 1_000, 0x60)];
+/// The deepest one that is worth it for an idle time of `usual` µs, if coming
+/// back may take `most` µs.
+fn choose(of: &[Rest], usual: u32, most: i32) -> Option<u32> { of.iter().rev().find(|s| usual >= s.0 && s.1 <= most).map(|s| s.2) }
+/// (Only real processors have these states: at least the choice is looked at.)
+pub fn self_test() -> bool {
+    let c = |usual, most| choose(&RESTS, usual, most);
+    c(100, i32::MAX).is_none() && c(1_000, i32::MAX) == Some(0x20) && c(9_000, i32::MAX) == Some(0x40) && c(90_000, i32::MAX) == Some(0x60)
+        && c(90_000, 150) == Some(0x20) && c(90_000, 300) == Some(0x40) && c(90_000, 20).is_none() && c(90_000, 0).is_none()
 }
 
 /// An idle time is over: what was it like?
@@ -410,7 +423,7 @@ pub fn rest() {
         // (its timer is set for the next sleep that ends here: no longer than that)
         let sure = (crate::proc::alarm::next().saturating_sub(crate::arch::pit::uptime_ns()) / 1000).min(u32::MAX as u64) as u32;
         let usual = n.usual.load(Relaxed).min(sure).min(if id == 0 { STEP.load(Relaxed) * 1000 } else { u32::MAX });
-        states().iter().rev().find(|s| usual >= s.0).map(|s| s.1)
+        choose(states(), usual, super::latency::limit())
     };
     n.since.store(crate::arch::pit::uptime_us().max(1), Relaxed);
     match hint {

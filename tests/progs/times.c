@@ -192,8 +192,24 @@ static void signals(void) {
     sigprocmask(SIG_SETMASK, &o, 0);
 }
 
+/* How long a processor may take to wake up: the smallest wish of those who
+ * have the file open counts. */
+static int wish(int f) { int v = -1; return pread(f, &v, 4, 0) == 4 || read(f, &v, 4) == 4 ? v : -1; }
+static void rests(void) {
+    int a = open("/dev/cpu_dma_latency", O_RDWR), b = open("/dev/cpu_dma_latency", O_RDWR), v = 50;
+    OK(a >= 0 && b >= 0, "%d", errno); OK(wish(a) == 2000000000, "%d", wish(a));
+    OK(write(a, &v, 4) == 4 && wish(b) == 50, "%d", wish(b));
+    OK(write(b, "0x00000014", 10) == 10 && wish(a) == 20, "%d", wish(a));
+    OK(write(b, "what", 5) == -1 && errno == EINVAL && wish(a) == 20, "%d", wish(a));
+    ns_t t = now(); usleep(5000); t = now() - t; OK(t >= 5 * MS, "%lld", t);
+    close(b); OK(wish(a) == 50, "%d", wish(a));
+    pid_t c = fork(); if (!c) { setgid(1000); setuid(1000); _exit(open("/dev/cpu_dma_latency", O_RDWR) >= 0); }
+    int st; waitpid(c, &st, 0); OK(st == 0, "anybody may open it");
+    close(a); a = open("/dev/cpu_dma_latency", O_RDWR); OK(wish(a) == 2000000000, "%d", wish(a)); close(a);
+}
+
 int main(int n, char **v) {
     setvbuf(stdout, 0, _IOLBF, 0);
-    sleeps(); slack(); timers(); words(); signals(); if (!getuid()) clocks();
+    sleeps(); slack(); timers(); words(); signals(); if (!getuid()) { clocks(); rests(); }
     puts(bad ? "TIMES-BAD" : "TIMES-OK"); return bad != 0;
 }

@@ -74,10 +74,22 @@ so that one that never stops leaves the others something. `SCHED_RESET_ON_FORK`
 works as on Linux: what the task starts is ordinary again. Without
 `CAP_SYS_NICE` the limit `RLIMIT_RTPRIO` (`ulimit -r`) says how high one may go.
 
+The sessions that the login screen starts have a limit of 20
+(`/etc/bootd/scripts/sddm.sh`; an update brings it to installed systems too): KWin
+then takes `SCHED_RR` 1 for itself, PipeWire and WirePlumber `SCHED_FIFO` 20 for
+the threads that carry the sound. What they start is ordinary. `chrt -p PID` shows it.
+
 Sixteen busy programs beside a desktop that draws an animation, in QEMU with six
 emulated CPUs: 12 pictures a second with ordinary priority, the longest pause
 158 ms; 53 a second with `SCHED_RR`, the longest pause 29 ms (55 and 25 ms with
 nothing else running).
+
+A processor with nothing to do sleeps, and the deeper it does the longer it needs
+to come back: up to a millisecond on Intel's. The two deepest steps are left out
+while somebody uses the machine (input or a new picture in the last 100 ms). A
+program that wants it faster holds `/dev/cpu_dma_latency` open and writes how many
+microseconds it can bear (four bytes, or hexadecimal digits); the smallest number
+counts until the file is closed. `cstate=1` on the boot line leaves out all of them.
 
 `/proc/lock_stat` shows how long the kernel's lock was held for what, and how
 long processors waited for it: in the queue, and (`first_`) before it.
