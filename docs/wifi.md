@@ -239,7 +239,7 @@ and small computers, by OpenBSD's driver for the same MAC (dwqe); and about sixt
 have a chip with a driver under a number that the driver does not know (`pci_alias` in
 `kernel/compat/bsd/freetnu/pci_machdep.c`, `usb_alias` in `usb.c`).
 
-And ten of FreeBSD's, for the cards of servers that OpenBSD has none for. They are images of
+And thirteen of FreeBSD's, for the cards of servers that OpenBSD has none for. They are images of
 their own (`tools/mkfbsd.py`), loaded when the card is there and no other driver has taken it:
 
 | Image | Cards |
@@ -248,18 +248,23 @@ their own (`tools/mkfbsd.py`), loaded when the card is there and no other driver
 | `qlnxe` | QLogic FastLinQ QL41xxx and QL45xxx, 10 to 100 gigabit |
 | `qlxgb`, `qlxgbe` | QLogic 8200 and 8300 |
 | `sfxge` | Solarflare SFC9000, 9100, 9200, 9250 |
-| `cxgb` | Chelsio T3 (S3xx, N3xx) |
+| `cxgb`, `cxgbe` | Chelsio T3 (S3xx, N3xx); T4, T5 and T6 (T420, T520, T580, T6225, T62100 and the others), 1 to 100 gigabit |
+| `enic` | Cisco's VIC of UCS servers |
+| `axgbe` | the 10-gigabit controller in AMD's EPYC 3000 and Ryzen Embedded V1000 |
 | `liquidio` | Cavium LiquidIO CN2350 and CN2360, with its firmware in `/lib/firmware` |
 | `ena`, `gve`, `mana` | the virtual cards of Amazon's, Google's and Microsoft's clouds |
 
 `gve` has been tried whole, on a simulated card (`tests/qemu/fbsd.txt`): two queues each way,
 60 MB in both directions, four transfers at once, down and up. That is also the test of what
-all ten stand on. The others have been tried only as far as a card that does not answer
+all of them stand on. `enic` and `axgbe` need FreeBSD's `iflib` besides, of which FreeTNU has
+a smaller one of its own; that has passed the same test with two other drivers of FreeBSD's
+that use it (for VMware's and an Intel card, which QEMU has; they are not in FreeTNU, as
+OpenBSD's serve those cards). The others have been tried only as far as a card that does not answer
 (`tests/qemu/deadnic.txt`): the driver finds it, gives up, and the system goes on. **None has
 met a real card yet.** `NAME=off` on the kernel's command line keeps one away.
 
-Without a driver: AMD's 10-gigabit controller in the processor (xgbe), Mellanox's ConnectX-3
-and older, Chelsio's T4 and later, Cisco's.
+Without a driver: Mellanox's ConnectX-3 and older, Chelsio's T7, and some that are rare
+(Netronome, Pensando, Huawei's hinic, Fungible, Wangxun's 10-gigabit, NetXen, QLogic's 3000).
 
 ## USB network adapters and phones
 

@@ -332,6 +332,7 @@ def main():
     for bus, v, p, drv, desc in LINUX:
         entries[bus, v, p][drv].add("linux")
         entries[bus, v, p].setdefault("@desc", desc)
+    entries["pci", 0x168c, 0x001d]["ath"].add("openbsd"); entries["pci", 0x168c, 0x001d]["@desc"] = "Atheros AR2417"     # (ar5xxx.c)
     # numbers that our copies of OpenBSD's drivers know besides its own (dev/pci/if_iwm.c, if_iwx.c)
     for drv, products in {"iwm": (0x24f5, 0x24f6, 0x271b, 0x271c, 0x30dc), "iwx": (0x2729, 0x4d40, 0xa840)}.items():
         for p in products: entries[("pci", 0x8086, p)][drv].add("openbsd")

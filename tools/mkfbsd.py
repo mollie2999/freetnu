@@ -34,15 +34,16 @@ IMAGES = {
     "cxgbe": (["dev/cxgbe", "dev/cxgbe/common"], [], "", "1425 4400 4401 4402 4403 4404 4405 4406 4407 4408 4409 440a 440e "
               "5400 5401 5402 5403 5407 5409 540a 540d 540e 5410 5411 5412 5414 5415 5418 5419 541a 541b 5483 5484 "
               "6400 6401 6402 6403 6404 6405 6406 6407 6408 6409 640d 6410 6411 6414 6415 6480 6481 6482 6483 6484"),
+    "enic": (["dev/enic", "dev/iflib"], [], "", "1137 0043 0071"),
+    "axgbe": (["dev/axgbe", "dev/iflib"], [], "", "1022 1458 1459"),
     "liquidio": (["dev/liquidio", "dev/liquidio/base"], [], "", "177d 9702"),
 }
 ASKS = re.compile(r'^[ \t]*#[ \t]*include[ \t]*(?:<([^>]+)>|"([^"]+)")', re.M)
 
-def shadow(work, dirs):
-    """Headers for what the drivers in `dirs` include and do not have themselves."""
+def shadow(work, families):
+    """Headers for what the drivers of each family include and do not have themselves (what a family has comes first in its search)."""
     made = set()
-    top = [f"{TOP}/{d}" for d in dirs]
-    for d in top:
+    for top, d in [([f"{TOP}/{d}" for d in ds], f"{TOP}/{d}") for ds in families for d in ds]:
         for p, _, files in os.walk(d):
             for f in files:
                 if not f.endswith((".c", ".h")): continue
@@ -82,7 +83,7 @@ def main():
     for l in ("machine", "amd64"):
         if not os.path.islink(f"{work}/inc/{l}"): os.symlink(f"{SRC}/machine", f"{work}/inc/{l}")
     os.makedirs(f"{work}/shadow", exist_ok=True)
-    shadow(work, [d for n in names for d in IMAGES[n][0]])
+    shadow(work, [IMAGES[n][0] for n in names])
     bsd = [f"-I{SRC}/freetnu/include", f"-I{SRC}/freetnu/gen/opt", f"-I{work}/inc", f"-I{SRC}", f"-I{SRC}/arch"]
     since = max(os.path.getmtime(p) for p in (os.path.abspath(__file__), mkkmod.__file__))
     base = [mkkmod.CLANG] + mkkmod.CFLAGS + ["-ffunction-sections", "-fdata-sections", f"-ffile-prefix-map={SRC}=sys"]

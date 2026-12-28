@@ -203,15 +203,16 @@ pci	168c:000b	ath	freebsd	Atheros AR5416 AR9130	no
 pci	168c:0011	ath	freebsd,openbsd	Atheros AR5311
 pci	168c:0012	ath	freebsd,openbsd	Atheros AR5211
 pci	168c:0013	ath	freebsd,openbsd	Atheros AR5212
-pci	168c:0014	ath	freebsd	Atheros AR5212 0014	no
-pci	168c:0015	ath	freebsd	Atheros AR5212 0015	no
-pci	168c:0016	ath	freebsd	Atheros AR5212 0016	no
-pci	168c:0017	ath	freebsd	Atheros AR5212 0017	no
-pci	168c:0018	ath	freebsd	Atheros AR5212 0018	no
-pci	168c:0019	ath	freebsd	Atheros AR5212 0019	no
+pci	168c:0014	ath	freebsd,openbsd	Atheros AR5212 0014
+pci	168c:0015	ath	freebsd,openbsd	Atheros AR5212 0015
+pci	168c:0016	ath	freebsd,openbsd	Atheros AR5212 0016
+pci	168c:0017	ath	freebsd,openbsd	Atheros AR5212 0017
+pci	168c:0018	ath	freebsd,openbsd	Atheros AR5212 0018
+pci	168c:0019	ath	freebsd,openbsd	Atheros AR5212 0019
 pci	168c:001a	ath	openbsd	Qualcomm Atheros 001a
 pci	168c:001b	ath	openbsd	Qualcomm Atheros 001b
 pci	168c:001c	ath	openbsd	Qualcomm Atheros 001c
+pci	168c:001d	ath	linux,openbsd	Atheros AR2417
 pci	168c:0023	ath	freebsd	Atheros AR5416	no
 pci	168c:0023	ath9k	linux	Atheros AR5416
 pci	168c:0023	athn	netbsd,openbsd	Atheros AR5416
@@ -273,7 +274,10 @@ pci	168c:abcd	ath	freebsd	Atheros AR9300 EMU PCIE	no
 pci	168c:f013	ath	openbsd	Qualcomm Atheros f013
 pci	168c:f11b	ath	openbsd	Qualcomm Atheros f11b
 pci	168c:ff12	ath	openbsd	Qualcomm Atheros ff12
+pci	168c:ff16	ath	openbsd	Qualcomm Atheros ff16, as Qualcomm Atheros 001a
 pci	168c:ff19	ath	freebsd	Atheros AR5212 FF19	no
+pci	168c:ff1a	ath	openbsd	Qualcomm Atheros ff1a, as Qualcomm Atheros 001d
+pci	168c:ff1b	ath	openbsd	Qualcomm Atheros ff1b, as Qualcomm Atheros 001c
 pci	16ab:1100	wi	openbsd	Global Sun GL24110P03
 pci	16ab:1101	wi	netbsd,openbsd	Global Sun GL24110P
 pci	16ab:1102	wi	netbsd,openbsd	Global Sun GL24110P02
