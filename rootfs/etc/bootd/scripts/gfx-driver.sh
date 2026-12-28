@@ -12,8 +12,11 @@
 #
 # One that starts and leaves the screen black would do that at every boot too:
 # the first time with a kernel it is on trial (trying) until somebody logs in at
-# this computer (good). A boot that finds the trial open leaves it off. A
-# desktop that sees its pictures stand still writes the kernel's name into bad.
+# this computer (good). A boot that finds the trial open leaves it off, and a
+# login then says nothing about it: the next boot tries once more (again), as
+# the computer may just have been turned off at the login screen, and after
+# that it stays off. A desktop that sees its pictures stand still writes the
+# kernel's name into bad.
 #
 # amdgpu and radeon have not been seen at work on a real card: the kernel starts
 # them where /etc/gfx.conf says so (amdgpu=on), or gfx=amdgpu on its command line.
@@ -24,9 +27,19 @@ M=/var/lib/gfx/loading
 K=$(uname -r)
 test "$(cat $M 2>/dev/null)" = "$K" && echo "gfx: the previous boot stopped while the GPU driver was starting, so it stays off (to retry: sudo rm $M)" && exit 0
 T=/var/lib/gfx/trying
-test "$(cat $T 2>/dev/null)" = "$K" && echo "gfx: nobody logged in after the GPU driver was started for the first time, so it stays off (to retry: sudo rm $T)" && exit 0
+A=/var/lib/gfx/again
 B=/var/lib/gfx/bad
-test "$(cat $B 2>/dev/null)" = "$K" && echo "gfx: the GPU driver was started before and its pictures did not appear, so it stays off (to retry: sudo rm $B)" && exit 0
+if test "$(cat $T 2>/dev/null)" = "$K"; then
+    if test "$(cat $A 2>/dev/null)" = "$K"; then
+        mv $T $B; rm -f $A
+    else
+        mv $T $A; sync
+        echo "gfx: nobody logged in after the GPU driver was started for the first time, so it is off this time; the next start tries it once more"
+        exit 0
+    fi
+    sync
+fi
+test "$(cat $B 2>/dev/null)" = "$K" && echo "gfx: the GPU driver was started before and its pictures did not appear, or nobody logged in, so it stays off (to retry: sudo rm $B)" && exit 0
 mkdir -p /var/lib/gfx
 echo "$K" > $M
 sync
