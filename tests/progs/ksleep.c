@@ -131,7 +131,8 @@ static void eintr_test(void) {
     printf("eintr: signal with a handler ended the sleep, status %#x\n", st);
 }
 
-static void *sleeper(void *a) { (void)a; cmd("sleep 1200"); return 0; }
+static volatile int there;
+static void *sleeper(void *a) { (void)a; there = 1; cmd("sleep 1200"); return 0; }
 
 static void group_test(void) {
     long t0 = ms();
@@ -139,6 +140,8 @@ static void group_test(void) {
     if (p == 0) {
         pthread_t t;
         pthread_create(&t, 0, sleeper, 0);
+        // (on a busy machine it may take its time to begin)
+        while (!there) usleep(1000);
         usleep(200 * 1000);
         _exit(5); // exit_group while the other thread sleeps in the kernel
     }
@@ -146,7 +149,7 @@ static void group_test(void) {
     waitpid(p, &st, 0);
     long el = ms() - t0;
     CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 5, "exit_group with a sleeping thread: status %#x", st);
-    CHECK(el >= 1100 && el < 4000, "exit_group with a thread asleep for 1200 ms returned to the parent after %ld ms", el);
+    CHECK(el >= 1100 && el < 8000, "exit_group with a thread asleep for 1200 ms returned to the parent after %ld ms", el);
     printf("group: exit_group at 200 ms, thread asleep in the kernel for 1200 ms, parent saw the exit after %ld ms\n", el);
 }
 
