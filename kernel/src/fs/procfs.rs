@@ -51,6 +51,7 @@ pub fn init() {
     let _ = vfs::write_file("/proc/sys/user/max_mnt_namespaces", b"15000\n", 0o444);
     let _ = vfs::mkdir_p("/proc/sys/vm", 0o555, 0, 0);
     let _ = vfs::write_file("/proc/sys/vm/overcommit_memory", b"0\n", 0o444);
+    let _ = vfs::write_file("/proc/sys/vm/max_map_count", format!("{}\n", crate::syscall::mem::MOST_MAPS).as_bytes(), 0o444);
     let _ = vfs::create("/proc/sys/vm/drop_caches", Kind::Proc(ProcFile::DropCaches), 0o200, 0, 0);
     let _ = vfs::mkdir_p("/proc/sys/debug", 0o555, 0, 0);
     let _ = vfs::create("/proc/sys/debug/exception-trace", Kind::Proc(ProcFile::FaultTrace), 0o644, 0, 0);
@@ -93,10 +94,12 @@ pub fn dynamic(name: &str, space: u64) -> Option<alloc::sync::Arc<Node>> {
     // of a task that changed its ids, only root may look at more
     let (uid, gid) = if p.dumpable == 0 && procs.get(&current_pid()).is_some_and(|c| c.tgid != p.tgid) { crate::proc::cred::owner_of_hidden(p) } else { (p.uid, p.gid) };
     let dead = matches!(p.state, crate::proc::State::Zombie(_));
-    // paths as the reader sees them (chroot, mount namespace)
-    let exe = show(&p.exe, p.exe_at.as_deref());
-    let cwd = show(&p.cwd, p.cwd_at.as_deref());
-    let proot = match &p.view { Some(v) => show("/", Some(&v.root)), None => String::from("/") };
+    // paths as the reader sees them (chroot, mount namespace); empty for whom
+    // they are not: where somebody works and what he runs is his affair
+    let open = procs.get(&current_pid()).is_none_or(|c| crate::proc::cred::may_look(c, p));
+    let [exe, cwd, proot] = if !open { [const { String::new() }; 3] } else {
+        [show(&p.exe, p.exe_at.as_deref()), show(&p.cwd, p.cwd_at.as_deref()), match &p.view { Some(v) => show("/", Some(&v.root)), None => String::from("/") }]
+    };
     let spaces = ns::ids(p);
     drop(procs);
     let dir = Node::new_dir(0o555, uid, gid);

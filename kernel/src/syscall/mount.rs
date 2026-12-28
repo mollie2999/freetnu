@@ -1,6 +1,6 @@
 //! mount, umount2, pivot_root, chroot.
 use super::*;
-use crate::fs::mount::{self, Mnt, MountNs, Pos, View};
+use crate::fs::mount::{self, Loc, Mnt, MountNs, Pos, View};
 use crate::fs::vfs::{Device, Kind, Node};
 use crate::fs::volume;
 use crate::proc::cred::{real_id, CAP_SYS_ADMIN, CAP_SYS_CHROOT};
@@ -88,6 +88,8 @@ fn target(at: At) -> Result<Pos, i64> {
 fn global(at: At) -> Result<String, i64> {
     let p = target(at)?;
     if p.ns.is_some() { return Err(EINVAL); }
+    // (its name is gone, or another's by now)
+    if !p.whole() { return Err(ENOENT); }
     Ok(p.global_path())
 }
 
@@ -196,17 +198,15 @@ fn bind(ns: Option<Arc<MountNs>>, from: At, at: At, recurse: bool) -> Result<(),
 
 /// What is at a place of the global tree, to be mounted once more.
 fn again(from: At) -> Result<Arc<Mnt>, i64> {
-    let (node, flags, vol_of) = (from.node()?, from.flags(), from.mnt().cloned());
     let p = from.place()?;
     if p.ns.is_some() { return Err(EINVAL); }
-    let source = p.global_path();
+    if !p.whole() { return Err(ENOENT); }
     // the global tree shows mounts below the source anyway. Its mount gives
     // the flags and, for a volume, keeps that mounted
-    let inner = { let g = vfs::MOUNTS.lock(); g.iter().filter(|m| mount::beneath(&source, &m.target).is_some()).max_by_key(|m| m.target.len()).map(|m| (m.mnt.clone(), m.target.clone())) };
-    Ok(match inner.map(|(m, t)| (vol_of.unwrap_or(m), t)) {
-        Some((m, t)) => m.again(node, &vfs::normalize("/", &alloc::format!("{}{}", m.root, mount::beneath(&source, &t).unwrap_or("")))),
-        None => Mnt::new(node, &source, "none", &source, flags),
-    })
+    let Loc { node, mnt } = p.last().clone();
+    if mnt.id != mount::ROOT_ID { return Ok(mnt.again(node, &vfs::normalize("/", &alloc::format!("{}{}", mnt.root, p.in_mount())))); }
+    let source = p.global_path();
+    Ok(Mnt::new(node, &source, "none", &source, mnt.flags()))
 }
 
 fn move_global(from: At, at: At) -> Result<(), i64> {
@@ -238,17 +238,17 @@ fn remount(ns: Option<Arc<MountNs>>, at: At, flags: u32, bind: bool) -> Result<(
         return Err(if !known { EINVAL } else if ro { EBUSY } else { return Ok(()) });
     };
     if of_volume(&m)? { return Ok(()); }
-    if ro && !m.ro() && has_writers(&target) { return Err(EBUSY); }
+    if ro && !m.ro() && has_writers(&target, m.id) { return Err(EBUSY); }
     vfs::set_mount_flags(&target, flags)
 }
 
-/// Does any task have a file below `target` open for writing?
-fn has_writers(target: &str) -> bool {
+/// Does any task have a file of mount `id` or below `target` open for writing?
+fn has_writers(target: &str, id: u64) -> bool {
     use crate::fs::file::{O_ACCMODE, O_PATH, O_RDONLY};
     let all: Vec<proc::FilesRef> = proc::PROCS.lock().values().map(|p| p.files.clone()).collect();
     all.iter().any(|t| t.lock().fds.iter().flatten().any(|f| {
         let g = f.lock();
-        g.flags & O_ACCMODE != O_RDONLY && g.flags & O_PATH == 0 && match &g.at { Some(p) => p.ns.is_none() && mount::beneath(&p.global_path(), target).is_some(), None => mount::beneath(&g.path, target).is_some() }
+        g.flags & O_ACCMODE != O_RDONLY && g.flags & O_PATH == 0 && match &g.at { Some(p) => p.ns.is_none() && mount::beneath(&p.global_path(), target).is_some(), None => g.mnt.as_ref().is_some_and(|m| m.id == id) || mount::beneath(&g.path, target).is_some() }
     }))
 }
 
@@ -264,17 +264,19 @@ pub fn sys_umount(tgt: u64, flags: u64) -> i64 {
 }
 
 /// Somebody works below this mount point, runs a program of it or has a file
-/// of it open.
+/// of it open. (By the mount, and by the names for what is mounted in it.)
 fn in_use(target: &str) -> bool {
+    let id = vfs::MOUNTS.lock().iter().rev().find(|m| m.target == target).map(|m| m.mnt.id);
+    let on = |m: Option<&Arc<Mnt>>| id.is_some() && m.map(|m| m.id) == id;
     let under = |p: &str| p == target || mount::beneath(p, target).is_some();
     let files: Vec<_> = {
         let g = proc::PROCS.lock();
-        if g.values().filter(|p| p.view.is_none()).any(|p| under(&p.cwd) || under(&p.exe)) { return true; }
+        if g.values().filter(|p| p.view.is_none()).any(|p| under(&p.cwd) || under(&p.exe) || on(p.cwd_in.as_ref().map(|l| &l.mnt)) || on(p.exe_in.as_ref().map(|l| &l.mnt))) { return true; }
         g.values().filter(|p| p.view.is_none()).map(|p| p.files.clone()).collect()
     };
     // a file whose lock is taken belongs to a call that is waiting on it: in use
     // or not, it is left out rather than waited for
-    files.iter().any(|t| t.try_lock().is_some_and(|t| t.fds.iter().flatten().any(|f| f.try_lock().is_some_and(|f| under(&f.path)))))
+    files.iter().any(|t| t.try_lock().is_some_and(|t| t.fds.iter().flatten().any(|f| f.try_lock().is_some_and(|f| under(&f.path) || on(f.mnt.as_ref())))))
 }
 
 /// Returns the volumes that were unmounted.
@@ -345,6 +347,7 @@ pub fn sys_chroot(path: u64) -> i64 {
         let view = view.clone();
         p.cwd_at = view.as_ref().map(|v| v.root.clone());
         p.cwd = String::from("/");
+        p.cwd_in = None;
         p.view = view;
     });
     0
@@ -376,7 +379,7 @@ fn place_fd(pos: Pos, cloexec: bool) -> i64 {
 pub(super) fn at_or_fd(dfd: i64, path: u64, empty: bool, follow: bool) -> Result<At, i64> {
     if empty && (path == 0 || ustr(path)?.is_empty()) {
         if dfd == AT_FDCWD { return resolve_at(AT_FDCWD, ".", true); }
-        return super::path::at_fd(&get_fd(dfd as u64)?).map(|a| a.placed());
+        return super::path::at_fd(&get_fd_path(dfd as u64)?).map(|a| a.placed());
     }
     upath_at(dfd, path, follow).map(|a| a.placed())
 }
@@ -434,7 +437,7 @@ pub fn sys_move_mount(fdfd: i64, fpath: u64, tdfd: i64, tpath: u64, flags: u64) 
             }
         };
         // the descriptor goes on meaning the same mount
-        if flags & 4 != 0 { if let Ok(f) = get_fd(fdfd as u64) { let mut g = f.lock(); if g.at.as_ref().is_some_and(|a| is_anon(a)) { g.at = Some(Arc::new(now)); } } }
+        if flags & 4 != 0 { if let Ok(f) = get_fd_path(fdfd as u64) { let mut g = f.lock(); if g.at.as_ref().is_some_and(|a| is_anon(a)) { g.at = Some(Arc::new(now)); } } }
         Ok(())
     };
     one().err().unwrap_or(0)
@@ -487,7 +490,7 @@ pub fn sys_fsconfig(fd: u64, cmd: u64, key: u64, value: u64, aux: i64) -> i64 {
             1 | 3 | 4 | 5 => {
                 if k.is_empty() { return Err(EINVAL); }
                 let v = match cmd {
-                    5 => { get_fd(aux as u64)?; alloc::format!("/proc/self/fd/{}", aux) }
+                    5 => { get_fd_path(aux as u64)?; alloc::format!("/proc/self/fd/{}", aux) }
                     1 => ustr(value)?,
                     _ => { let at = at_or_fd(aux, value, cmd == 4, true)?; at.node()?; at.path }
                 };
@@ -551,10 +554,11 @@ pub fn sys_mount_setattr(dfd: i64, path: u64, flags: u64, attr: u64, size: u64) 
         if let Some(n) = if is_anon(&p) { p.ns.clone() } else { ns } { return n.setattr(p, set, clear, all); }
         if p.ns.is_some() { return Err(EINVAL); }
         let top = p.global_path();
-        let on: Vec<(String, u32)> = vfs::MOUNTS.lock().iter().filter(|m| m.target == top || all && mount::beneath(&m.target, &top).is_some()).map(|m| (m.target.clone(), m.mnt.flags() & !clear | set)).collect();
+        if !p.whole() { return Err(ENOENT); }
+        let on: Vec<(String, u64, u32)> = vfs::MOUNTS.lock().iter().filter(|m| m.target == top || all && mount::beneath(&m.target, &top).is_some()).map(|m| (m.target.clone(), m.mnt.id, m.mnt.flags() & !clear | set)).collect();
         // the filesystems made at boot stay as they are
         if on.is_empty() { return if set & mount::RO != 0 { Err(EBUSY) } else { Ok(()) }; }
-        for (t, f) in on { if f & mount::RO != 0 && has_writers(&t) { return Err(EBUSY); } vfs::set_mount_flags(&t, f)?; }
+        for (t, id, f) in on { if f & mount::RO != 0 && has_writers(&t, id) { return Err(EBUSY); } vfs::set_mount_flags(&t, f)?; }
         Ok(())
     };
     one().err().unwrap_or(0)

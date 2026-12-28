@@ -30,7 +30,7 @@ const OPAQUE: &str = "trusted.overlay.opaque";
 const USER_WHITEOUT: &str = "user.overlay.whiteout";
 const USER_OPAQUE: &str = "user.overlay.opaque";
 const EOVERFLOW: i64 = -75;
-const EIO: i64 = -5; const EXDEV: i64 = -18; const EROFS: i64 = -30;
+const EIO: i64 = -5; const EXDEV: i64 = -18; const EROFS: i64 = -30; const ESTALE: i64 = -116;
 
 #[derive(Clone)]
 struct Info { upper: Option<Arc<Node>>, lowers: Vec<Arc<Node>>, parent: Weak<Node>, name: String, ro: bool, /** the user namespace it was mounted in */ by: UserNsRef }
@@ -124,7 +124,10 @@ pub fn load(d: &Node) {
                 continue;
             }
             // a file ends the search; below a directory it is not seen
-            if !dirs.contains_key(&name) && !is_whiteout(&n) { out.insert(name.clone(), n); }
+            if !dirs.contains_key(&name) && !is_whiteout(&n) {
+                if !up { n.lower.store(true, Ordering::Relaxed); }
+                out.insert(name.clone(), n);
+            }
             done.insert(name);
         }
     }
@@ -201,6 +204,12 @@ fn put(d: &Arc<Node>, name: &str, n: Option<Arc<Node>>) {
     drop(old);
 }
 
+fn named(dir: &Arc<Node>, name: &str, node: &Arc<Node>) -> bool { entry(dir, name).is_some_and(|n| Arc::ptr_eq(&n, node)) }
+/// A file of an overlay is to be changed whose place is not known, as its name
+/// is deleted or another's by now, or as it is mounted by itself: not if it is a
+/// lower one.
+pub fn nameless(node: &Arc<Node>) -> Result<Arc<Node>, i64> { if node.lower.load(Ordering::Relaxed) { Err(ESTALE) } else { Ok(node.clone()) } }
+
 /// `node`, entry `name` of `dir`, is about to be changed: the node to change.
 /// `empty`: its data is not needed, it is truncated next.
 pub fn copy_up(dir: &Arc<Node>, name: &str, node: &Arc<Node>, empty: bool) -> Result<Arc<Node>, i64> {
@@ -208,7 +217,7 @@ pub fn copy_up(dir: &Arc<Node>, name: &str, node: &Arc<Node>, empty: bool) -> Re
     if info(dir)?.ro { return Err(EROFS); }
     if is_overlay(node) { adopt(dir); upper_of(node)?; return Ok(node.clone()); }
     // (deleted meanwhile, or another file by now: no longer of the overlay)
-    if !entry(dir, name).is_some_and(|n| Arc::ptr_eq(&n, node)) { return Ok(node.clone()); }
+    if !named(dir, name, node) { return nameless(node); }
     let up = upper_of(dir)?;
     if entry(&up, name).is_some_and(|n| Arc::ptr_eq(&n, node)) { return Ok(node.clone()); }
     mapped(&info(dir)?.by, node)?;

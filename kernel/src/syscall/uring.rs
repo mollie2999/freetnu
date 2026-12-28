@@ -143,6 +143,8 @@ pub struct Ring {
 
 /// Entries that wait, in all rings.
 static IDS: AtomicU64 = AtomicU64::new(0);
+/// How many files can be registered.
+const MOST_FILES: u32 = 1 << 15;
 /// How many may wait in one ring, and how many results are kept that do not fit.
 const MOST: usize = 1 << 17;
 static WAITING: AtomicUsize = AtomicUsize::new(0);
@@ -699,9 +701,11 @@ fn exec(ring: &Arc<Ring>, op: &mut Op) -> Out {
                 b.list.drain(..k);
                 return Done(k as i64, 0);
             }
-            if off + n as u64 > 65536 { return Done(-7, 0); }
+            if off.saturating_add(n as u64) > 65536 { return Done(-7, 0); }
             let b = g.groups.entry(op.buf()).or_insert_with(|| Group { list: VecDeque::new(), ring: None });
             if b.ring.is_some() { return Done(EINVAL, 0); }
+            // (more than there are numbers for them: they are never taken back)
+            if b.list.len() + n as usize > 65536 { return Done(ENOMEM, 0); }
             for i in 0..n as u64 { b.list.push_back((addr + i * len, len as u32, (off + i) as u16)); }
             Done(0, 0)
         }
@@ -1124,6 +1128,7 @@ pub fn enter(tf: &mut TrapFrame, fd: u64, n: u32, min: u32, flags: u32, arg: u64
 fn own_file(fd: i32) -> Result<FileRef, i64> { let f = get_fd(fd as i64 as u64)?; if ring_of(&f).is_some() { Err(EBADF) } else { Ok(f) } }
 
 fn files_update(ring: &Ring, at: u32, fds: u64, n: u32) -> i64 {
+    if n > MOST_FILES { return EINVAL; }
     let v = match uslice(fds, n as usize * 4) { Ok(v) => v.to_vec(), Err(e) => return e };
     let len = match &ring.st.lock().files { Some(v) => v.len(), None => return ENXIO };
     if at == !0 {
@@ -1187,10 +1192,10 @@ fn reg_op(ring: &Arc<Ring>, op: u32, arg: u64, n: u32) -> Result<i64, i64> {
         }
         1 if none => if ring.st.lock().bufs.take().is_some() { Ok(0) } else { Err(ENXIO) },
         2 | 13 => {
-            let v = if op == 2 { if n == 0 || n > 1 << 15 { return Err(EINVAL); } files(arg, n as usize)? } else {
+            let v = if op == 2 { if n == 0 || n > MOST_FILES { return Err(EINVAL); } files(arg, n as usize)? } else {
                 let r: [u64; 4] = get(arg)?;
                 let nr = r[0] as u32 as usize;
-                if n != 32 || nr == 0 || nr > 1 << 15 { return Err(EINVAL); }
+                if n != 32 || nr == 0 || nr > MOST_FILES as usize { return Err(EINVAL); }
                 tags(r[3], nr)?;
                 files(r[2], nr)?
             };
@@ -1210,7 +1215,7 @@ fn reg_op(ring: &Arc<Ring>, op: u32, arg: u64, n: u32) -> Result<i64, i64> {
         }
         5 if none => { let e = ring.st.lock().event.take(); if e.is_some() { Ok(0) } else { Err(ENXIO) } }
         6 => { let u: [u64; 2] = get(arg)?; Ok(files_update(ring, u[0] as u32, u[1], n)) }
-        14 => { let u: [u64; 4] = get(arg)?; if n != 32 { return Err(EINVAL); } tags(u[2], u[3] as u32 as usize)?; Ok(files_update(ring, u[0] as u32, u[1], u[3] as u32)) }
+        14 => { let u: [u64; 4] = get(arg)?; if n != 32 || u[3] as u32 > MOST_FILES { return Err(EINVAL); } tags(u[2], u[3] as u32 as usize)?; Ok(files_update(ring, u[0] as u32, u[1], u[3] as u32)) }
         16 => {
             let u: [u64; 4] = get(arg)?;
             let (at, nr) = (u[0] as u32 as usize, u[3] as u32 as usize);

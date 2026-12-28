@@ -16,7 +16,9 @@ SEND free -m; /mnt/d/swap fill 1200 1; echo FI"LL" $?; cat /proc/swaps; free -m\
 WAIT FILL 0
 SEND cat /proc/swaps; time /mnt/d/swap fill 350 4; echo FO"UR" $?; cat /proc/swaps\n
 WAIT FOUR 0
-SEND mkswap -F -s 600M /mnt/e/swapfile && swapon -p 5 /mnt/e/swapfile; echo FI"LE" $?; cat /proc/swaps\n
+SEND mkswap -F -s 600M /mnt/e/swapfile && /mnt/d/swap held /mnt/e/swapfile; echo HE"LD" $?\n
+WAIT HELD 0
+SEND swapon -p 5 /mnt/e/swapfile; echo FI"LE" $?; cat /proc/swaps\n
 WAIT FILE 0
 SEND (/mnt/d/swap hold 1000 > /tmp/h; echo done $? >> /tmp/h) & sleep 20; cat /tmp/h /proc/swaps\n
 WAIT READY

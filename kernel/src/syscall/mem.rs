@@ -24,18 +24,38 @@ pub fn dispatch(_tf: &mut TrapFrame, n: u64, a: u64, b: u64, c: u64, d: u64, e: 
         27 => { // mincore: ENOMEM for any page outside a mapping (Mesa and
             // others use it to tell pointers from small integers), else resident
             if a & 0xfff != 0 { return EINVAL; }
-            let pages = ((b + 0xfff) / 0x1000) as usize;
+            let Some(len) = page_len(b).filter(|l| user_range(a, *l)) else { return ENOMEM };
             let sp = match space() { Ok(s) => s, Err(e) => return e };
-            let mapped = {
-                let vmas = sp.vmas.lock();
-                (0..pages as u64).all(|i| vmas.at(a + i * 0x1000).is_some())
-            };
-            if !mapped { return ENOMEM; }
-            match uslice_mut(c, pages) { Ok(s) => { s.fill(1); 0 } Err(e) => e }
+            in_pieces(a, a + len, 65536, |from, to| {
+                if !covered(&sp, from, to) { return Err(ENOMEM); }
+                uslice_mut(c.wrapping_add((from - a) >> 12), ((to - from) >> 12) as usize).map(|s| s.fill(1))
+            })
         }
         _ => ENOSYS,
     }
 }
+
+/// [start, end) in pieces of `pages` pages: the others get their turn in
+/// between, and a program that is to end does. `one` leaves nothing locked.
+fn in_pieces(start: u64, end: u64, pages: u64, mut one: impl FnMut(u64, u64) -> Result<(), i64>) -> i64 {
+    let mut at = start;
+    while at < end {
+        let to = (at + pages * 0x1000).min(end);
+        if let Err(e) = one(at, to) { return e; }
+        at = to;
+        if at < end {
+            crate::cgroup::charge();
+            if ending() { return EINTR; }
+            crate::arch::smp::breathe();
+        }
+    }
+    0
+}
+
+/// Mappings one program can have (vm.max_map_count), as distributions of Linux
+/// set it today: what the kernel keeps of each is memory too.
+pub const MOST_MAPS: usize = 1 << 20;
+fn too_many(sp: &crate::mm::paging::AddressSpace) -> bool { sp.vmas.lock().len() >= MOST_MAPS }
 
 fn space() -> Result<alloc::sync::Arc<crate::mm::paging::AddressSpace>, i64> { proc::current_space().ok_or(ENOMEM) }
 
@@ -43,7 +63,10 @@ pub(super) fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u64, fd: i64, off:
     if len == 0 || off & 0xfff != 0 { return EINVAL; }
     let len = match len.checked_add(0xfff) { Some(l) => l & !0xfff, None => return ENOMEM };
     if len > 0x0000_4000_0000_0000 { return ENOMEM; }
+    // (no offset in the mapping may go round, and none of a file be negative)
+    if off.checked_add(len).is_none_or(|e| flags & MAP_ANON == 0 && e > i64::MAX as u64) { return -75; } // EOVERFLOW
     let sp = match space() { Ok(s) => s, Err(e) => return e };
+    if too_many(&sp) { return ENOMEM; }
     let prot = prot & (PROT_READ | PROT_WRITE | PROT_EXEC);
     // the name tells mprotect what the mapping may not become: writable if
     // it shares a file opened for reading, executable on a noexec mount
@@ -55,15 +78,20 @@ pub(super) fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u64, fd: i64, off:
         } else { Backing::Anon }
     } else {
         let f = match get_fd(fd as u64) { Ok(f) => f, Err(e) => return e };
+        // reading is always needed; writing where the file itself would change
+        if !crate::fs::file::may(&f, false) { return EACCES; }
+        let writes = f.lock().flags & 3 == 2;
+        if flags & MAP_SHARED != 0 && prot & PROT_WRITE != 0 && !writes { return EACCES; }
         let g = f.lock();
-        let nx = g.at.as_ref().is_some_and(|a| a.last().mnt.flags() & crate::fs::mount::NOEXEC != 0);
+        let nx = g.mount_flags() & crate::fs::mount::NOEXEC != 0;
         if nx && prot & PROT_EXEC != 0 { return EPERM; }
-        name = match (flags & MAP_SHARED != 0 && g.flags & 3 == 0, nx) { (true, false) => "shared-ro", (true, true) => "shared-ro-nx", (false, true) => "file-nx", _ => "file" };
+        let read_only = if nx { "shared-ro-nx" } else { "shared-ro" };
+        name = if flags & MAP_SHARED != 0 && !writes { read_only } else if nx { "file-nx" } else { "file" };
         match &g.kind {
             FileKind::Node(node) => {
                 let k = match &node.inner.lock().kind { Kind::File(_) => 0, Kind::Dev(Device::Fb) => 1, Kind::Dev(Device::Zero) => 2, Kind::Dir(_) => 3, Kind::Shm(_) => 5, Kind::Dev(Device::Snd(_)) => 7, Kind::Dev(Device::Video(_)) => 8, _ => 4 };
-                if (k == 0 || k == 5) && g.flags & 3 == 1 { return EACCES; }
-                if (k == 0 || k == 5) && flags & MAP_SHARED != 0 && prot & PROT_WRITE != 0 && g.flags & 3 == 0 { return EACCES; }
+                // these have no private copy: what is written is written there
+                if matches!(k, 1 | 7 | 8) && !writes { if prot & PROT_WRITE != 0 { return EACCES; } name = read_only; }
                 // shared writable mappings of volume files: plain data (volumes write whole files)
                 if k == 5 && flags & MAP_SHARED != 0 && prot & PROT_WRITE != 0 && !crate::fs::volume::unpage(&mut node.inner.lock()) { return ENOMEM; }
                 let k = if k == 5 && matches!(node.inner.lock().kind, Kind::File(_)) { 0 } else { k };
@@ -91,17 +119,19 @@ pub(super) fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u64, fd: i64, off:
                         let Kind::Shm(o) = &node.inner.lock().kind else { return EINVAL };
                         if flags & MAP_SHARED != 0 && o.sealed(crate::mm::shm::SEAL_WRITE | crate::mm::shm::SEAL_FUTURE_WRITE) {
                             if prot & PROT_WRITE != 0 { return EPERM; }
-                            name = "shared-ro"; // and mprotect may not make it so
+                            name = read_only; // and mprotect may not make it so
                         }
                         crate::mm::paging::name_map(o, &g.path);
                         Backing::Shm { obj: o.clone(), offset: off, shared: flags & MAP_SHARED != 0 }
                     }
                     1 => match crate::drivers::fbdev::info() {
                         Some(i) => {
-                            if prot & PROT_WRITE != 0 && flags & MAP_SHARED != 0 {
+                            let (base, end) = crate::drivers::fbdev::pages(&i);
+                            if off + len > end - base { return EINVAL; }
+                            if prot & PROT_WRITE != 0 {
                                 crate::drivers::console::claim_display(crate::proc::with_current(|p| p.tgid));
                             }
-                            Backing::Phys { base: i.phys + off }
+                            Backing::Phys { base: base + off, end }
                         }
                         None => return ENODEV,
                     },
@@ -123,8 +153,8 @@ pub(super) fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u64, fd: i64, off:
             }
             FileKind::Snapshot(_) => return -19,
             FileKind::Dev(d) => {
-                if g.flags & 3 == 0 && flags & MAP_SHARED != 0 && prot & PROT_WRITE != 0 { return EACCES; }
-                name = "dev";
+                if prot & PROT_WRITE != 0 && !writes { return EACCES; }
+                name = if !writes { read_only } else if nx { "dev-nx" } else { "dev" };
                 match d.mmap(off, len, prot, flags & MAP_SHARED != 0) { Ok(b) => b, Err(e) => return e }
             }
             _ => return -19,
@@ -162,6 +192,8 @@ pub(super) fn sys_munmap(addr: u64, len: u64) -> i64 {
     // the page tables hold the kernel's half too
     if !user_range(addr, len) { return EINVAL; }
     let s = match space() { Ok(s) => s, Err(e) => return e };
+    // (one with a hole in it is two)
+    if too_many(&s) && s.find_vma(addr).is_some_and(|m| m.start < addr && m.end > addr + len) { return ENOMEM; }
     // (hundreds of megabytes take long: others get their turn in between)
     let step = (len / 256).max(16 << 20) & !0xfff;
     let mut at = addr;
@@ -263,8 +295,10 @@ fn sys_madvise(addr: u64, len: u64, advice: i32) -> i64 {
             for (o, off, n) in parts { if !o.zero(off, n) { return -5; } }
         }
         22 | 23 => {
-            let mut p = addr;
-            while p < end { if !sp.fault(p, advice == 23) { return if sp.find_vma(p).is_some() { -14 } else { ENOMEM }; } p += 0x1000; }
+            return in_pieces(addr, end, 512, |from, to| {
+                for p in (from..to).step_by(0x1000) { if !sp.fault(p, advice == 23) { return Err(if sp.find_vma(p).is_some() { -14 } else { ENOMEM }); } }
+                Ok(())
+            });
         }
         _ => {}
     }
@@ -277,7 +311,8 @@ fn sys_mprotect(addr: u64, len: u64, prot: u32) -> i64 {
     let Some(len) = page_len(len) else { return ENOMEM };
     if !user_range(addr, len) { return ENOMEM; }
     let sp = match space() { Ok(s) => s, Err(e) => return e };
-    if prot & (PROT_WRITE | PROT_EXEC) != 0 && sp.vmas.lock().over(addr, addr + len).any(|m| (prot & PROT_WRITE != 0 && m.name.starts_with("shared-ro") || prot & PROT_EXEC != 0 && m.name.ends_with("-nx"))) { return EACCES; }
+    if too_many(&sp) { return ENOMEM; }
+    if prot & (PROT_WRITE | PROT_EXEC) != 0 && sp.vmas.lock().over(addr, addr + len).any(|m| prot & PROT_WRITE != 0 && m.name.starts_with("shared-ro") || prot & PROT_EXEC != 0 && m.name.ends_with("-nx")) { return EACCES; }
     // grow the heap VMA's tail case: mprotect on unmapped memory is ENOMEM
     if sp.mprotect(addr, addr + len, prot & 7) { 0 } else { ENOMEM }
 }
@@ -288,6 +323,7 @@ fn sys_mremap(old: u64, old_len: u64, new_len: u64, flags: u64, new_addr: u64) -
     let (Some(old_len), Some(new_len)) = (page_len(old_len), page_len(new_len)) else { return EINVAL };
     if !user_range(old, old_len) || !user_range(0, new_len) { return EINVAL; }
     if flags & 2 != 0 && (new_addr & 0xfff != 0 || new_addr < 0x1000 || !user_range(new_addr, new_len)) { return EINVAL; }
+    if too_many(&sp) { return ENOMEM; }
     let Some(vma) = sp.find_vma(old) else { return -14 };
     if flags & !3 != 0 || flags & 3 == 2 { return EINVAL; } // (MREMAP_DONTUNMAP is not supported)
     if flags & 2 != 0 && new_addr < old + old_len && new_addr + new_len > old { return EINVAL; }
@@ -299,6 +335,15 @@ fn sys_mremap(old: u64, old_len: u64, new_len: u64, flags: u64, new_addr: u64) -
     }
     // one mapping only, and the whole of what is to move
     if old_len == 0 || vma.end < old + old_len { return -14; }
+    let mut nv = vma.tail(old);
+    if new_len > old_len {
+        match &nv.backing {
+            // a device gave these pages and no more
+            Backing::Phys { .. } | Backing::Dev { .. } => return -14,
+            Backing::File { offset, .. } | Backing::Shm { offset, .. } if offset.checked_add(new_len).is_none_or(|e| e > i64::MAX as u64) => return EINVAL,
+            _ => {}
+        }
+    }
     // try to grow in place
     if flags & 2 == 0 && vma.end == old + old_len && user_range(old, new_len) && sp.range_free(old + old_len, old + new_len) {
         sp.grow_vma(vma.start, old + new_len);
@@ -308,8 +353,6 @@ fn sys_mremap(old: u64, old_len: u64, new_len: u64, flags: u64, new_addr: u64) -
     let dst = if flags & 2 != 0 { sp.munmap(new_addr, new_addr + new_len); new_addr } else {
         match sp.find_free(new_len) { Some(a) => a, None => return ENOMEM }
     };
-    let mut nv = vma.clone();
-    if let Backing::File { offset, .. } | Backing::Shm { offset, .. } | Backing::Dev { offset, .. } = &mut nv.backing { *offset += old - vma.start; }
     nv.start = dst; nv.end = dst + new_len;
     sp.add_vma(nv);
     if !sp.move_pages(old, dst, old_len) { sp.munmap(dst, dst + new_len); return ENOMEM; }

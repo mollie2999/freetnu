@@ -22,7 +22,7 @@ use crate::mm::paging::{self, AddressSpace};
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
-use crate::fs::mount::{Pos, View};
+use crate::fs::mount::{Loc, Pos, View};
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -108,8 +108,11 @@ pub struct Process {
     pub view: Option<Arc<View>>,
     pub cwd_at: Option<Arc<Pos>>,
     pub exe_at: Option<Arc<Pos>>,
+    /// The working directory of an ordinary task itself: `cwd` was its path, and
+    /// may be another's by now. None: "/".
+    pub cwd_in: Option<Loc>,
     /// the program itself: /proc/PID/exe is it even when its name is gone
-    pub exe_node: Option<Arc<crate::fs::vfs::Node>>,
+    pub exe_in: Option<Loc>,
     pub umask: u32,
     /// RLIMIT_NOFILE (soft, hard)
     pub nofile: (usize, usize),
@@ -220,7 +223,7 @@ pub struct Spaces { view: Option<Arc<View>>, cwd_at: Option<Arc<Pos>>, userns: c
 /// The current task's namespaces after `flags`. Walks paths, so it cannot
 /// be called with PROCS locked.
 pub fn new_namespaces(flags: u64) -> Result<Spaces, i64> {
-    let (set, view, cwd, cwd_at, old, uid, gid, admin) = with_current(|p| (p.ns.clone(), p.view.clone(), p.cwd.clone(), p.cwd_at.clone(), p.userns.clone(), p.uid, p.gid, p.cred.has(cred::CAP_SYS_ADMIN)));
+    let (set, view, cwd, cwd_in, cwd_at, old, uid, gid, admin) = with_current(|p| (p.ns.clone(), p.view.clone(), p.cwd.clone(), p.cwd_in.clone(), p.cwd_at.clone(), p.userns.clone(), p.uid, p.gid, p.cred.has(cred::CAP_SYS_ADMIN)));
     let new_user = flags & CLONE_NEWUSER != 0;
     let userns = if new_user {
         // in a chroot its new capabilities would lead out of it
@@ -231,7 +234,7 @@ pub fn new_namespaces(flags: u64) -> Result<Spaces, i64> {
     let set = set.unshare(flags, &userns)?;
     let (view, cwd_at) = if flags & CLONE_NEWNS != 0 {
         if !new_user && !admin { return Err(-1); }
-        let (v, c) = crate::fs::mount::unshare(view.as_deref(), &cwd, cwd_at.as_ref(), userns.clone())?;
+        let (v, c) = crate::fs::mount::unshare(view.as_deref(), (&cwd, cwd_in.as_ref()), cwd_at.as_ref(), userns.clone())?;
         (Some(v), c)
     } else { (view, cwd_at) };
     Ok(Spaces { view, cwd_at, userns, new_user, set })
@@ -319,7 +322,7 @@ fn blank(pid: u32, name: &str, kstack: Box<[u8]>, frame: u64) -> Process {
     Process {
         pid, tgid: pid, ppid: 0, pgid: pid, sid: pid, uid: 0, ruid: 0, suid: 0, gid: 0, rgid: 0, groups: Vec::new(),
         name: String::from(name), exe: String::new(), cmdline: Vec::new(),
-        state: State::Ready, gate: Mutex::new(Gate::default()), kstack, frame, space: None, files: Files::new(), cwd: String::from("/"), view: None, cwd_at: None, exe_at: None, exe_node: None,
+        state: State::Ready, gate: Mutex::new(Gate::default()), kstack, frame, space: None, files: Files::new(), cwd: String::from("/"), view: None, cwd_at: None, exe_at: None, cwd_in: None, exe_in: None,
         umask: 0o022, nofile: (DEF_FDS, 65536), start_ms: pit::uptime_ms(), cpu_us: 0, child_us: 0, dead_us: 0, stop: 0, report: 0, done: None, robust: 0, args_at: (0, 0, 0), aux_at: (0, 0), trace: None, fs_group: 0, pidfd: None, nice: 0, policy: 0, rtprio: 0, plain_heirs: false, cpus: !0, persona: 0, limits: LIMITS, seccomp: None, deadline: 0, opening: None,
         fpu: fresh_fpu(), fs_base: 0, sig: signal::SigState::new(), clear_tid: 0, futex_woken: 0, saving: (0, 0, 0), uring: Default::default(), interrupted: false,
         autoreap: false, exit_signal: 17, vfork_parent: 0, on_cpu: 0, home: 0, c32: Compat::default(),
@@ -343,6 +346,7 @@ pub fn init() {
 
 /// Spawn the first user process (PID 1) from a path in the VFS.
 pub fn spawn_init(path: &str, args: &[&str]) -> Result<u32, i64> {
+    crate::fs::mount::boot();
     let read = |p: &str| crate::fs::vfs::lookup(p, true).map_err(|_| -2i64).and_then(|n| elf::Prog::of(&n, p));
     let data = read(path)?;
     let space = AddressSpace::new().ok_or(-12i64)?;
@@ -444,7 +448,7 @@ pub fn clone(tf: &TrapFrame, flags: u64, stack: u64, ptid: u64, ctid: u64, tls: 
         groups: parent.groups.clone(), name: parent.name.clone(), exe: parent.exe.clone(), cmdline: parent.cmdline.clone(),
         state: State::Ready, gate: Mutex::new(Gate::default()), kstack, frame, space,
         files: if flags & CLONE_FILES != 0 { parent.files.clone() } else { parent.files.lock().duplicate() },
-        cwd: parent.cwd.clone(), view: parent.view.clone(), cwd_at: parent.cwd_at.clone(), exe_at: parent.exe_at.clone(), exe_node: parent.exe_node.clone(), umask: parent.umask, nofile: parent.nofile,
+        cwd: parent.cwd.clone(), view: parent.view.clone(), cwd_at: parent.cwd_at.clone(), exe_at: parent.exe_at.clone(), cwd_in: parent.cwd_in.clone(), exe_in: parent.exe_in.clone(), umask: parent.umask, nofile: parent.nofile,
         start_ms: pit::uptime_ms(), cpu_us: 0, child_us: 0, dead_us: 0, stop: 0, report: 0, done: None, robust: 0, args_at: parent.args_at, aux_at: parent.aux_at, trace: None, fs_group: if flags & CLONE_FS != 0 { parent.fs_group } else { new_fs_group() }, pidfd: None, nice: if parent.plain_heirs { parent.nice.max(0) } else { parent.nice }, policy: if parent.plain_heirs { 0 } else { parent.policy }, rtprio: if parent.plain_heirs { 0 } else { parent.rtprio }, plain_heirs: false, cpus: parent.cpus, persona: parent.persona, limits: parent.limits, seccomp: parent.seccomp.clone(), deadline: 0, opening: None,
         fpu, fs_base,
         sig: parent.sig.inherit(share_vm && flags & CLONE_VFORK == 0), clear_tid: if flags & CLONE_CHILD_CLEARTID != 0 { ctid } else { 0 },
@@ -516,7 +520,7 @@ fn exit_one(procs: &mut BTreeMap<u32, Process>, pid: u32, status: i32, todo: &mu
     runq::died();
     p.files = Files::new();
     // a mount it was in is free now, not when somebody waits for it
-    p.view = None; p.cwd_at = None; p.exe_at = None; p.exe_node = None;
+    p.view = None; p.cwd_at = None; p.exe_at = None; p.cwd_in = None; p.exe_in = None;
     let (tgid, ppid, leader, exit_signal, vfork_parent) = (p.tgid, p.ppid, p.pid == p.tgid, p.exit_signal, p.vfork_parent);
     let (pgid, sid, uid, us, group) = (p.pgid, p.sid, p.uid, p.cpu_us, p.cgroup);
     crate::cgroup::left(group, us, procs);

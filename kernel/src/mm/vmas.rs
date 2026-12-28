@@ -18,11 +18,11 @@ struct Seen { top: u64, above: u64, gap: u64 }
 
 impl Vma {
     /// The part of the mapping from `at` on.
-    fn tail(&self, at: u64) -> Vma {
+    pub fn tail(&self, at: u64) -> Vma {
         let mut b = self.clone();
         match &mut b.backing {
             Backing::File { offset, .. } | Backing::Shm { offset, .. } | Backing::Dev { offset, .. } => *offset += at - self.start,
-            Backing::Phys { base } => *base += at - self.start,
+            Backing::Phys { base, .. } => *base += at - self.start,
             Backing::Anon => {}
         }
         b.start = at;
@@ -47,6 +47,8 @@ impl Vmas {
     pub fn ending_at(&mut self, end: u64) -> Option<&mut Vma> { self.map.range_mut(..end).next_back().map(|(_, m)| m).filter(|m| m.end == end) }
 
     fn put(&mut self, m: Vma) { self.map.insert(m.start, m); }
+
+    pub fn len(&self) -> usize { self.map.len() }
 
     /// Add a mapping; the range is free.
     pub fn add(&mut self, m: Vma) {
@@ -147,7 +149,7 @@ pub fn selftest() -> bool {
             2 => {
                 let free = want[a..a + n].iter().all(|p| *p == 0);
                 if v.over(s, e).next().is_none() != free { return false; }
-                if free { v.add(Vma { start: s, end: e, prot, backing: Backing::Phys { base: s }, name: "" }); want[a..a + n].fill(prot as u8); }
+                if free { v.add(Vma { start: s, end: e, prot, backing: Backing::Phys { base: s, end: u64::MAX }, name: "" }); want[a..a + n].fill(prot as u8); }
             }
             _ => {
                 let best = (0..=N - n).rev().find(|i| want[*i..i + n].iter().all(|p| *p == 0));
@@ -163,7 +165,7 @@ pub fn selftest() -> bool {
             let at = (i as u64) << 12;
             let m = v.at(at + 0xfff);
             if m.map_or(0, |m| m.prot as u8) != *w { return false; }
-            if let Some(Vma { start, backing: Backing::Phys { base }, .. }) = m { if start != base { return false; } }
+            if let Some(Vma { start, backing: Backing::Phys { base, .. }, .. }) = m { if start != base { return false; } }
         }
     }
     true

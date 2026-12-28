@@ -1,6 +1,5 @@
 //! Process, thread, signal, time, identity and system information calls.
 use super::*;
-use crate::fs::vfs::Kind;
 use crate::mm::paging::{AddressSpace, USER_TOP};
 use crate::fs::mount;
 use crate::proc::cred::{self, CAP_SETGID, CAP_SETUID, CAP_SYSLOG, CAP_SYS_BOOT, CAP_SYS_TIME};
@@ -92,6 +91,7 @@ pub fn dispatch(tf: &mut TrapFrame, n: u64, a: u64, b: u64, c: u64, d: u64, e: u
         247 => sys_waitid(tf, a as u32, b as u32, c, d as u32, e),
         273 => proc::with_current(|p| if b != if p.c32.on { 12 } else { 24 } { EINVAL } else { p.robust = a; 0 }),
         274 => {
+            if a != 0 { if let Err(e) = super::pidfd::may_look(a as u32) { return e; } }
             let Some(head) = (if a == 0 { Some(proc::with_current(|p| p.robust)) } else { proc::PROCS.lock().get(&(a as u32)).map(|p| p.robust) }) else { return ESRCH };
             let r = if proc::with_current(|p| p.c32.on) { put(b, head as u32).and_then(|_| put(c, 12u32)) } else { put(b, head).and_then(|_| put(c, 24u64)) };
             match r { Ok(()) => 0, Err(e) => e }
@@ -106,7 +106,7 @@ pub fn dispatch(tf: &mut TrapFrame, n: u64, a: u64, b: u64, c: u64, d: u64, e: u
         322 => sys_execve(tf, a as i64, b, c, d, e),
         // FreeTNU private calls
         500 => sys_proclist(a, b),
-        501 => match uslice_mut(a, b as usize) { Ok(s) => crate::log::dmesg(s) as i64, Err(e) => e },
+        501 => match uslice_mut(a, (b as usize).min(1 << 20)) { Ok(s) => crate::log::dmesg(s) as i64, Err(e) => e },
         103 => sys_syslog(a as i32, b, c as i64),
         502 => sys_keymap(a, b),
         503 => match uslice_mut(a, b as usize) { Ok(s) => { let l = crate::drivers::keyboard::layout(); let l = l.as_bytes(); let k = l.len().min(s.len()); s[..k].copy_from_slice(&l[..k]); k as i64 } Err(e) => e },
@@ -529,7 +529,14 @@ struct TnuSysInfo { uptime_ms: u64, total_kb: u64, free_kb: u64, procs: u64, hea
 fn sys_sysinfo_tnu(out: u64) -> i64 {
     let (total, free) = crate::mm::pmm::stats();
     let (ht, hu) = crate::mm::heap::stats();
-    let (nodes, bytes) = vfs::count_nodes(&vfs::root());
+    // (counted anew once in a while: it goes through all of them)
+    static COUNTED: spin::Mutex<Option<(u64, usize, u64)>> = spin::Mutex::new(None);
+    let now = crate::arch::pit::uptime_ms();
+    let old = *COUNTED.lock();
+    let (nodes, bytes) = match old {
+        Some((at, n, b)) if now - at < 3000 => (n, b),
+        _ => { let (n, b) = vfs::count_nodes(&vfs::root()); *COUNTED.lock() = Some((now, n, b)); (n, b) }
+    };
     let si = TnuSysInfo {
         uptime_ms: crate::arch::pit::uptime_ms(), total_kb: total * 4, free_kb: free * 4,
         procs: proc::count() as u64, heap_total: ht as u64, heap_used: hu as u64, boot_time: crate::time::boot_time(),
@@ -948,7 +955,7 @@ fn set_ids(at: &At, node: &vfs::Node) -> (Option<u32>, Option<u32>) {
     // (set-group-id without group execute marked mandatory locking)
     let (su, sg) = (mode & 0o4000 != 0, mode & 0o2010 == 0o2010);
     if !su && !sg { return (None, None); }
-    let nosuid = match at.mnt() { Some(m) => m.flags(), None => mount::global_flags(&canonical(&at.path)) } & mount::NOSUID != 0;
+    let nosuid = at.flags() & mount::NOSUID != 0;
     let ok = !nosuid && at.in_own_ns() && proc::with_current(|p| !p.cred.no_new_privs && (p.userns.is_none() || p.inode_mapped(uid, gid)));
     if ok { (su.then_some(uid), sg.then_some(gid)) } else { (None, None) }
 }
@@ -957,14 +964,14 @@ fn set_ids(at: &At, node: &vfs::Node) -> (Option<u32>, Option<u32>) {
 fn file_caps(at: &At, node: &Arc<vfs::Node>) -> Option<cred::FileCaps> {
     vfs::ensure_xattrs(node);
     let v = node.inner.lock().xattrs.iter().find(|x| x.0 == "security.capability").map(|x| x.1.clone())?;
-    let nosuid = match at.mnt() { Some(m) => m.flags(), None => mount::global_flags(&canonical(&at.path)) } & mount::NOSUID != 0;
+    let nosuid = at.flags() & mount::NOSUID != 0;
     if nosuid || !at.in_own_ns() { return None; }
     proc::with_current(|p| if p.cred.no_new_privs { None } else { cred::FileCaps::of(p, &v) })
 }
 
 fn sys_execve(tf: &mut TrapFrame, dirfd: i64, p: u64, argv: u64, envp: u64, flags: u64) -> i64 {
     let s = match ustr(p) { Ok(s) => s, Err(e) => return e };
-    let mut at = match if s.is_empty() && flags & AT_EMPTY_PATH != 0 { get_fd(dirfd as u64).and_then(|f| super::path::at_fd(&f)) }
+    let mut at = match if s.is_empty() && flags & AT_EMPTY_PATH != 0 { get_fd_path(dirfd as u64).and_then(|f| super::path::at_fd(&f)) }
         else if s.is_empty() { Err(ENOENT) } else { resolve_at(dirfd, &s, flags & AT_SYMLINK_NOFOLLOW == 0) } { Ok(a) => a, Err(e) => return e };
     let mut args = match ustr_array(argv) { Ok(a) => a, Err(e) => return e };
     let env = match ustr_array(envp) { Ok(a) => a, Err(e) => return e };
@@ -1025,8 +1032,9 @@ fn sys_execve(tf: &mut TrapFrame, dirfd: i64, p: u64, argv: u64, envp: u64, flag
     let name = String::from(virt.rsplit('/').next().unwrap_or(&virt));
     // /proc/self/exe is the file itself, symlinks resolved, as on Linux
     // (musl and glibc expand $ORIGIN from it: /usr/bin/java -> .../jvm/.../bin/java)
-    let exe_node = at.node().ok();
-    let (exe, exe_at) = { let p = at.path.clone(); match at.pos() { Some(x) => (p, Some(x)), None => (canonical(&p), None) } };
+    let exe_in = at.loc();
+    let exe = at.settled();
+    let exe_at = at.pos();
     // de-thread: other threads of the group die, and this one gets the
     // process's number if it was not the first
     let was = proc::current_pid();
@@ -1043,7 +1051,7 @@ fn sys_execve(tf: &mut TrapFrame, dirfd: i64, p: u64, argv: u64, envp: u64, flag
         pr.name = name;
         pr.exe = exe;
         pr.exe_at = exe_at;
-        pr.exe_node = exe_node;
+        pr.exe_in = exe_in;
         pr.cmdline = args.clone();
         pr.args_at = img.args;
         pr.aux_at = img.aux;
@@ -1138,31 +1146,4 @@ fn text_out(buf: u64, len: u64, t: alloc::string::String) -> i64 {
         }
     }
     t.len() as i64
-}
-
-/// `path` (absolute, of an ordinary task) with every symlink resolved
-fn canonical(path: &str) -> String {
-    let mut out: Vec<String> = Vec::new();
-    let mut todo: alloc::collections::VecDeque<String> = path.split('/').map(String::from).collect();
-    let mut links = 0;
-    while let Some(c) = todo.pop_front() {
-        if c.is_empty() || c == "." { continue; }
-        if c == ".." { out.pop(); continue; }
-        out.push(c);
-        let cur = alloc::format!("/{}", out.join("/"));
-        let target = match vfs::lookup(&cur, false) {
-            Ok(n) => match &n.inner.lock().kind { crate::fs::vfs::Kind::Symlink(t) => Some(t.clone()), _ => None },
-            Err(_) => return String::from(path),
-        };
-        if let Some(t) = target {
-            links += 1;
-            if links > 40 { return String::from(path); }
-            out.pop();
-            if t.starts_with('/') { out.clear(); }
-            let mut rest: alloc::collections::VecDeque<String> = t.split('/').map(String::from).collect();
-            rest.extend(todo.drain(..));
-            todo = rest;
-        }
-    }
-    alloc::format!("/{}", out.join("/"))
 }

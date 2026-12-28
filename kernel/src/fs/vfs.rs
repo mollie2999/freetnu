@@ -1,11 +1,11 @@
 //! In-memory VFS (the live system's root filesystem). Nodes are reference
 //! counted so hard links are simply the same node in several directories.
-use super::mount::Mnt;
+use super::mount::{self, Loc, Mnt};
 use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use spin::Mutex;
 
 pub const S_IFMT: u32 = 0o170000;
@@ -54,6 +54,17 @@ pub enum ProcFile { Meminfo, Uptime, Cpuinfo, Version, Release, Cmdline, Mounts,
     NetConf(u32),
     /// /proc/sys/debug/exception-trace
     FaultTrace, DropCaches }
+
+impl ProcFile {
+    /// What only those may see who may look into the task (its memory, where
+    /// things are in it, its files): the task.
+    pub fn private(self) -> Option<u32> {
+        match self {
+            ProcFile::PidMem(p) | ProcFile::PidMaps(p) | ProcFile::PidSmaps(p, _) | ProcFile::PidEnviron(p) | ProcFile::PidAuxv(p) | ProcFile::PidIo(p) | ProcFile::PidStack(p) | ProcFile::PidFdInfo(p, _) => Some(p),
+            _ => None,
+        }
+    }
+}
 
 pub enum Kind {
     File(Vec<u8>),
@@ -141,6 +152,11 @@ impl Inner {
 pub struct Node {
     pub ino: u64,
     pub inner: Mutex<Inner>,
+    /// An overlay has shown it, a file of a lower directory: it is changed by
+    /// its name in that directory, and by no other way.
+    pub lower: AtomicBool,
+    /// Something is mounted at one of its entries, or was.
+    pub mounts: AtomicBool,
 }
 
 static NEXT_INO: AtomicU64 = AtomicU64::new(1);
@@ -164,6 +180,8 @@ impl Node {
     pub fn new(kind: Kind, mode: u32, uid: u32, gid: u32) -> Arc<Node> { Node::numbered(NEXT_INO.fetch_add(1, Ordering::Relaxed), kind, mode, uid, gid) }
     fn numbered(ino: u64, kind: Kind, mode: u32, uid: u32, gid: u32) -> Arc<Node> {
         Arc::new_cyclic(|me| Node {
+            lower: AtomicBool::new(false),
+            mounts: AtomicBool::new(false),
             ino,
             inner: Mutex::new(Inner { kind, mode, uid, gid, mtime: crate::time::now(), nlink: 1, ver: NEXT_VER.fetch_add(1, Ordering::Relaxed), dirty_from: 0,
                 on_disk: false, loaded: true, disk: 0, disk_size: 0, saved_ver: 0, img: 0, vol: 0,
@@ -221,10 +239,6 @@ pub fn proc_space(ino: u64) -> Option<u64> {
 /// it is entry `name` of `dir`.
 pub struct Mount { pub target: String, pub mnt: Arc<Mnt>, pub original: Arc<Node>, dir: Arc<Node>, name: String }
 pub static MOUNTS: Mutex<Vec<Mount>> = Mutex::new(Vec::new());
-/// How many of them are read-only by a flag of their own (bind mounts).
-/// Paths need the slower walk of fs::mount only while there are some.
-static RO_MOUNTS: AtomicUsize = AtomicUsize::new(0);
-pub fn restricted() -> bool { RO_MOUNTS.load(Ordering::Relaxed) != 0 }
 
 /// Counts changes of the mount table (poll on /proc/mounts and mountinfo).
 static MOUNT_EVENT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
@@ -249,13 +263,11 @@ pub fn mount_node(target: &str, mnt: Arc<Mnt>) -> Result<(), i64> {
         m.insert(name.clone(), node);
         old
     };
+    dir.mounts.store(true, Ordering::Relaxed);
     MOUNTS.lock().push(Mount { target: target.to_string(), mnt, original, dir, name });
-    count_ro();
     mount_changed();
     Ok(())
 }
-
-fn count_ro() { RO_MOUNTS.store(MOUNTS.lock().iter().filter(|m| m.mnt.ro()).count(), Ordering::Relaxed); }
 
 /// Undo the last mount on `target`; returns it.
 pub fn umount(target: &str) -> Result<Arc<Mnt>, i64> {
@@ -263,7 +275,6 @@ pub fn umount(target: &str) -> Result<Arc<Mnt>, i64> {
     let idx = mounts.iter().rposition(|m| m.target == target).ok_or(-22i64)?;
     let m = mounts.remove(idx);
     drop(mounts);
-    count_ro();
     mount_changed();
     if let Kind::Dir(map) = &mut m.dir.inner.lock().kind { map.insert(m.name.clone(), m.original.clone()); }
     Ok(m.mnt)
@@ -274,7 +285,6 @@ pub fn is_mountpoint(target: &str) -> bool { MOUNTS.lock().iter().any(|m| m.targ
 /// MS_REMOUNT | MS_BIND on a mount of the global tree.
 pub fn set_mount_flags(target: &str, flags: u32) -> Result<(), i64> {
     { let g = MOUNTS.lock(); g.iter().rev().find(|m| m.target == target).ok_or(-22i64)?.mnt.flags.store(flags, Ordering::Relaxed); }
-    count_ro();
     mount_changed();
     Ok(())
 }
@@ -407,37 +417,94 @@ pub fn normalize(cwd: &str, path: &str) -> String {
     s
 }
 
-const MAX_LINKS: u32 = 16;
+/// Symbolic links on one way, those met on the way of a link counted too.
+const MAX_LINKS: u32 = 40;
 
-/// Like `normalize`, but ".." after a symbolic link to a directory is the
-/// parent of that directory, not the place of the link.
-pub fn physical(cwd: &str, path: &str, depth: u32) -> Result<String, i64> {
-    let base = if path.starts_with('/') { "" } else { cwd };
-    let mut dots = false;
-    let mut below = 0usize;
-    for c in path.split('/') { match c { "" | "." => {} ".." => { dots = true; } _ => below += 1 } }
-    if !dots || (below == 0 && base.is_empty()) { return Ok(normalize(cwd, path)); }
-    let mut s = String::with_capacity(base.len() + path.len() + 2);
-    let mut n = depth;
-    for c in base.split('/').chain(path.split('/')) {
-        match c {
-            "" | "." => {}
-            ".." => {
-                while !s.is_empty() {
-                    let Ok(node) = lookup_depth(&s, false, n) else { break };
-                    let t = match &node.inner.lock().kind { Kind::Symlink(t) => t.clone(), _ => break };
-                    n += 1;
-                    if n > MAX_LINKS { return Err(-40); }
-                    let up = s.rfind('/').unwrap_or(0);
-                    s = physical(&s[..up], &t, n)?;
-                }
-                s.truncate(s.rfind('/').unwrap_or(0));
-            }
-            x => { s.push('/'); s.push_str(x); }
+/// May the caller look for names in this directory? None: the kernel itself,
+/// which may always.
+pub type Search<'a> = Option<&'a dyn Fn(&Node) -> bool>;
+
+/// Where a path led.
+pub struct Trail {
+    /// None: nothing has the last name
+    pub at: Option<Loc>,
+    /// The directory in which the last name was looked for, and that name.
+    /// None: the path had no names, it is the place it began at.
+    pub dir: Option<(Loc, String)>,
+    /// Was there a symbolic link that was followed?
+    pub links: bool,
+}
+
+/// Is there still a name in this rest of a path?
+fn more(rest: &str) -> bool { rest.split('/').any(|c| !c.is_empty() && c != ".") }
+
+/// Go along `path` from `at` on. The last name may be missing, or be a link that
+/// is not followed. Nothing is written down on the way, which most paths do not
+/// need. None: this one does (it goes back up, or through the links of /proc),
+/// and fs::mount has to walk it.
+pub fn follow(at: Loc, path: &str, follow: bool, search: Search) -> Result<Option<Trail>, i64> {
+    let Loc { node: mut cur, mut mnt } = at;
+    // what is left to go: of `path`, or of a link's text and what follows it
+    let (mut text, mut pos, mut links) = (alloc::borrow::Cow::Borrowed(path), 0, 0);
+    let mut proc = mnt.is_proc();
+    let mut dir = None;
+    loop {
+        while text.as_bytes().get(pos) == Some(&b'/') { pos += 1; }
+        if pos == text.len() { break; }
+        let c = text[pos..].split('/').next().unwrap_or("");
+        pos += c.len();
+        if c == "." { continue; }
+        if c == ".." { return Ok(None); }
+        if search.is_some_and(|f| !f(&cur)) { return Err(if cur.is_dir() { -13 } else { -20 }); }
+        let rest = &text[pos..];
+        let last = !more(rest);
+        let top = proc_space(cur.ino).is_some();
+        proc |= top;
+        let Some(next) = child(&cur, c) else {
+            if !cur.is_dir() { return Err(-20); }
+            // (a directory that was removed takes no new entries)
+            if !last || cur.inner.lock().nlink == 0 { return Err(-2); }
+            dir = Some((Loc { node: cur, mnt }, String::from(c)));
+            return Ok(Some(Trail { at: None, dir, links: links > 0 }));
+        };
+        let to = match &next.inner.lock().kind { Kind::Symlink(t) if follow || !last => Some(t.clone()), _ => None };
+        if let Some(mut to) = to {
+            // (those in the directory of a task are the thing itself)
+            if proc && !top { return Ok(None); }
+            links += 1;
+            if links > MAX_LINKS { return Err(-40); } // ELOOP
+            if to.is_empty() { return Err(-2); }
+            if last && search.is_some() && !trusted(&cur, &next) { return Err(-13); }
+            if to.starts_with('/') { Loc { node: cur, mnt } = mount::global_root(); proc = false; }
+            to.push_str(rest);
+            (text, pos) = (alloc::borrow::Cow::Owned(to), 0);
+            continue;
         }
+        let over = mount::over(&cur, c);
+        let was = core::mem::replace(&mut cur, next);
+        if last { dir = Some((Loc { node: was, mnt: mnt.clone() }, String::from(c))); }
+        if let Some(m) = over { proc = m.is_proc(); mnt = m; }
+        if last { break; }
     }
-    if s.is_empty() { s.push('/'); }
-    Ok(s)
+    // a name for something in /proc must go on meaning the same: without links
+    if proc && links > 0 { return Ok(None); }
+    Ok(Some(Trail { at: Some(Loc { node: cur, mnt }), dir, links: links > 0 }))
+}
+
+/// May the caller follow `link` at the end of a path? In a directory where all
+/// can make files (/tmp) only its own links and those of the directory's owner:
+/// others put them there to have files changed that they cannot change.
+pub fn trusted(dir: &Node, link: &Node) -> bool {
+    let owner = { let g = dir.inner.lock(); if g.mode & 0o1002 != 0o1002 { return true; } g.uid };
+    let by = link.inner.lock().uid;
+    by == owner || by == crate::proc::with_current(|p| p.uid)
+}
+
+/// `path` (absolute) with every symbolic link resolved; as it is if it leads
+/// nowhere.
+pub fn real(path: &str) -> String {
+    let r = mount::global_pos();
+    match mount::walk(&r, (*r).clone(), 0, path, true, None) { Ok(mount::Found { pos, missing: None, file: None }) => pos.global_path(), _ => String::from(path) }
 }
 
 pub fn split_parent(abs: &str) -> (String, String) {
@@ -448,28 +515,12 @@ pub fn split_parent(abs: &str) -> (String, String) {
     }
 }
 
-/// Resolve an absolute normalized path. Follows symlinks (also the last
-/// component when `follow` is set).
-pub fn lookup(abs: &str, follow: bool) -> Result<Arc<Node>, i64> { lookup_depth(abs, follow, 0) }
-
-fn lookup_depth(abs: &str, follow: bool, depth: u32) -> Result<Arc<Node>, i64> {
-    if depth > MAX_LINKS { return Err(-40); } // ELOOP
-    let mut cur = root();
-    let mut pos = 0;
-    loop {
-        let from = pos + abs[pos..].len() - abs[pos..].trim_start_matches('/').len();
-        if from == abs.len() { return Ok(cur); }
-        let c = abs[from..].split('/').next().unwrap_or("");
-        pos = from + c.len();
-        let next = match child(&cur, c) { Some(n) => n, None => return Err(if cur.is_dir() { -2 } else { -20 }) };
-        let rest = &abs[pos..];
-        let to = match &next.inner.lock().kind {
-            Kind::Symlink(t) if follow || !rest.trim_start_matches('/').is_empty() => Some(alloc::format!("{}{}", t, rest)),
-            _ => None,
-        };
-        if let Some(to) = to { return lookup_depth(&physical(&abs[..from], &to, depth + 1)?, follow, depth + 1); }
-        cur = next;
-    }
+/// Resolve an absolute path for the kernel itself, which may search every
+/// directory. Follows symlinks (also the last component when `last` is set).
+pub fn lookup(abs: &str, last: bool) -> Result<Arc<Node>, i64> {
+    if let Some(t) = follow(mount::global_root(), abs, last, None)? { return t.at.map(|l| l.node).ok_or(-2); }
+    let r = mount::global_pos();
+    match mount::walk(&r, (*r).clone(), 0, abs, last, None)? { mount::Found { pos, missing: None, file: None } => Ok(pos.last().node.clone()), _ => Err(-2) }
 }
 
 /// Entry `name` of directory `dir` (/proc/<pid> is made on the spot).
@@ -788,6 +839,13 @@ pub fn exchange_in(fdir: &Arc<Node>, fname: &str, tdir: &Arc<Node>, tname: &str)
     Ok(())
 }
 
+/// Search permission on a directory, for each step of each path: most are open
+/// to all, which is told by the mode alone.
+pub fn search(dir: &Node, uid: u32, gid: u32) -> bool {
+    { let g = dir.inner.lock(); if g.mode & 0o111 == 0o111 && !g.xa_disk && g.xattrs.is_empty() && matches!(g.kind, Kind::Dir(_)) { return true; } }
+    access(dir, uid, gid, 1)
+}
+
 /// Unix permission check. `want`: 4 read, 2 write, 1 exec.
 pub fn access(node: &Node, uid: u32, gid: u32, want: u32) -> bool {
     if access_as(node, uid, gid, want, false) { return true; }
@@ -796,7 +854,9 @@ pub fn access(node: &Node, uid: u32, gid: u32, want: u32) -> bool {
     if want & 1 == 0 && attr.is_some_and(crate::sysctl::of_network) && crate::syscall::net_admin() { return true; }
     // (the kernel's own work at boot has no task)
     let over = if crate::proc::current_pid() == 0 { uid == 0 } else {
-        crate::proc::with_current(|p| p.inode_capable(ouid, ogid, crate::proc::cred::CAP_DAC_OVERRIDE))
+        // (to read everything and search every directory there is another one)
+        let looks = want & 2 == 0 && (want & 1 == 0 || node.is_dir());
+        crate::proc::with_current(|p| p.inode_capable(ouid, ogid, crate::proc::cred::CAP_DAC_OVERRIDE) || looks && p.inode_capable(ouid, ogid, crate::proc::cred::CAP_DAC_READ_SEARCH))
     };
     over && access_as(node, uid, gid, want, true)
 }
@@ -942,6 +1002,7 @@ impl Device {
         }
         DEVICES.lock().as_ref().and_then(|d| find(d, n, blk, 0)).unwrap_or(Device::Num(n, blk))
     }
+    pub fn is_tty(&self) -> bool { matches!(self, Device::Console | Device::Vt(_) | Device::PtyM(_) | Device::Pts(_)) }
     /// The virtual terminal behind a console device (/dev/console is tty1).
     pub fn vt(&self) -> Option<usize> {
         match self { Device::Console => Some(0), Device::Vt(n) => Some(*n as usize), _ => None }

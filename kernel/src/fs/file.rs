@@ -1,5 +1,6 @@
 //! Open file descriptions: VFS nodes, pipes, sockets, eventfd, epoll and
 //! devices. Generic read/write/poll paths.
+use super::mount::{self, Loc, Mnt};
 use super::vfs::{self, Device, Kind, Node};
 use alloc::collections::VecDeque;
 use alloc::string::String;
@@ -89,6 +90,11 @@ pub struct OpenFile {
     /// opened by a task in a mount namespace or a chroot: the place, with
     /// its mount (`path` is then only for display)
     pub at: Option<Arc<super::mount::Pos>>,
+    /// opened by an ordinary task: the mount it is on (None: that of "/"), and
+    /// for a file of an overlay its directory and name there. `path` says it
+    /// too, but others may give that name to something else.
+    pub mnt: Option<Arc<Mnt>>,
+    pub dir: Option<(Loc, String)>,
     /// uid_map, gid_map, setgroups: written with the opener's rights
     pub map: Option<alloc::boxed::Box<crate::proc::cred::MapFile>>,
     /// Edge-triggered epoll: reads that took data or found none, and writes
@@ -101,12 +107,17 @@ pub struct OpenFile {
     /// An open FIFO, and how often its other side had been opened before.
     pub fifo: Option<(Arc<Node>, u64)>,
     pub proc_src: Option<(super::vfs::ProcFile, u64)>,
+    /// The memory it told of when it was opened (`ProcFile::private`).
+    pub of_space: alloc::sync::Weak<crate::mm::paging::AddressSpace>,
 }
 
 pub type FileRef = Arc<Mutex<OpenFile>>;
 
 impl OpenFile {
     fn writes(&self) -> bool { self.flags & O_ACCMODE != O_RDONLY && self.flags & O_PATH == 0 }
+    /// The mount it was opened on; None: that of the initial root.
+    pub fn mount(&self) -> Option<&Arc<Mnt>> { self.at.as_ref().map(|a| &a.last().mnt).or(self.mnt.as_ref()) }
+    pub fn mount_flags(&self) -> u32 { self.mount().map_or(0, |m| m.flags()) }
     /// Remember where a confined task opened this.
     pub fn place(&mut self, at: Arc<super::mount::Pos>) {
         if self.writes() { at.last().mnt.writers.fetch_add(1, core::sync::atomic::Ordering::Relaxed); }
@@ -117,6 +128,8 @@ impl OpenFile {
 impl Drop for OpenFile {
     fn drop(&mut self) {
         if let (Some(at), true) = (&self.at, self.writes()) { at.last().mnt.writers.fetch_sub(1, core::sync::atomic::Ordering::Relaxed); }
+        // (it only named the pipe or the device, and is not counted there)
+        if self.flags & O_PATH != 0 { return; }
         match &self.kind {
             FileKind::PipeRead(p) => { p.lock().readers -= 1; }
             FileKind::PipeWrite(p) => { p.lock().writers -= 1; }
@@ -144,7 +157,7 @@ impl Drop for OpenFile {
 }
 
 pub fn new_file(kind: FileKind, flags: u32, path: &str) -> FileRef {
-    Arc::new(Mutex::new(OpenFile { kind, offset: 0, listed: None, flags, path: String::from(path), at: None, map: None, rd_seq: 0, wr_seq: 0, mnt_event: None, proc_src: None, fifo: None }))
+    Arc::new(Mutex::new(OpenFile { kind, offset: 0, listed: None, flags, path: String::from(path), at: None, mnt: None, dir: None, map: None, rd_seq: 0, wr_seq: 0, mnt_event: None, proc_src: None, of_space: alloc::sync::Weak::new(), fifo: None }))
 }
 
 /// Open the FIFO `node`; the number is how often its other side was opened
@@ -163,6 +176,23 @@ pub fn open_fifo(node: &Arc<Node>, p: PipeRef, path: String, flags: u32) -> (Fil
     let f = new_file(if r && w { FileKind::PipeBoth(p) } else if r { FileKind::PipeRead(p) } else { FileKind::PipeWrite(p) }, flags, &path);
     f.lock().fifo = Some((node.clone(), other));
     (f, other)
+}
+
+/// A descriptor that only names what `f`, a pipe or a socket, is.
+pub fn named(f: &FileRef) -> FileRef {
+    let g = f.lock();
+    let n = new_file(g.kind.clone(), O_PATH, &g.path);
+    { let mut n = n.lock(); (n.at, n.mnt, n.dir, n.fifo) = (g.at.clone(), g.mnt.clone(), g.dir.clone(), g.fifo.clone()); }
+    n
+}
+
+/// May the caller open the pipe `f` anew? Being given one end does not give
+/// the other: like a file it has an owner and a mode.
+pub fn may_reopen(f: &FileRef, flags: u32) -> bool {
+    let (p, node) = { let g = f.lock(); match &g.kind { FileKind::PipeRead(p) | FileKind::PipeWrite(p) | FileKind::PipeBoth(p) => (p.clone(), g.fifo.as_ref().map(|f| f.0.clone())), _ => return false } };
+    let node = node.unwrap_or_else(|| { let (uid, gid, mode) = p.lock().own; Node::new(Kind::Fifo(p.clone()), mode, uid, gid) });
+    let (uid, gid) = crate::proc::with_current(|p| (p.uid, p.gid));
+    vfs::access(&node, uid, gid, match flags & O_ACCMODE { O_RDONLY => 4, O_WRONLY => 2, _ => 6 })
 }
 
 /// Another descriptor of a pipe, for the end `flags` ask for.
@@ -194,11 +224,36 @@ fn would_block(flags: u32, b: crate::proc::Block) -> Io {
     if flags & O_NONBLOCK != 0 { Io::Done(-11) } else { Io::Block(b) }
 }
 
+/// Was `f` opened for reading (for writing)? With O_PATH it was for neither, nor
+/// with both bits of the access mode. Sockets and event counters go both ways
+/// by themselves, and a terminal opened for reading can be written to.
+pub fn may(f: &FileRef, write: bool) -> bool {
+    let g = f.lock();
+    if g.flags & O_PATH != 0 { return false; }
+    match g.flags & O_ACCMODE {
+        O_RDWR => true,
+        O_WRONLY => write,
+        O_RDONLY if !write => true,
+        O_RDONLY => match &g.kind {
+            FileKind::Socket(_) | FileKind::EventFd(_) | FileKind::PipeWrite(_) => true,
+            FileKind::Node(n) => matches!(n.inner.lock().kind, Kind::Dev(d) if d.is_tty()),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// (The access mode is looked at here once more, before anything else: a call
+/// that forgets to ask changes nothing.)
 pub fn read(f: &FileRef, buf: &mut [u8]) -> Io {
+    if !may(f, false) { return Io::Done(-9); }
     // a /proc file kept open and rewound (top, mount monitors) is current again
     let again = { let of = f.lock(); if of.offset == 0 && (of.rd_seq > 0 || of.map.is_some()) { of.proc_src } else { None } };
     if let Some((p, space)) = again {
-        let text = super::procfs::generate(p, space); // may look at this very file: not locked
+        // may look at this very file: not locked. (The task may be another by
+        // now, or run another program, which has rights of its own.)
+        let same = p.private().is_none_or(|t| { let now = space_of(t); crate::syscall::pidfd::may_look(t).is_ok() && alloc::sync::Weak::ptr_eq(&f.lock().of_space, &now) });
+        let text = if same { super::procfs::generate(p, space) } else { Vec::new() };
         f.lock().kind = FileKind::Snapshot(text);
     }
     let r = read_file(f, buf);
@@ -429,6 +484,7 @@ fn read_file(f: &FileRef, buf: &mut [u8]) -> Io {
 }
 
 pub fn write(f: &FileRef, data: &[u8]) -> Io {
+    if !may(f, true) { return Io::Done(-9); }
     let r = write_file(f, data);
     if !matches!(r, Io::Done(n) if n == data.len() as i64) { f.lock().wr_seq += 1; }
     // the disk writes it later, but it is this program that wants it written
@@ -506,6 +562,15 @@ fn write_file(f: &FileRef, data: &[u8]) -> Io {
             (Io::Done(8), None)
         }
         FileKind::Node(node) => {
+            // (opened before it became a swap file, which is the kernel's: ETXTBSY)
+            if crate::mm::swap::is_area(node) { return Io::Done(-26); }
+            // (no file ends where an offset would be negative)
+            let regular = matches!(node.inner.lock().kind, Kind::File(_) | Kind::Shm(_));
+            let data = if regular && flags & O_APPEND == 0 && !data.is_empty() {
+                let room = (i64::MAX as usize).saturating_sub(cur);
+                if room == 0 { return Io::Done(-27); }
+                &data[..data.len().min(room)]
+            } else { data };
             super::vfs::ensure(node);
             super::vfs::written(node);
             let most = crate::proc::with_current(|p| p.limits[1].0);
@@ -778,13 +843,18 @@ pub fn edge(f: &FileRef) -> (u64, u64) {
     (fold(&[i, rd]), fold(&[o, wr]))
 }
 
+/// The memory of a task as it is now.
+fn space_of(pid: u32) -> alloc::sync::Weak<crate::mm::paging::AddressSpace> { crate::proc::PROCS.lock().get(&pid).and_then(|p| p.space.as_ref().map(Arc::downgrade)).unwrap_or_default() }
+
 pub fn open_node(node: Arc<Node>, path: String, flags: u32) -> FileRef {
+    // only a name: no device is opened, no text of /proc made
+    if flags & O_PATH != 0 { return new_file(FileKind::Node(node), flags, &path); }
     let (proc_kind, space) = { let g = node.inner.lock(); (if let Kind::Proc(p) = g.kind { Some(p) } else { None }, g.disk_size) };
     let dev = if let Kind::Dev(d) = node.inner.lock().kind { Some(d) } else { None };
     if dev == Some(Device::Kbd) { crate::drivers::keyboard::raw_open(); }
     if let Some(Device::Input(i)) = dev { crate::drivers::input::open(i as usize); }
     let kind = match proc_kind {
-        Some(vfs::ProcFile::PidMem(p)) => FileKind::Mem(crate::proc::PROCS.lock().get(&p).and_then(|p| p.space.as_ref().map(Arc::downgrade)).unwrap_or_default()),
+        Some(vfs::ProcFile::PidMem(p)) => FileKind::Mem(space_of(p)),
         Some(p) => FileKind::Snapshot(super::procfs::generate(p, space)),
         None => FileKind::Node(node),
     };
@@ -802,18 +872,25 @@ pub fn open_node(node: Arc<Node>, path: String, flags: u32) -> FileRef {
         _ => None,
     };
     let mnt_event = (proc_kind.is_some() && (path.ends_with("/mounts") || path.ends_with("/mountinfo"))).then(super::vfs::mount_event);
-    Arc::new(Mutex::new(OpenFile { kind, offset: 0, listed: None, flags, path, at: None, map: map.map(alloc::boxed::Box::new), rd_seq: 0, wr_seq: 0, mnt_event, proc_src: proc_kind.filter(|p| !matches!(p, vfs::ProcFile::PidMem(_))).map(|p| (p, space)), fifo: None }))
+    Arc::new(Mutex::new(OpenFile { kind, offset: 0, listed: None, flags, path, at: None, mnt: None, dir: None, map: map.map(alloc::boxed::Box::new), rd_seq: 0, wr_seq: 0, mnt_event, of_space: proc_kind.and_then(|p| p.private()).map(space_of).unwrap_or_default(), proc_src: proc_kind.filter(|p| !matches!(p, vfs::ProcFile::PidMem(_))).map(|p| (p, space)), fifo: None }))
 }
 
 pub fn is_tty(f: &FileRef) -> bool {
     if let FileKind::Node(n) = &f.lock().kind {
-        return matches!(n.inner.lock().kind, Kind::Dev(Device::Console | Device::Vt(_) | Device::PtyM(_) | Device::Pts(_)));
+        return matches!(n.inner.lock().kind, Kind::Dev(d) if d.is_tty());
     }
     false
 }
 
 pub fn node_of(f: &FileRef) -> Option<Arc<Node>> {
     if let FileKind::Node(n) = &f.lock().kind { Some(n.clone()) } else { None }
+}
+
+/// What an open file is and the mount it is on, without the way there.
+pub fn loc(f: &FileRef) -> Option<Loc> {
+    let g = f.lock();
+    let FileKind::Node(n) = &g.kind else { return None };
+    Some(Loc { node: n.clone(), mnt: g.mount().cloned().unwrap_or_else(|| mount::global_root().mnt) })
 }
 
 /// Text for /proc/<pid>/fd/N symlinks.

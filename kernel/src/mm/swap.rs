@@ -33,6 +33,8 @@ struct Area { dev: usize, path: String, node: Option<Arc<Node>>, prio: i32, page
 
 const MAX_AREAS: usize = 32;
 static AREAS: Mutex<Vec<Option<Area>>> = Mutex::new(Vec::new());
+/// How many there are, those that are being given up too (`TOTAL` is without).
+static COUNT: AtomicU64 = AtomicU64::new(0);
 static TOTAL: AtomicU64 = AtomicU64::new(0);
 static USED: AtomicU64 = AtomicU64::new(0);
 /// Pages written at once.
@@ -290,6 +292,7 @@ pub fn on(node: &Arc<Node>, path: &str, flags: u32) -> i64 {
     let prio = if flags & 0x8000 != 0 { (flags & 0x7fff) as i32 } else { g.iter().flatten().map(|a| a.prio).min().unwrap_or(-1).min(-1) - 1 };
     g[i] = Some(Area { dev, path: String::from(path), node: blk.is_none().then(|| node.clone()), prio, pages, map, next: 1, used: lost - 1, ext: all, closing: false });
     TOTAL.fetch_add((pages - lost) as u64, Relaxed);
+    COUNT.fetch_add(1, Relaxed);
     crate::klog!("swap: {} MiB on {}", (pages - lost) / 256, path);
     0
 }
@@ -333,14 +336,14 @@ pub fn off(node: &Arc<Node>) -> i64 {
     }
     let mut g = AREAS.lock();
     if g[i].as_ref().is_some_and(|a| a.map.iter().any(|n| *n != 0 && *n != u16::MAX)) { drop(g); undo(); return EBUSY; }
-    if let Some(a) = g[i].take() { crate::klog!("swap: {} is off", a.path); }
+    if let Some(a) = g[i].take() { COUNT.fetch_sub(1, Relaxed); crate::klog!("swap: {} is off", a.path); }
     0
 }
 
 /// Is all of `dev` a swap area?
 pub fn uses_all(dev: usize) -> bool { AREAS.lock().iter().flatten().any(|a| a.dev == dev && a.node.is_none()) }
 /// Is this file swapped to? Nobody else may change it.
-pub fn is_area(node: &Arc<Node>) -> bool { TOTAL.load(Relaxed) != 0 && AREAS.lock().iter().flatten().any(|a| a.node.as_ref().is_some_and(|n| Arc::ptr_eq(n, node))) }
+pub fn is_area(node: &Arc<Node>) -> bool { COUNT.load(Relaxed) != 0 && AREAS.lock().iter().flatten().any(|a| a.node.as_ref().is_some_and(|n| Arc::ptr_eq(n, node))) }
 
 /// Is a file of this file system swapped to?
 pub fn on_volume(vol: u16) -> bool { vol != 0 && AREAS.lock().iter().flatten().any(|a| a.node.as_ref().is_some_and(|n| n.inner.lock().vol == vol)) }

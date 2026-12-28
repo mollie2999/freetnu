@@ -160,6 +160,9 @@ const FREE: u32 = 1 << 31;
 /// control group is charged for that: who maps it is not charged again.
 const DATA: u32 = 1 << 30;
 const USERS: u32 = DATA - 1;
+/// From so many users on a page is not counted any more, and never free again:
+/// better lost than given to somebody else while it is mapped.
+const MANY: u32 = 1 << 29;
 /// Mark a page free or in use: was it free?
 fn set_free(f: u64, free: bool) -> bool {
     if f >= COUNTED { return false; }
@@ -218,8 +221,12 @@ fn count(f: u64, make: bool) -> Option<&'static AtomicU32> {
 /// One more address space maps `f` (copy-on-write fork).
 #[track_caller]
 pub fn share(f: u64) {
-    if f >= COUNTED { *FAR.lock().entry(f).or_insert(0) += 1; return; }
-    if let Some(c) = count(f, true) { if c.fetch_add(1, Ordering::AcqRel) & FREE != 0 { panic!("free page {:#x} is shared", f); } }
+    if f >= COUNTED { let mut g = FAR.lock(); let n = g.entry(f).or_insert(0); *n = (*n + 1).min(MANY); return; }
+    if let Some(c) = count(f, true) {
+        let was = c.fetch_add(1, Ordering::AcqRel);
+        if was & FREE != 0 { panic!("free page {:#x} is shared", f); }
+        if was & USERS >= MANY { c.fetch_sub(1, Ordering::AcqRel); }
+    }
 }
 /// How many more than one use `f`.
 pub fn sharers(f: u64) -> u32 {
@@ -240,11 +247,30 @@ fn unshare(f: u64) -> bool {
     if f >= COUNTED {
         let mut s = FAR.lock();
         let Some(n) = s.get_mut(&f) else { return false };
+        if *n >= MANY { return true; }
         *n -= 1;
         if *n == 0 { s.remove(&f); }
         return true;
     }
-    count(f, false).is_some_and(|c| c.try_update(Ordering::AcqRel, Ordering::Acquire, |n| if n & USERS == 0 { None } else { Some(n - 1) }).is_ok())
+    count(f, false).is_some_and(|c| c.try_update(Ordering::AcqRel, Ordering::Acquire, |n| if n & USERS == 0 { None } else if n & USERS >= MANY { Some(n) } else { Some(n - 1) }).is_ok())
+}
+
+/// At boot: a page with more users than can be counted stays in use.
+pub fn selftest() -> bool {
+    let Some(f) = alloc() else { return true };
+    if f >= COUNTED { free(f); return true; }
+    let Some(c) = count(f, true) else { return true };
+    let of = |n: u32| c.load(Ordering::Acquire) == n;
+    share(f);
+    let mut ok = of(1) && is_shared(f);
+    c.store(MANY - 1, Ordering::Release);
+    for _ in 0..3 { share(f); }
+    ok &= of(MANY);
+    for _ in 0..3 { free(f); }
+    ok &= of(MANY) && !is_data(f);
+    c.store(0, Ordering::Release);
+    free(f);
+    ok && of(FREE)
 }
 
 /// Contiguous frames for device DMA come from a pool reserved at boot: on a

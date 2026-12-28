@@ -362,6 +362,7 @@ fn join(f: &crate::fs::file::FileRef, kind: u64) -> i64 {
             // the root of the namespace is the new working directory
             p.cwd_at = v.as_ref().map(|v| v.root.clone());
             p.cwd = String::from("/");
+            p.cwd_in = None;
             p.view = v.clone();
             super::own_fs(p);
             0

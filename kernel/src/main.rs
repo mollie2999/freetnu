@@ -110,6 +110,7 @@ extern "C" fn kmain() -> ! {
     mm::paging::NX_ON.store(nx, core::sync::atomic::Ordering::Relaxed);
     mm::paging::init();
     log::heap_ready();
+    if !mm::pmm::selftest() { klog!("\x1b[31mpages: SELF-TEST FAILED\x1b[0m"); }
     if !mm::vmas::selftest() { klog!("\x1b[31mmappings: SELF-TEST FAILED\x1b[0m"); }
     if !mm::heap::self_test() { klog!("\x1b[31mheap: SELF-TEST FAILED\x1b[0m"); }
     match mm::pmm::dma_pool() { Some(b) => klog!("mm: DMA pool of 16 MiB at {:#x}", b), None => klog!("mm: no DMA pool (no large region below 4 GiB)") }

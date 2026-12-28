@@ -6,19 +6,24 @@ pub fn info() -> Option<FbInfo> { *FBINFO.lock() }
 
 fn size(i: &FbInfo) -> usize { i.pitch * i.height }
 
+/// The pages the picture is in: what a program may map.
+pub fn pages(i: &FbInfo) -> (u64, u64) { (i.phys & !0xfff, crate::mm::align_up(i.phys + size(i) as u64, 4096)) }
+
 /// The framebuffer in the kernel's memory.
 pub fn base(i: &FbInfo) -> *mut u8 { if i.virt != 0 { i.virt as *mut u8 } else { crate::mm::phys_to_virt(i.phys) } }
 
 pub fn read(off: usize, buf: &mut [u8]) -> usize {
     let Some(i) = info() else { return 0 };
-    let n = buf.len().min(size(&i).saturating_sub(off));
+    if off >= size(&i) { return 0; }
+    let n = buf.len().min(size(&i) - off);
     unsafe { core::ptr::copy_nonoverlapping(base(&i).add(off), buf.as_mut_ptr(), n); }
     n
 }
 
 pub fn write(off: usize, data: &[u8]) -> usize {
     let Some(i) = info() else { return 0 };
-    let n = data.len().min(size(&i).saturating_sub(off));
+    if off >= size(&i) { return 0; }
+    let n = data.len().min(size(&i) - off);
     unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), base(&i).add(off), n); }
     super::fb::painted(off / i.pitch.max(1), (off + n).div_ceil(i.pitch.max(1)));
     n

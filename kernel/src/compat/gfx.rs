@@ -136,6 +136,8 @@ impl DevPager for Object {
     fn fault(&self, sp: &AddressSpace, m: &Vma, addr: u64, write: bool) -> Fault {
         let (Some(o), Backing::Dev { offset, .. }) = (ops(), &m.backing) else { return Fault::Bus };
         let start = m.start.wrapping_sub(offset.wrapping_sub(self.offset));
+        // (the drivers count on it: past the end there is nothing to map)
+        if addr.wrapping_sub(start) >= self.len { return Fault::Bus; }
         let a = FaultArgs { start, end: start.wrapping_add(self.len), offset: self.offset, addr: addr & !0xfff, lo: m.start, hi: m.end, prot: m.prot as c_int, write: write as c_int, wc: self.wc as c_int };
         let t = Touch { sp, m, stale: Cell::new(false) };
         match (o.fault)(self.uobj as *mut c_void, &t as *const Touch as *const c_void, &a) {
