@@ -2324,6 +2324,14 @@ impl Fs {
         if self.moved.len() == self.home.len() { self.tail = Some(block::ticket(self.dev)); }
         Ok(true)
     }
+    /// `settle`, a few blocks at a time: `pause` is called in between.
+    pub fn go_home_slowly(&mut self, pause: impl Fn()) -> R<()> {
+        self.finish()?;
+        if self.ro || self.journal.as_ref().is_none_or(|j| j.head == 0) { return Ok(()); }
+        self.moving = true;
+        while self.tend()? { pause(); }
+        Ok(())
+    }
     fn start_moving(&mut self) { self.moving = true; TEND.store(true, core::sync::atomic::Ordering::Relaxed); }
 
     /// Nothing changes at the moment: a good time to empty the journal.

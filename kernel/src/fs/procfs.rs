@@ -25,6 +25,7 @@ pub fn init() {
     }
     let _ = vfs::mkdir_p("/proc/driver", 0o555, 0, 0);
     let _ = vfs::create("/proc/driver/gpu", Kind::Proc(ProcFile::Gpu), 0o444, 0, 0);
+    let _ = vfs::create("/proc/driver/install", Kind::Proc(ProcFile::Install), 0o444, 0, 0);
     let _ = vfs::mkdir_p("/proc/acpi", 0o555, 0, 0);
     let _ = vfs::create("/proc/acpi/devices", Kind::Proc(ProcFile::AcpiDevices), 0o444, 0, 0);
     let _ = vfs::mkdir_p("/proc/sysvipc", 0o555, 0, 0);
@@ -514,6 +515,7 @@ pub fn generate(p: ProcFile, space: u64) -> Vec<u8> {
             let run = g.values().filter(|p| p.pid != 0 && state_of(p) == 'R').count();
             let _ = writeln!(s, "{}/{} {}", run, g.len(), g.keys().last().copied().unwrap_or(0));
         } }
+        ProcFile::Install => s.push_str(&super::diskroot::install_report()),
         ProcFile::Gpu => s.push_str(&crate::drivers::gpu::report()),
         ProcFile::Modules => s.push_str(&crate::kmod::report()),
         ProcFile::AcpiDevices => s.push_str(&crate::drivers::aml::report()),

@@ -209,7 +209,7 @@ pub fn mount(dev: usize, target: &str, fstype: &str, opts: Opts) -> Result<(Arc<
     let want_btrfs = fstype == "btrfs";
     let want_disc = matches!(fstype, "iso9660" | "udf");
     if !(want_disc || want_fat || want_ext || want_ntfs || want_xfs || want_btrfs || fstype.is_empty() || fstype == "auto" || fstype == "none") { return Err(-19); }
-    if crate::mm::swap::uses_all(dev) || block::dm::holds(dev) { return Err(-16); }
+    if crate::mm::swap::uses_all(dev) || block::dm::holds(dev) || diskroot::installing(dev) { return Err(-16); }
     if let Some(v) = VOLS.lock().iter().find(|v| v.on(dev) && v.opts.sub == opts.sub) {
         let (fat, ntfs, xfs, btrfs) = (matches!(v.be, Backend::Fat(_)), v.fstype == "ntfs", v.fstype == "xfs", v.fstype == "btrfs");
         let ro = opts.ro || matches!(&v.be, Backend::Disk(d) if d.read_only());
@@ -266,7 +266,7 @@ pub fn mount(dev: usize, target: &str, fstype: &str, opts: Opts) -> Result<(Arc<
 }
 
 /// Is a file system of the device in use?
-pub fn in_use(dev: usize) -> bool { VOLS.lock().iter().any(|v| v.on(dev)) || diskroot::on_device(dev) }
+pub fn in_use(dev: usize) -> bool { VOLS.lock().iter().any(|v| v.on(dev)) || diskroot::on_device(dev) || diskroot::installing(dev) }
 
 /// The last mount of a volume is gone: write back and forget it.
 pub fn umount(vol: u16) {

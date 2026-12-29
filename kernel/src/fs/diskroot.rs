@@ -1282,6 +1282,50 @@ impl Pop {
     }
 }
 
+/// The device a system is being written to, + 1 (0: none). Others run while that
+/// goes on, and must not mount what is only half there.
+static INSTALLING: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+pub fn installing(dev: usize) -> bool { INSTALLING.load(Ordering::Relaxed) == dev + 1 }
+
+/// How far that is: what is done and all there is, and the file it is at.
+struct HowFar { files: usize, all_files: usize, bytes: u64, all_bytes: u64, now: String }
+static HOW_FAR: Mutex<Option<HowFar>> = Mutex::new(None);
+fn note(f: impl FnOnce(&mut HowFar)) { if let Some(h) = HOW_FAR.lock().as_mut() { f(h); } }
+
+/// /proc/driver/install: empty when nothing is being installed.
+pub fn install_report() -> String {
+    HOW_FAR.lock().as_ref().map_or(String::new(), |h| alloc::format!("files: {} {}\nbytes: {} {}\nnow: {}\n", h.files, h.all_files, h.bytes, h.all_bytes, h.now))
+}
+
+/// Others may run now and then: nothing takes the processor (and the kernel
+/// lock) away from a system call, and writing a whole system takes many
+/// seconds. No lock may be held here. While the disk has enough to do they get
+/// all the time. (Not for ever: a disk that no longer answers is found by the
+/// next write.) At boot, where nothing else runs, this does nothing.
+fn breathe(dev: usize) {
+    if !crate::kthread::can_sleep() { return; }
+    for _ in 0..5000 { if !block::busy(dev) { break; } block::nap(); }
+    if crate::kthread::should_yield() { crate::kthread::yield_now(); }
+}
+
+/// The files in such an image, and how long they are together.
+fn measure(img: &[u8]) -> (usize, u64) {
+    let (mut files, mut bytes, mut off) = (0, 0, 0);
+    while off + 512 <= img.len() {
+        let h = &img[off..off + 512];
+        if h[0] == 0 && h.iter().all(|&b| b == 0) { break; }
+        let size = octal(&h[124..136]) as usize;
+        if matches!(h[156], b'0' | 0 | b'7' | b'2' | b'I') { files += 1; }
+        match h[156] {
+            b'0' | 0 | b'7' => bytes += size as u64,
+            b'I' => bytes += img.get(off + 512..off + 528).and_then(super::persist::image_ref).map_or(0, |r| r.1),
+            _ => {}
+        }
+        off += 512 + ((size + 511) & !511);
+    }
+    (files, bytes)
+}
+
 /// Write the files of a ustar image (as made by persist::build_image) into
 /// the freshly made filesystem on `dev`.
 fn populate(fs: &mut Fs, img: &[u8]) -> ext2::R<(usize, u64)> {
@@ -1318,6 +1362,8 @@ fn populate(fs: &mut Fs, img: &[u8]) -> ext2::R<(usize, u64)> {
             b'K' => { long_link = Some(cstr(body)); continue; }
             _ => {}
         }
+        breathe(fs.dev());
+        note(|h| { h.files = files; h.bytes = bytes; if matches!(typ, b'0' | 0 | b'7' | b'I') { h.now.clear(); h.now.push_str(&path); } });
         if path == "/" {
             if typ == b'5' { fs.set_meta(ext2::ROOT_INO, S_IFDIR | mode, uid, gid, mtime, 2)?; }
             continue;
@@ -1344,6 +1390,9 @@ fn populate(fs: &mut Fs, img: &[u8]) -> ext2::R<(usize, u64)> {
                 let (tb, ft) = if typ == b'2' { (S_IFLNK, FT_SYMLINK) } else { (S_IFREG, FT_REG) };
                 let perm = if typ == b'2' { 0o777 } else { mode };
                 let i = fs.alloc_inode(tb | perm, pi)?;
+                // (a large file takes long by itself: every piece of it counts)
+                let dev = fs.dev();
+                let piece = |r: &core::ops::Range<usize>| { note(|h| h.bytes = bytes + r.start as u64); breathe(dev); };
                 if typ == b'2' {
                     let t = long_link.take().unwrap_or_else(|| cstr(&h[157..257]));
                     fs.write_link(i, &t)?;
@@ -1351,14 +1400,15 @@ fn populate(fs: &mut Fs, img: &[u8]) -> ext2::R<(usize, u64)> {
                     let len = if typ == b'I' {
                         let (at, len) = super::persist::image_ref(body).ok_or("bad boot image reference")?;
                         fs.write_from(i, len as usize, 0, |r| {
+                            piece(&r);
                             let mut d = alloc::vec![0u8; r.len()];
                             if super::image::read(at + r.start as u64, &mut d) { Ok(d.into()) } else { Err("the boot image cannot be read") }
                         })?;
                         len
-                    } else { fs.write_file(i, body, 0)?; body.len() as u64 };
-                    files += 1;
+                    } else { fs.write_from(i, body.len(), 0, |r| { piece(&r); Ok(body[r].into()) })?; body.len() as u64 };
                     bytes += len;
                 }
+                files += 1;
                 fs.set_meta(i, tb | perm, uid, gid, mtime, 1)?;
                 p.ino.insert(path.clone(), i);
                 p.links.insert(i, 1);
@@ -1383,7 +1433,9 @@ fn populate(fs: &mut Fs, img: &[u8]) -> ext2::R<(usize, u64)> {
     }
     // directory contents and link counts
     let dirs: Vec<u32> = p.kids.keys().copied().collect();
+    note(|h| { h.files = files; h.bytes = bytes; h.now.clear(); });
     for d in dirs {
+        breathe(fs.dev());
         let kids = p.kids.get(&d).cloned().unwrap_or_default();
         let parent = if d == ext2::ROOT_INO { ext2::ROOT_INO } else { p.parent.get(&d).copied().unwrap_or(ext2::ROOT_INO) };
         let entries: Vec<(String, u32, u8)> = kids.iter().map(|(n, (i, t))| (n.clone(), *i, *t)).collect();
@@ -1399,6 +1451,13 @@ fn format_with(dev: usize, img: &[u8]) -> Result<(usize, u64), &'static str> {
     ext2::mkfs(dev, "freetnu")?;
     let mut fs = Fs::mount(dev)?;
     let r = populate(&mut fs, img)?;
+    // the same as commit and settle, but others run while the disk works
+    if crate::kthread::can_sleep() {
+        fs.begin()?;
+        let (n, under_way) = fs.last();
+        if under_way { loop { match fs.step(n) { Some(r) => { r?; break; } None => block::nap() } } }
+        fs.go_home_slowly(|| block::nap())?;
+    }
     fs.commit()?;
     fs.settle()?;
     Ok(r)
@@ -1408,11 +1467,21 @@ fn format_with(dev: usize, img: &[u8]) -> Result<(usize, u64), &'static str> {
 /// as a new ext4 root filesystem.
 pub fn install(dev: usize, overlay: Option<&str>) -> i64 {
     if block::size(dev) < 256 << 20 { return -28; }
-    if DISKS.lock().iter().any(|d| d.fs.lock().dev() == dev) { return -16; }
+    if on_device(dev) || super::volume::in_use(dev) { return -16; }
+    if INSTALLING.compare_exchange(0, dev + 1, Ordering::Relaxed, Ordering::Relaxed).is_err() { return -16; }
+    let r = install_on(dev, overlay);
+    *HOW_FAR.lock() = None;
+    INSTALLING.store(0, Ordering::Relaxed);
+    r
+}
+fn install_on(dev: usize, overlay: Option<&str>) -> i64 {
+    let began = crate::arch::pit::uptime_ms();
     let img = super::persist::build_image_refs(overlay);
     crate::klog!("ext4: installing the system ({} MiB) on /dev/{}", img.len() >> 20, block::name(dev));
+    let (all_files, all_bytes) = measure(&img);
+    *HOW_FAR.lock() = Some(HowFar { files: 0, all_files, bytes: 0, all_bytes, now: String::new() });
     match format_with(dev, &img) {
-        Ok((files, bytes)) => { crate::klog!("ext4: installed {} files ({} MiB)", files, bytes >> 20); 0 }
+        Ok((files, bytes)) => { crate::klog!("ext4: installed {} files ({} MiB) in {} ms", files, bytes >> 20, crate::arch::pit::uptime_ms() - began); 0 }
         Err(e) => { crate::klog!("\x1b[31mext4: install failed: {}\x1b[0m", e); if e.contains("space") || e.contains("inodes") { -28 } else { -5 } }
     }
 }
