@@ -199,7 +199,11 @@ impl Runq {
             if super::level(p) > 0 { self.first.push(pid); }
             return true;
         }
-        p.gate.lock().listed.waits = false;
+        if core::mem::replace(&mut p.gate.lock().listed.waits, false) {
+            if let Some(h) = (p.home.load(Relaxed) as usize).checked_sub(1) {
+                if let Some(l) = self.lanes.get_mut(h) { l.waits = l.waits.saturating_sub(1); }
+            }
+        }
         // its control group has used up its time (a frozen one is marked when
         // it goes on): look again then, at what it waits for too
         if crate::cgroup::held(p) {

@@ -66,7 +66,7 @@ impl Run {
 pub struct Lane {
     clock: u64,
     run: Option<Run>,
-    waits: u32,
+    pub(super) waits: u32,
     load: u64,
     /// when it last looked for work elsewhere, and took some to be fair
     looked: u64,
@@ -89,6 +89,13 @@ impl Runq {
         let (l, c) = (&self.lanes[i], smp::cpu(i));
         let called = c.called.load(Relaxed);
         l.run.is_none() && l.waits == 0 && c.online.load(Relaxed) && (called == 0 || called + LOST < now)
+    }
+    /// Processor `i` is idle and can be woken now (even if tasks are already
+    /// homed to it, e.g. after a missed/cleared IPI or `leave_first`).
+    fn idle_callable(&self, i: usize, now: u64) -> bool {
+        let (l, c) = (&self.lanes[i], smp::cpu(i));
+        let called = c.called.load(Relaxed);
+        l.run.is_none() && c.online.load(Relaxed) && (called == 0 || called + LOST < now)
     }
     /// A processor for `p` that has nothing to do: near the one it ran on, with
     /// its whole core at rest, and in the lightest sleep.
@@ -128,7 +135,7 @@ impl Runq {
         p.woken.store(woken, Relaxed);
         self.lanes[to].waits += 1;
         self.lanes[to].load += w;
-        if call && to != me { self.call(to, lv > 0, now); }
+        if to != me && (call || self.lanes[to].run.is_none()) { self.call(to, lv > 0, now); }
     }
     fn call(&mut self, i: usize, rush: bool, now: u64) {
         let c = smp::cpu(i);
@@ -265,11 +272,17 @@ impl Runq {
 
     /// `p` was sent back to the queue: is there a processor that could take it?
     pub(super) fn offer(&mut self, p: &Process, now: u64) {
-        if let Some(i) = self.idle(p, home(p).unwrap_or(0), now) { self.call(i, level(p) > 0, now); }
+        let h = home(p).unwrap_or(0);
+        if allowed(p, h) && self.idle_callable(h, now) { self.call(h, level(p) > 0, now); return; }
+        if let Some(i) = self.idle(p, h, now) { self.call(i, level(p) > 0, now); return; }
+        if let Some(i) = (0..smp::count()).find(|&i| allowed(p, i) && self.idle_callable(i, now)) { self.call(i, level(p) > 0, now); }
     }
     /// Nobody waits for long while a processor has nothing to do, whatever went
     /// wrong (asked at the first processor's tick).
     pub(super) fn rescue(&mut self, procs: &Procs, now: u64) {
+        for i in 0..smp::count().min(self.lanes.len()) {
+            if self.lanes[i].waits > 0 && self.idle_callable(i, now) { self.call(i, false, now); }
+        }
         for i in 0..self.ready.len() {
             let Some(p) = procs.get(&self.ready[i]) else { continue };
             if p.gate.lock().listed.since + LOST < now { self.offer(p, now); }
