@@ -1312,6 +1312,9 @@ pub fn schedule(frame: *mut TrapFrame) -> *mut TrapFrame {
     if next.is_none() { next = q.pick(me, (yielded && cur != 0).then_some(cur), &procs); }
     c.ran_from = now;
     let Some(next) = next else {
+        // if `cur` was rehomed away (e.g. `leave_first`) and is waiting in
+        // `ready`, wake its target CPU before this CPU goes idle
+        if let Some(p) = procs.get(&cur).filter(|p| cur != 0 && q.ready.binary_search(&p.pid).is_ok()) { q.offer(p, now); }
         // nothing to run: this CPU's idle context, in the kernel address space
         c.current.store(0, Ordering::Release);
         c.hurry = false;
