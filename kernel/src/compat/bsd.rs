@@ -180,6 +180,13 @@ pub extern "C" fn freetnu_map_device(pa: u64, size: u64, wc: c_int) -> *mut u8 {
     mm::phys_to_virt(pa)
 }
 
+/// Map a contiguous physical range into KVA using large pages where aligned.
+#[no_mangle]
+pub extern "C" fn freetnu_kva_map_range(va: u64, pa: u64, pages: usize, write: c_int, c: c_int) -> c_int {
+    let cache = match c { 1 => mm::devmap::Cache::Wc, 2 => mm::devmap::Cache::Uc, _ => mm::devmap::Cache::Wb };
+    mm::kva::map_range(va, pa, pages as u64, write != 0, cache) as c_int
+}
+
 /// Copy between the kernel and the current process. 0 or EFAULT (14).
 #[no_mangle]
 pub extern "C" fn freetnu_copyin(uaddr: u64, kaddr: *mut u8, len: usize) -> c_int {
@@ -228,6 +235,15 @@ pub extern "C" fn freetnu_in_interrupt() -> c_int { kthread::in_interrupt() as c
 #[no_mangle]
 pub extern "C" fn freetnu_ksleep(chan: usize, timeout_ms: u64, intr: c_int) -> c_int {
     match kthread::ksleep(chan, timeout_ms, intr != 0) {
+        kthread::Wake::Woken => 0,
+        kthread::Wake::Timeout => 1,
+        kthread::Wake::Interrupted => 2,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn freetnu_ksleep_seq(chan: usize, seq: *const u64, expected: u64, timeout_ms: u64, intr: c_int) -> c_int {
+    match kthread::ksleep_if_eq(chan, seq, expected, timeout_ms, intr != 0) {
         kthread::Wake::Woken => 0,
         kthread::Wake::Timeout => 1,
         kthread::Wake::Interrupted => 2,

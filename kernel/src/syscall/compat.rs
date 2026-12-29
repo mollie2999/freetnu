@@ -37,6 +37,12 @@ pub fn dispatch(tf: &mut TrapFrame) {
         a[1] = tf.rbp as u32;
         a[5] = get::<u32>(tf.rsp as u32 as u64).unwrap_or(0);
     }
+    if let Some(r) = crate::seccomp::check_sud(tf.rax as u32, crate::seccomp::ARCH_32, tf.rip & 0xffff_ffff, a.map(zx)) {
+        tf.rax = r as i32 as i64 as u64;
+        crate::ptrace::leave();
+        crate::hardening::clac();
+        return;
+    }
     if let Some(r) = crate::seccomp::check(tf.rax as u32, crate::seccomp::ARCH_32, tf.rip & 0xffff_ffff, a.map(zx)) {
         tf.rax = r as i32 as i64 as u64;
         crate::ptrace::leave();
@@ -881,6 +887,7 @@ fn call(tf: &mut TrapFrame, saved: &TrapFrame, nr: u32, a: [u32; 6]) -> Result<R
             let r = nat!(tf, saved, n, 0);
             v(if r > 0xffff { 65534 } else { r })
         }
+        374 => v(ENOSYS), // userfaultfd
         384 => v(EINVAL), // arch_prctl
         386 => v(ENOSYS), // rseq
         _ => {

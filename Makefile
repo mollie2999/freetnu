@@ -43,8 +43,8 @@ userland:
 
 # the images of the graphics and wireless drivers, made for this kernel build
 kmods: kernel
-	python3 tools/mkdrm.py --kernel $(KERNEL) --out build/kmods
 	python3 tools/mknvidia.py --kernel $(KERNEL) --out build/kmods
+	python3 tools/mkdrm.py --kernel $(KERNEL) --out build/kmods
 	python3 tools/mkwlan.py --kernel $(KERNEL) --out build/kmods
 	python3 tools/mkfbsd.py --kernel $(KERNEL) --out build/kmods
 

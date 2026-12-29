@@ -118,7 +118,11 @@ fn minor_node(parent: &Parent, name: &str, minor: u32, up: &str) {
     dir(&d);
     text(&format!("{}/dev", d), &format!("226:{}\n", minor));
     text(&format!("{}/uevent", d), &format!("MAJOR=226\nMINOR={}\nDEVNAME=dri/{}\nDEVTYPE=drm_minor\n", minor, name));
-    link(&format!("{}/device", d), "../..");
+    let dev_name = match parent {
+        Parent::Platform(n) => String::from(*n),
+        Parent::Pci(d) => pci_name(d),
+    };
+    link(&format!("{}/device", d), &format!("../../../{}", dev_name));
     link(&format!("{}/subsystem", d), &format!("{}/class/drm", up));
     // from /sys/class/drm and /sys/dev/char, two levels below /sys
     let target = format!("../..{}", &d["/sys".len()..]);

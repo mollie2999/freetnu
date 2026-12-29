@@ -268,6 +268,11 @@ extern "C" fn ncpu() -> c_int { crate::arch::smp::count() as c_int }
 extern "C" fn memory(total: *mut u64, free: *mut u64) { let (t, f) = pmm::stats(); unsafe { *total = t * 4096; *free = f * 4096; } }
 extern "C" fn flush_caches() { crate::arch::smp::flush_caches(); }
 
+/// DMA-BUF / SGT bridge callbacks registered by nvidia-drm.kmod for nvidia.kmod.
+static DRM_DMA_OPS: AtomicUsize = AtomicUsize::new(0);
+extern "C" fn set_drm_dma_ops(ops: *const c_void) { DRM_DMA_OPS.store(ops as usize, Ordering::Release); }
+extern "C" fn get_drm_dma_ops() -> *const c_void { DRM_DMA_OPS.load(Ordering::Acquire) as *const c_void }
+
 pub fn export_symbols() {
     for (n, a) in [
         ("freetnu_nv_register", register as *const () as usize), ("freetnu_nv_device", device as *const () as usize), ("freetnu_nv_failed", failed as *const () as usize), ("freetnu_nv_range", range as *const () as usize),
@@ -276,8 +281,10 @@ pub fn export_symbols() {
         ("freetnu_nv_console", console as *const () as usize), ("freetnu_nv_euid", euid as *const () as usize), ("freetnu_nv_capable", capable as *const () as usize),
         ("freetnu_nv_exiting", exiting as *const () as usize), ("freetnu_nv_ncpu", ncpu as *const () as usize), ("freetnu_nv_memory", memory as *const () as usize),
         ("freetnu_nv_flush_caches", flush_caches as *const () as usize), ("freetnu_nv_params", params as *const () as usize), ("freetnu_nv_on_power", on_power as *const () as usize),
+        ("freetnu_nv_set_drm_dma_ops", set_drm_dma_ops as *const () as usize), ("freetnu_nv_get_drm_dma_ops", get_drm_dma_ops as *const () as usize),
         // (the C code in the kernel does not call these, so they are not in its symbol table)
         ("freetnu_cpu", super::bsd::freetnu_cpu as *const () as usize), ("freetnu_in_interrupt", super::bsd::freetnu_in_interrupt as *const () as usize),
+        ("freetnu_ksleep_seq", super::bsd::freetnu_ksleep_seq as *const () as usize),
     ] { export(n, a as u64); }
 }
 

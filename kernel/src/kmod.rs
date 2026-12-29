@@ -732,10 +732,25 @@ pub fn load(name: &str) -> Result<(), i64> {
     let mine = my_turn();
     let r = load_one(name, 0);
     if mine { LOADER.store(0, Ordering::Relaxed); }
-    r.map_err(|Refusal(e, why)| {
+    let res = r.map_err(|Refusal(e, why)| {
         crate::klog!("kmod: {} not loaded: {}", name, why);
         e
-    })
+    });
+    // Load nvidia-drm after nvidia-modeset when nvidia-open is active unless disabled.
+    if res.is_ok()
+        && name == "nvidia-modeset"
+        && !matches!(crate::cmdline_arg("nvidia.drm"), Some("off") | Some("0"))
+        && !matches!(crate::drivers::gpu::policy(), crate::drivers::gpu::Policy::Safe)
+        && crate::cmdline_arg("nvidia") != Some("off")
+        && !loaded("nvidia-object")
+        && !loaded("nvidia-drm")
+        && exists("nvidia-drm")
+    {
+        if load("nvidia-drm").is_err() {
+            crate::klog!("gpu: nvidia-drm was not started: the display stays on the firmware framebuffer");
+        }
+    }
+    res
 }
 
 /// Load for a process (a write to /proc/sys/kernel/kmod_load).

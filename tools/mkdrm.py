@@ -28,6 +28,7 @@ IMAGES = {
     "xe": ([], ["xe_entry", "xe_stubs", "linux_drm"], []),
     "nouveau": ([], ["nouveau_entry", "linux_drm"], []),
     "virtio_gpu": ([], ["virtio_gpu_entry", "virtio_gpu_mem", "virtio_core"], []),
+    "nvidia-drm": ([], ["nvidia_drm_entry", "linux_drm"], []),
 }
 # an image is position independent, unlike OpenBSD's kernel, and has the
 # hardening of the rest of the C in the kernel (kernel/build.rs)
@@ -75,7 +76,13 @@ def main():
         elif x in IMAGES: names.append(x)
         else: print(__doc__); return 2
     if not kernel or not out: print(__doc__); return 2
+    explicit = list(names)
     names = ["drm"] + [n for n in IMAGES if n != "drm" and (not names or n in names)]
+    if "nvidia-drm" in names and not os.path.exists(f"{out}/nvidia-modeset.kmod"):
+        if "nvidia-drm" in explicit:
+            print(f"nvidia-drm needs {out}/nvidia-modeset.kmod (run tools/mknvidia.py first)")
+            return 1
+        names.remove("nvidia-drm")
     lists, hard = d.file_list(SRC, d.COPY), d.hardfloat(SRC)
     d.prepare(SRC, d.COPY, work)
     os.makedirs(f"{work}/obj", exist_ok=True); os.makedirs(out, exist_ok=True)
@@ -113,6 +120,7 @@ def main():
     for n in names:
         argv, sys.argv = sys.argv, ["mkkmod", "--kernel", kernel, "-o", f"{out}/{n}.kmod"]
         if n != "drm": sys.argv += ["--needs", f"{out}/drm.kmod"]
+        if n == "nvidia-drm": sys.argv += ["--needs", f"{out}/nvidia-modeset.kmod"]
         sys.argv += objs[n]
         rc = mkkmod.main()
         sys.argv = argv

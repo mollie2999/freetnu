@@ -354,7 +354,7 @@ extern "C" fn kmain() -> ! {
         let _ = vfs::mkdir_p("/sys/bus/platform/drivers/simple-framebuffer", 0o755, 0, 0);
         let _ = vfs::create("/sys/bus/platform/drivers/simple-framebuffer/simple-framebuffer.0", Kind::Symlink(String::from("../../../../devices/platform/simple-framebuffer.0")), 0o777, 0, 0);
         let _ = vfs::create("/sys/devices/platform/simple-framebuffer.0/driver", Kind::Symlink(String::from("../../../bus/platform/drivers/simple-framebuffer")), 0o777, 0, 0);
-        let _ = vfs::create("/sys/devices/platform/simple-framebuffer.0/uevent", Kind::File(alloc::vec::Vec::from(&b"DRIVER=simple-framebuffer\nOF_NAME=framebuffer\n"[..])), 0o444, 0, 0);
+        let _ = vfs::create("/sys/devices/platform/simple-framebuffer.0/uevent", Kind::File(alloc::vec::Vec::from(&b"DRIVER=simple-framebuffer\nOF_NAME=framebuffer\nMODALIAS=platform:simple-framebuffer\n"[..])), 0o444, 0, 0);
         let _ = vfs::create("/sys/bus/platform/devices/simple-framebuffer.0", Kind::Symlink(String::from("../../../devices/platform/simple-framebuffer.0")), 0o777, 0, 0);
         let _ = vfs::mkdir_p("/sys/dev/char", 0o755, 0, 0);
         // DRM: /dev/dri/card0 and the sysfs entries libudev(-zero) and

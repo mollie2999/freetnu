@@ -328,6 +328,32 @@ extern "C" fn fd_get(fd: c_int) -> *mut c_void {
 /// or buffer's): the programs that wait for it look again, no others.
 extern "C" fn tell(file: usize) { crate::proc::tell(file as u64); }
 
+extern "C" fn eventfd_get(fd: c_int) -> *mut c_void {
+    let Ok(f) = crate::syscall::get_fd(fd as u64) else { return core::ptr::null_mut() };
+    let e = match &f.lock().kind {
+        FileKind::EventFd(e) => e.clone(),
+        _ => return core::ptr::null_mut(),
+    };
+    Arc::into_raw(e) as *mut c_void
+}
+
+extern "C" fn eventfd_signal(ctx: *mut c_void) {
+    if ctx.is_null() { return; }
+    let e = unsafe { &*(ctx as *const Mutex<crate::fs::file::EventFd>) };
+    {
+        let mut g = e.lock();
+        g.count = g.count.saturating_add(1);
+        g.writes += 1;
+    }
+    crate::proc::tell(ctx as u64);
+}
+
+extern "C" fn eventfd_put(ctx: *mut c_void) {
+    if !ctx.is_null() {
+        drop(unsafe { Arc::from_raw(ctx as *const Mutex<crate::fs::file::EventFd>) });
+    }
+}
+
 // ------------------------------------------------------------ the card
 
 struct Card { pci: Option<crate::drivers::pci::PciDevice>, render: bool, driver: String }
@@ -501,6 +527,7 @@ pub fn export_symbols() {
         ("freetnu_gfx_page_fill", set_page_fill as *const () as usize), ("freetnu_gfx_fpu_enter", fpu_enter as *const () as usize), ("freetnu_gfx_fpu_exit", fpu_exit as *const () as usize),
         ("freetnu_gfx_flush_caches", flush_caches as *const () as usize), ("freetnu_gfx_fd_reserve", fd_reserve as *const () as usize), ("freetnu_gfx_fd_set", fd_set as *const () as usize),
         ("freetnu_gfx_fd_unset", fd_unset as *const () as usize), ("freetnu_gfx_fd_get", fd_get as *const () as usize), ("freetnu_gfx_tell", tell as *const () as usize),
+        ("freetnu_gfx_eventfd_get", eventfd_get as *const () as usize), ("freetnu_gfx_eventfd_signal", eventfd_signal as *const () as usize), ("freetnu_gfx_eventfd_put", eventfd_put as *const () as usize),
         ("freetnu_gfx_acpi_table", acpi_table as *const () as usize), ("freetnu_gfx_program", program as *const () as usize), ("freetnu_gfx_breathe", breathe_c as *const () as usize), ("freetnu_gfx_charge", charge_c as *const () as usize),
         ("freetnu_gfx_capable", capable as *const () as usize),
     ] { export(n, a as u64); }

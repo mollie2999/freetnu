@@ -262,9 +262,13 @@ pub fn dispatch(tf: &mut TrapFrame) {
     // for the call; the trap entry clears AC again for anything else
     crate::hardening::stac();
     if crate::ptrace::enter(tf) { crate::hardening::clac(); return; }
-    match crate::seccomp::check(tf.nr_seen() as u32, crate::seccomp::ARCH_64, tf.rip, tf.args_seen()) {
-        None => dispatch_inner(tf),
-        Some(r) => tf.set_ret(r as u64),
+    if let Some(r) = crate::seccomp::check_sud(tf.nr_seen() as u32, crate::seccomp::ARCH_64, tf.rip, tf.args_seen()) {
+        tf.set_ret(r as u64);
+    } else {
+        match crate::seccomp::check(tf.nr_seen() as u32, crate::seccomp::ARCH_64, tf.rip, tf.args_seen()) {
+            None => dispatch_inner(tf),
+            Some(r) => tf.set_ret(r as u64),
+        }
     }
     crate::ptrace::leave();
     crate::hardening::clac();

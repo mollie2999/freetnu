@@ -14,6 +14,12 @@ pub struct Filter { prog: Vec<Insn>, prev: Option<Arc<Filter>>, depth: u32, /// 
     log: bool, /// SECCOMP_MODE_STRICT
     strict: bool }
 
+/// Syscall User Dispatch (prctl PR_SET_SYSCALL_USER_DISPATCH): per-thread
+/// interception of syscalls outside `[offset, offset + len)` when `*selector`
+/// is blocked (or `selector == 0`). Cleared on fork/clone and execve.
+#[derive(Clone, Copy)]
+pub struct Sud { pub offset: u64, pub len: u64, pub selector: u64 }
+
 #[cfg(target_arch = "x86_64")]
 pub const ARCH_64: u32 = 0xC000_003E;
 #[cfg(target_arch = "aarch64")]
@@ -192,4 +198,55 @@ pub fn sys_seccomp(op: u32, flags: u64, arg: u64, narrow: bool) -> i64 {
         2 => match get::<u32>(arg) { Ok(a) if flags == 0 => if matches!(a, KILL_PROCESS | KILL_THREAD | TRAP | ERRNO | TRACE | LOG | ALLOW) { 0 } else { EOPNOTSUPP }, Ok(_) => EINVAL, Err(e) => e },
         _ => EINVAL,
     }
+}
+
+/// prctl(PR_SET_SYSCALL_USER_DISPATCH, mode, offset, len, selector).
+pub fn sys_sud(mode: u64, offset: u64, len: u64, selector: u64) -> i64 {
+    match mode {
+        // PR_SYS_DISPATCH_OFF
+        0 => {
+            if offset != 0 || len != 0 || selector != 0 { return EINVAL; }
+            proc::with_current(|p| p.sud = None);
+            0
+        }
+        // PR_SYS_DISPATCH_ON
+        1 => {
+            if offset != 0 && offset.checked_add(len).is_none_or(|end| end <= offset) { return EINVAL; }
+            if selector != 0 && !crate::mm::paging::user_range(selector, 1) { return EFAULT; }
+            proc::with_current(|p| p.sud = Some(Sud { offset, len, selector }));
+            0
+        }
+        _ => EINVAL,
+    }
+}
+
+/// Check Syscall User Dispatch for the current task. None: go ahead; Some(r):
+/// do not run the syscall and return `r` (after forcing SIGSYS or killing the
+/// process on an invalid/unreadable selector).
+pub fn check_sud(nr: u32, arch: u32, ip: u64, args: [u64; 6]) -> Option<i64> {
+    let (sd, restorer) = proc::with_current(|p| (p.sud, p.sig.actions[signal::SIGSYS as usize].restorer));
+    let sd = sd?;
+    if ip.wrapping_sub(sd.offset) < sd.len { return None; }
+    // Allow sigreturn / rt_sigreturn from the SIGSYS handler's restorer so a
+    // handler can always return even when selector == 0 or restorer is outside
+    // [offset, offset + len), without exempting Windows syscalls like NtClose (15).
+    let is_sigret = if arch == ARCH_32 { matches!(nr, 119 | 173) }
+        else if cfg!(target_arch = "aarch64") { nr == 139 }
+        else { nr == 15 };
+    if is_sigret && restorer != 0 && ip.wrapping_sub(restorer) <= 32 { return None; }
+    if sd.selector != 0 {
+        match get::<u8>(sd.selector) {
+            Ok(0) => return None, // SYSCALL_DISPATCH_FILTER_ALLOW
+            Ok(1) => {}           // SYSCALL_DISPATCH_FILTER_BLOCK
+            _ => {
+                let tgid = proc::with_current(|p| p.tgid);
+                let mut procs = proc::PROCS.lock();
+                proc::exit_group_locked(&mut procs, tgid, signal::SIGSEGV as i32 | 0x80);
+                return Some(0);
+            }
+        }
+    }
+    // SYS_USER_DISPATCH = 2
+    signal::force(signal::Info { sig: signal::SIGSYS, errno: 0, code: 2, f: [ip, nr as u64 | (arch as u64) << 32, 0, 0] });
+    Some(if cfg!(target_arch = "aarch64") { args[0] as i64 } else { nr as i64 })
 }

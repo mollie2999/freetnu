@@ -21,17 +21,34 @@ struct Kva { next: u64, free: BTreeMap<u64, u64> }
 static KVA: Mutex<Kva> = Mutex::new(Kva { next: WINDOW, free: BTreeMap::new() });
 
 /// `pages` pages of address space, and one more that is never mapped.
+/// Large ranges are aligned to 2 MiB or 1 GiB so they can use large pages.
 pub fn alloc(pages: u64) -> Option<u64> {
-    let len = (pages + 1) * PAGE;
+    let bytes = pages.checked_mul(PAGE)?;
+    let len = bytes.checked_add(PAGE)?;
+    let align = if bytes >= paging::PAGE_1G {
+        paging::PAGE_1G
+    } else if bytes >= paging::PAGE_2M {
+        paging::PAGE_2M
+    } else {
+        PAGE
+    };
     let mut k = KVA.lock();
-    if let Some((s, l)) = k.free.iter().find(|(_, l)| **l >= len).map(|(s, l)| (*s, *l)) {
+    if let Some((s, l, a)) = k.free.iter().find_map(|(&s, &l)| {
+        let a = super::align_up(s, align);
+        (a >= s && a - s + len <= l).then_some((s, l, a))
+    }) {
         k.free.remove(&s);
-        if l > len { k.free.insert(s + len, l - len); }
-        return Some(s);
+        if a > s { k.free.insert(s, a - s); }
+        let after = a + len;
+        if s + l > after { k.free.insert(after, s + l - after); }
+        return Some(a);
     }
-    if k.next + len > WINDOW_END { return None; }
-    k.next += len;
-    Some(k.next - len)
+    let cur = k.next;
+    let a = super::align_up(cur, align);
+    if a < cur || a.checked_add(len).map_or(true, |e| e > WINDOW_END) { return None; }
+    if a > cur { k.free.insert(cur, a - cur); }
+    k.next = a + len;
+    Some(a)
 }
 
 /// The mapping must be gone (`unmap`).
@@ -57,15 +74,20 @@ pub fn map(va: u64, pa: u64, write: bool, cache: super::devmap::Cache) -> bool {
     paging::map(paging::kernel_pml4(), va, pa, paging::nx() | bits | if write { paging::W } else { 0 })
 }
 
+/// Map a contiguous physical range using 1 GiB / 2 MiB pages where aligned.
+pub fn map_range(va: u64, pa: u64, pages: u64, write: bool, cache: super::devmap::Cache) -> bool {
+    let Some(len) = pages.checked_mul(PAGE) else { return false };
+    let bits = match cache {
+        super::devmap::Cache::Wb => 0,
+        super::devmap::Cache::Wc => paging::wc_bits(),
+        super::devmap::Cache::Uc => paging::uc_bits(),
+    };
+    paging::map_kernel_range(va, pa, len, paging::nx() | if write { paging::W } else { 0 }, bits)
+}
+
 /// Remove the mappings of a range. Every CPU has forgotten them on return.
 pub fn unmap(va: u64, len: u64) {
-    let mut any = false;
-    let mut v = va;
-    while v < va + len {
-        if let Some(e) = paging::kernel_pte(v) { if *e != 0 { e.set(0); any = true; } }
-        v += PAGE;
-    }
-    if any { crate::arch::smp::flush_tlb_kernel(); }
+    if paging::unmap_kernel_range(va, len) { crate::arch::smp::flush_tlb_kernel(); }
 }
 
 // ---------------------------------------------------------------- page structures
