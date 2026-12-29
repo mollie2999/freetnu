@@ -247,19 +247,25 @@ pub fn sys_futex_requeue(list: u64, flags: u32, n: i32, to: i32) -> i64 {
 /// futex_waitv: the first of up to 128 words that somebody wakes.
 pub fn sys_futex_waitv(tf: &mut TrapFrame, list: u64, n: u64, flags: u32, timeout: u64, clock: u32) -> i64 {
     if n == 0 || n > 128 || flags != 0 || timeout != 0 && clock > 1 { return EINVAL; }
-    let w = woken();
+    let (w, first) = proc::with_current(|p| (core::mem::take(&mut p.futex_woken), p.deadline == 0));
     if w != 0 { return w as i64 - 1; }
-    let first = proc::with_current(|p| p.deadline == 0);
-    let mut on = Vec::with_capacity(n as usize);
-    for i in 0..n {
-        let [val, addr, how]: [u64; 3] = match get(list + 24 * i) { Ok(x) => x, Err(e) => return e };
+    let mut entries = [(0u64, false); 128];
+    let count = n as usize;
+    for i in 0..count {
+        let [val, addr, how]: [u64; 3] = match get(list + 24 * i as u64) { Ok(x) => x, Err(e) => return e };
         // 32-bit words, FUTEX2_PRIVATE or not; the upper half is reserved
         if how & !0x80 != 2 || addr & 3 != 0 { return EINVAL; }
         let cur: u32 = match get(addr) { Ok(v) => v, Err(e) => return e };
         if first && cur != val as u32 { return EAGAIN; }
-        on.push((my_key(addr, how & 0x80 != 0), u32::MAX));
+        entries[i] = (addr, how & 0x80 != 0);
     }
     let ns = if first { match until_ns(timeout, clock == 0) { Ok(ns) => ns, Err(e) => return e } } else { -1 };
+    let space = proc::current_space();
+    let mut on = Vec::with_capacity(count);
+    for &(addr, private) in &entries[..count] {
+        let k = space.as_ref().map_or((0, addr), |s| key(s, addr, private));
+        on.push((k, u32::MAX));
+    }
     sleep(tf, on, ns)
 }
 
