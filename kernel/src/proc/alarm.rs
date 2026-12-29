@@ -37,7 +37,10 @@ fn set(a: &Alarm, at: u64) { a.set.store(at, Relaxed); lapic::alarm(at); }
 /// an idle one (`exact`) would wake up for nothing.
 pub fn rearm(exact: bool) {
     let a = mine();
-    let (at, was) = (want(a), a.set.load(Relaxed));
+    let now = pit::uptime_ns();
+    let raw = want(a);
+    let at = if raw <= now { a.tick.load(Relaxed).min(now + MS) } else { raw };
+    let was = a.set.load(Relaxed);
     if at < was || exact && at != was { set(a, at); }
 }
 
