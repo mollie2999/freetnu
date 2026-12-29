@@ -124,6 +124,7 @@ extern "C" fn c_unbound(bus: i32, dev: i32, func: i32) {
 pub fn export_symbols() {
     crate::kmod::export("freetnu_gpu_bound", c_bound as usize as u64);
     crate::kmod::export("freetnu_gpu_unbound", c_unbound as usize as u64);
+    crate::kmod::export("freetnu_kva_map_range", crate::compat::bsd::freetnu_kva_map_range as *const () as usize as u64);
 }
 
 /// The image for a PCI device, from /lib/modules/freetnu/modules.pci
@@ -492,6 +493,7 @@ pub fn rest(bus: u8, dev: u8) -> u8 {
     let mut f: Vec<PciDevice> = pci::DEVICES.lock().iter().filter(|x| x.bus == bus && x.dev == dev).copied().collect();
     f.sort_by_key(|x| core::cmp::Reverse(x.func));
     let Some(d) = f.last().copied() else { return 0 };
+    if GPUS.lock().iter().any(|g| g.boot && g.pci.bus == bus && g.pci.dev == dev) { return power_state(&d).unwrap_or(0); }
     if f.iter().any(|x| (x.class, x.subclass) == (0x0C, 3) && super::xhci::runs(x)) { return power_state(&d).unwrap_or(0); }
     if power_state(&d) == Some(4) { return 4; }
     let f: Vec<pcipower::At> = f.iter().map(at).collect();

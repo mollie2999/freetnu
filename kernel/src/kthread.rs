@@ -162,17 +162,35 @@ pub fn signal_pending() -> bool { can_sleep() && proc::with_current(|p| has_sign
 /// Sleep until `kwakeup(chan)`, for at most `timeout_ms` (0: no limit). With
 /// `intr`, a signal ends the sleep too. See the rules at the top of the file.
 pub fn ksleep(chan: usize, timeout_ms: u64, intr: bool) -> Wake {
+    ksleep_if_eq(chan, core::ptr::null(), 0, timeout_ms, intr)
+}
+
+/// Like `ksleep`, but if `seq` is non-null, atomically checks `*seq == expected`
+/// with interrupts disabled before registering in `SLEEPERS` so an interrupt
+/// handler incrementing `*seq` and calling `kwakeup(chan)` can never be lost.
+pub fn ksleep_if_eq(chan: usize, seq: *const u64, expected: u64, timeout_ms: u64, intr: bool) -> Wake {
     if !can_sleep() { panic!("ksleep({:#x}) where the kernel cannot sleep (interrupt, boot or idle context)", chan); }
     let pid = proc::current_pid();
     let deadline = if timeout_ms == 0 { 0 } else { proc::soon(timeout_ms) };
     {
+        let on = crate::arch::cpu::irq_save();
+        if !seq.is_null() && unsafe { core::ptr::read_volatile(seq) } != expected {
+            crate::arch::cpu::irq_restore(on);
+            return Wake::Woken;
+        }
         let mut procs = PROCS.lock();
         let p = procs.get_mut(&pid).expect("no current process");
         // already killed, or a signal is waiting: do not go to sleep at all
-        if intr && has_signal(p) { return Wake::Interrupted; }
+        if intr && has_signal(p) {
+            drop(procs);
+            crate::arch::cpu::irq_restore(on);
+            return Wake::Interrupted;
+        }
         SLEEPERS.lock().insert(pid, Sleeper { chan, intr, woken: false, interrupted: false, kthread: p.kthread });
         p.state = State::Blocked(Block::Sleep(deadline, intr));
         p.kctx = true;
+        drop(procs);
+        crate::arch::cpu::irq_restore(on);
     }
     switch_away();
     let s = SLEEPERS.lock().remove(&pid);

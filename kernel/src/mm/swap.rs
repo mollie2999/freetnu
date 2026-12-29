@@ -139,7 +139,7 @@ pub fn bring(space: &AddressSpace, m: &super::paging::Vma, addr: u64) -> bool {
     for (a, e, f) in list {
         let prot = space.find_vma(a).map(|m| m.prot);
         match (prot, entry(space.pml4, a)) {
-            (Some(prot), Some(p)) if ok && unsafe { p.get() } == e => { p.set(f | prot_flags(prot) | P); free(e); }
+            (Some(prot), Some(p)) if ok && unsafe { p.get() } == e => { space.set_pte(p, f | prot_flags(prot) | P); free(e); }
             _ => pmm::free(f),
         }
         free(e);
@@ -150,7 +150,6 @@ pub fn bring(space: &AddressSpace, m: &super::paging::Vma, addr: u64) -> bool {
 /// A page to write: its entry, and those of the others who have it, with whose
 /// they are.
 struct Out { pte: *mut Pte, more: Vec<(*mut Pte, usize)> }
-impl Out { fn each(&self, mut f: impl FnMut(&mut Pte)) { unsafe { f(&mut *self.pte); for m in &self.more { f(&mut *m.0); } } } }
 
 /// The pages of `list` go out. How many did.
 fn write(sp: &AddressSpace, all: &[Arc<AddressSpace>], list: &[Out]) -> usize {
@@ -170,7 +169,17 @@ fn write(sp: &AddressSpace, all: &[Arc<AddressSpace>], list: &[Out]) -> usize {
         };
         let (slot, n) = first;
         // nobody can change the pages any more; then they are written
-        let old: Vec<u64> = list[done..done + n].iter().enumerate().map(|(k, p)| { let o = unsafe { (*p.pte).get() }; p.each(|e| e.set((slot + k as u64) << 12 | SWP)); o }).collect();
+        let old: Vec<u64> = list[done..done + n].iter().enumerate().map(|(k, p)| {
+            let o = unsafe { (*p.pte).get() };
+            let swp = (slot + k as u64) << 12 | SWP;
+            unsafe {
+                sp.set_pte(&mut *p.pte, swp);
+                for &(m_pte, idx) in &p.more {
+                    all[idx].set_pte(&mut *m_pte, swp);
+                }
+            }
+            o
+        }).collect();
         sp.flush();
         let mut others: Vec<usize> = list[done..done + n].iter().flat_map(|p| p.more.iter().map(|m| m.1)).collect();
         others.sort_unstable();
@@ -183,7 +192,17 @@ fn write(sp: &AddressSpace, all: &[Arc<AddressSpace>], list: &[Out]) -> usize {
         drop(b);
         if !ok {
             crate::klog!("\x1b[31mswap: cannot write to {}\x1b[0m", block::name(dev));
-            for (k, o) in old.iter().enumerate() { list[done + k].each(|e| { free(e.get()); e.set(*o); }); }
+            for (k, o) in old.iter().enumerate() {
+                let p = &list[done + k];
+                unsafe {
+                    free((*p.pte).get());
+                    sp.set_pte(&mut *p.pte, *o);
+                    for &(m_pte, idx) in &p.more {
+                        free((*m_pte).get());
+                        all[idx].set_pte(&mut *m_pte, *o);
+                    }
+                }
+            }
             return done;
         }
         for (k, o) in old.into_iter().enumerate() { for _ in 0..=list[done + k].more.len() { pmm::free(o & ADDR); } }

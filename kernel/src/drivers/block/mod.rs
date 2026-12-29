@@ -187,7 +187,7 @@ impl DiskEntry {
 
 /// A disk: what never changes, and the rest under a lock of its own, so that a
 /// slow one holds up nobody who works with another.
-pub struct Slot { ss: AtomicUsize, pub sectors: u64, pub ro: bool, pub e: Mutex<DiskEntry>, away: AtomicBool }
+pub struct Slot { ss: AtomicUsize, pub sectors: u64, pub ro: bool, pub kind: &'static str, pub model: String, pub serial: String, pub e: Mutex<DiskEntry>, away: AtomicBool }
 static DISKS: Mutex<Vec<Arc<Slot>>> = Mutex::new(Vec::new());
 impl Slot { pub fn ss(&self) -> usize { self.ss.load(Ordering::Relaxed) } }
 pub fn disk(d: usize) -> Arc<Slot> { DISKS.lock()[d].clone() }
@@ -290,7 +290,8 @@ pub fn register_as(mut dev: Box<dyn Disk>, naming: Naming) -> usize {
         None => {}
     }
     let (ss, ro) = (if fits { dev.sector_size() } else { 512 }, dev.read_only() || raid.is_some());
-    disks.push(Arc::new(Slot { ss: AtomicUsize::new(ss), sectors, ro, e: Mutex::new(DiskEntry { dev, name: name.clone(), major, minor_base, wrote: 1, safe: 0, flushing: None, lost: 0, line: VecDeque::new(), bytes: 0, want: 0 }), away: AtomicBool::new(false) }));
+    let (kind, model, serial) = (dev.kind(), dev.model(), dev.serial());
+    disks.push(Arc::new(Slot { ss: AtomicUsize::new(ss), sectors, ro, kind, model, serial, e: Mutex::new(DiskEntry { dev, name: name.clone(), major, minor_base, wrote: 1, safe: 0, flushing: None, lost: 0, line: VecDeque::new(), bytes: 0, want: 0 }), away: AtomicBool::new(false) }));
     drop(disks);
     let b = add_blk(BlockDev { name, disk: idx, start: 0, count: sectors, part: 0, major, minor: minor_base, label: String::new(), uuid: String::new(), type_guid: String::new() });
     sysfs::disk(idx);
@@ -313,7 +314,7 @@ fn resize(b: usize, sectors: u64, ss: usize) {
 fn show(b: usize) { let d = BLKS.lock().get(b).map(|x| x.disk); if let Some(d) = d { sysfs::disk(d); } }
 
 /// Does the disk behind it turn (BLKROTATIONAL)?
-pub fn rotates(b: usize) -> bool { !dm::is(b) && info(b).is_some_and(|i| disk(i.disk).e.lock().dev.model().contains(" rpm)")) }
+pub fn rotates(b: usize) -> bool { !dm::is(b) && info(b).is_some_and(|i| disk(i.disk).model.contains(" rpm)")) }
 
 /// The block device with this number.
 /// The disk that `b` is a part of.
@@ -810,11 +811,11 @@ pub fn describe_all() -> String {
     let blks = BLKS.lock();
     let disks = disks();
     for b in blks.iter().filter(|b| b.count != 0) {
-        let e = disks[b.disk].e.lock();
-        let ss = disks[b.disk].ss() as u64;
-        s.push_str(&format!("{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n", b.name, b.count * ss, ss, if b.part == 0 { e.dev.kind() } else { "part" },
-            if b.part == 0 { e.dev.model() } else { b.label.clone() }, b.uuid, b.type_guid,
-            if b.part == 0 { e.dev.serial() } else { String::new() }));
+        let d = &disks[b.disk];
+        let ss = d.ss() as u64;
+        s.push_str(&format!("{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n", b.name, b.count * ss, ss, if b.part == 0 { d.kind } else { "part" },
+            if b.part == 0 { d.model.as_str() } else { b.label.as_str() }, b.uuid, b.type_guid,
+            if b.part == 0 { d.serial.as_str() } else { "" }));
     }
     s
 }

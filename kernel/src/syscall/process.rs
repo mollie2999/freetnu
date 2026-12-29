@@ -660,6 +660,7 @@ fn sys_prctl(opt: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
     match opt {
         21 => return proc::with_current(|p| if p.seccomp.is_some() { 2 } else { 0 }),
         22 => return match a { 1 => crate::seccomp::sys_seccomp(0, 0, 0, false), 2 => crate::seccomp::sys_seccomp(1, 0, b, false), _ => EINVAL },
+        59 => return crate::seccomp::sys_sud(a, b, c, d),
         _ => {}
     }
     if let Some(r) = cred::prctl(opt, a, b, c, d) { return r; }
@@ -1072,6 +1073,7 @@ fn sys_execve(tf: &mut TrapFrame, dirfd: i64, p: u64, argv: u64, envp: u64, flag
         pr.fs_base = 0;
         pr.clear_tid = 0;
         pr.robust = 0;
+        pr.sud = None;
         pr.c32 = proc::Compat { on: img.compat, glibc: img.glibc, ..Default::default() };
         pr.sig.exec_reset();
         super::uring::leave(pr, false);

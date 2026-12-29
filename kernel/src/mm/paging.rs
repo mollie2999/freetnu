@@ -14,8 +14,11 @@ pub const PCD: u64 = 0x10;
 /// The processor sets it when the page is used (mm::swap looks).
 pub const A: u64 = 0x20;
 pub const PS: u64 = 0x80;
+pub const LARGE_PAT: u64 = 1 << 12;
 pub const NX: u64 = 1 << 63;
 pub const ADDR: u64 = 0x000f_ffff_ffff_f000;
+pub const PAGE_2M: u64 = 2 << 20;
+pub const PAGE_1G: u64 = 1 << 30;
 
 /// Where the kernel's part of its table begins. A processor may have a
 /// register for the kernel's half: then its table has room for that only.
@@ -76,8 +79,7 @@ fn next_page(pml4: u64, v: u64) -> u64 {
     let mut t = table(pml4);
     for shift in [39, 30, 21] {
         let e = t[((v >> shift) & 511) as usize];
-        if e & P == 0 { return ((v >> shift) + 1) << shift; }
-        if e & PS != 0 { break; }
+        if e & P == 0 || e & PS != 0 { return ((v >> shift) + 1) << shift; }
         t = table(e & ADDR);
     }
     v + PAGE_SIZE
@@ -151,9 +153,133 @@ pub fn mapped_writable(o: &alloc::sync::Arc<super::shm::ShmObj>) -> bool {
 pub fn pte_of(pml4: u64, virt: u64) -> Option<&'static mut Pte> { walk(pml4, virt, false, false) }
 
 pub fn translate(pml4: u64, virt: u64) -> Option<u64> {
-    let pte = walk(pml4, virt, false, false)?;
-    if *pte & P == 0 { return None; }
-    Some((*pte & ADDR) | (virt & 0xfff))
+    let l4 = table(pml4)[((virt >> 39) & 511) as usize];
+    if l4 & P == 0 { return None; }
+    let l3 = table(l4 & ADDR)[((virt >> 30) & 511) as usize];
+    if l3 & P == 0 { return None; }
+    if l3 & PS != 0 { return Some((l3 & ADDR & !(PAGE_1G - 1)) | (virt & (PAGE_1G - 1))); }
+    let l2 = table(l3 & ADDR)[((virt >> 21) & 511) as usize];
+    if l2 & P == 0 { return None; }
+    if l2 & PS != 0 { return Some((l2 & ADDR & !(PAGE_2M - 1)) | (virt & (PAGE_2M - 1))); }
+    let l1 = table(l2 & ADDR)[((virt >> 12) & 511) as usize];
+    if l1 & P == 0 { return None; }
+    Some((l1 & ADDR) | (virt & 0xfff))
+}
+
+/// Does the processor support 1 GiB pages (PDPE1GB)?
+pub fn has_1g_pages() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        static HAS: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(2);
+        let v = HAS.load(Ordering::Relaxed);
+        if v != 2 { return v != 0; }
+        let max_ext = cpu::cpuid(0x8000_0000, 0).eax;
+        let ok = max_ext >= 0x8000_0001 && (cpu::cpuid(0x8000_0001, 0).edx & (1 << 26)) != 0;
+        HAS.store(ok as u8, Ordering::Relaxed);
+        ok
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    { true }
+}
+
+/// Cache bits for a 2 MiB or 1 GiB entry: bit 7 is PS there, so PAT moves to bit 12.
+pub fn large_cache_bits(bits: u64) -> u64 {
+    let mut out = bits & (PWT | PCD);
+    #[cfg(target_arch = "x86_64")]
+    if bits & PTE_PAT != 0 { out |= LARGE_PAT; }
+    out
+}
+
+/// Map a contiguous physical range in the kernel's address space, using 1 GiB
+/// and 2 MiB pages where alignment and existing page tables allow.
+pub fn map_kernel_range(va: u64, pa: u64, len: u64, flags: u64, cache: u64) -> bool {
+    if len == 0 { return true; }
+    if (va | pa | len) & (PAGE_SIZE - 1) != 0 { return false; }
+    let pml4 = kernel_pml4();
+    let large_flags = flags | large_cache_bits(cache) | PS | P;
+    let small_flags = flags | cache | P;
+    let use_1g = has_1g_pages();
+    let mut off = 0u64;
+    let mut replaced = false;
+
+    while off < len {
+        let v = va + off;
+        let p = pa + off;
+        let rem = len - off;
+
+        let l4 = &mut table(pml4)[((v >> 39) & 511) as usize];
+        if *l4 & P == 0 {
+            let Some(f) = pmm::alloc_reserve_zeroed() else { return false };
+            l4.set(f | P | W);
+        }
+        let l3 = &mut table(*l4 & ADDR)[((v >> 30) & 511) as usize];
+        if use_1g && rem >= PAGE_1G && ((v | p) & (PAGE_1G - 1)) == 0 && (*l3 & P == 0 || *l3 & PS != 0) {
+            if *l3 & P != 0 { replaced = true; }
+            l3.set((p & ADDR & !(PAGE_1G - 1)) | large_flags);
+            off += PAGE_1G;
+            continue;
+        }
+        if *l3 & P == 0 {
+            let Some(f) = pmm::alloc_reserve_zeroed() else { return false };
+            l3.set(f | P | W);
+        } else if *l3 & PS != 0 {
+            return false;
+        }
+        let l2 = &mut table(*l3 & ADDR)[((v >> 21) & 511) as usize];
+        if rem >= PAGE_2M && ((v | p) & (PAGE_2M - 1)) == 0 && (*l2 & P == 0 || *l2 & PS != 0) {
+            if *l2 & P != 0 { replaced = true; }
+            l2.set((p & ADDR & !(PAGE_2M - 1)) | large_flags);
+            off += PAGE_2M;
+            continue;
+        }
+        if *l2 & P == 0 {
+            let Some(f) = pmm::alloc_reserve_zeroed() else { return false };
+            l2.set(f | P | W);
+        } else if *l2 & PS != 0 {
+            return false;
+        }
+        let l1 = &mut table(*l2 & ADDR)[((v >> 12) & 511) as usize];
+        if *l1 & P != 0 { replaced = true; }
+        l1.set((p & ADDR) | small_flags);
+        off += PAGE_SIZE;
+    }
+
+    if replaced { crate::arch::smp::flush_tlb_kernel(); }
+    true
+}
+
+/// Remove kernel mappings in [va, va + len), handling 1 GiB, 2 MiB, and 4 KiB pages.
+/// Returns true if any entry was cleared.
+pub fn unmap_kernel_range(va: u64, len: u64) -> bool {
+    let pml4 = kernel_pml4();
+    let mut v = super::align_down(va, PAGE_SIZE);
+    let end = super::align_up(va.saturating_add(len), PAGE_SIZE);
+    let mut any = false;
+
+    while v < end {
+        let l4 = table(pml4)[((v >> 39) & 511) as usize];
+        if l4 & P == 0 { v = ((v >> 39) + 1) << 39; continue; }
+        let l3 = &mut table(l4 & ADDR)[((v >> 30) & 511) as usize];
+        if *l3 & P == 0 { v = ((v >> 30) + 1) << 30; continue; }
+        if *l3 & PS != 0 {
+            l3.set(0);
+            any = true;
+            v = ((v >> 30) + 1) << 30;
+            continue;
+        }
+        let l2 = &mut table(*l3 & ADDR)[((v >> 21) & 511) as usize];
+        if *l2 & P == 0 { v = ((v >> 21) + 1) << 21; continue; }
+        if *l2 & PS != 0 {
+            l2.set(0);
+            any = true;
+            v = ((v >> 21) + 1) << 21;
+            continue;
+        }
+        let l1 = &mut table(*l2 & ADDR)[((v >> 12) & 511) as usize];
+        if *l1 != 0 { l1.set(0); any = true; }
+        v += PAGE_SIZE;
+    }
+    any
 }
 
 /// Make a physical range (MMIO, ACPI tables) reachable through the HHDM.
@@ -308,7 +434,16 @@ pub struct AddressSpace {
     /// the LDT (modify_ldt): fixed size, so its address never changes
     /// while a CPU has it loaded
     pub ldt: spin::Mutex<Option<alloc::boxed::Box<[u64]>>>,
+    /// Resident (present, non-NOFREE) user pages, maintained O(1) on PTE transitions.
+    rss_pages: AtomicU64,
+    /// Swapped-out (non-present, SWP) user pages, maintained O(1) on PTE transitions.
+    swap_pages: AtomicU64,
 }
+
+#[inline]
+fn is_rss(e: u64) -> bool { e & P != 0 && e & NOFREE == 0 }
+#[inline]
+fn is_swp(e: u64) -> bool { e & P == 0 && e & SWP != 0 }
 
 pub fn prot_flags(prot: u32) -> u64 {
     let mut f = U;
@@ -330,7 +465,60 @@ impl AddressSpace {
             let k = table(kernel_pml4());
             table(f)[256..512].copy_from_slice(&k[256..512]);
         }
-        Some(Self { pml4: f, vmas: spin::Mutex::new(super::vmas::Vmas::new()), compat: core::sync::atomic::AtomicBool::new(false), mmap_top: AtomicU64::new(MMAP_TOP), brk: [AtomicU64::new(0), AtomicU64::new(0)], locked: spin::Mutex::new(alloc::vec::Vec::new()), ldt: spin::Mutex::new(None) })
+        Some(Self {
+            pml4: f,
+            vmas: spin::Mutex::new(super::vmas::Vmas::new()),
+            compat: core::sync::atomic::AtomicBool::new(false),
+            mmap_top: AtomicU64::new(MMAP_TOP),
+            brk: [AtomicU64::new(0), AtomicU64::new(0)],
+            locked: spin::Mutex::new(alloc::vec::Vec::new()),
+            ldt: spin::Mutex::new(None),
+            rss_pages: AtomicU64::new(0),
+            swap_pages: AtomicU64::new(0),
+        })
+    }
+
+    /// Update resident / swap page counters for a user-space PTE transition `old -> new`.
+    #[inline]
+    pub(super) fn account_pte(&self, old: u64, new: u64) {
+        let was_rss = is_rss(old);
+        let now_rss = is_rss(new);
+        if !was_rss && now_rss {
+            self.rss_pages.fetch_add(1, Ordering::Relaxed);
+        } else if was_rss && !now_rss {
+            let _ = self.rss_pages.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_sub(1)));
+        }
+        let was_swp = is_swp(old);
+        let now_swp = is_swp(new);
+        if !was_swp && now_swp {
+            self.swap_pages.fetch_add(1, Ordering::Relaxed);
+        } else if was_swp && !now_swp {
+            let _ = self.swap_pages.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_sub(1)));
+        }
+    }
+
+    /// Write a user-space PTE and keep `rss_pages` / `swap_pages` in sync.
+    #[inline]
+    pub(super) fn set_pte(&self, pte: &mut Pte, new: u64) {
+        let old = pte.get();
+        pte.set(new);
+        self.account_pte(old, new);
+    }
+
+    /// Map a single user page at `virt` to `phys` with `flags | P`, keeping
+    /// `rss_pages` / `swap_pages` in sync.
+    pub(super) fn map_page(&self, virt: u64, phys: u64, flags: u64) -> bool {
+        match walk(self.pml4, virt, true, flags & U != 0) {
+            Some(pte) => {
+                let old = pte.get();
+                self.set_pte(pte, (phys & ADDR) | flags | P);
+                unsafe { cpu::invlpg(virt); }
+                // replacing a live mapping: other CPUs may still cache it
+                if old & P != 0 && virt < 0x0000_8000_0000_0000 { crate::arch::smp::flush_tlb_others(self.pml4); }
+                true
+            }
+            None => false,
+        }
     }
 
     /// Map fresh zeroed user pages covering [virt, virt+len) right away.
@@ -341,7 +529,7 @@ impl AddressSpace {
         while v < end {
             if translate(self.pml4, v).is_none() {
                 let Some(f) = pmm::alloc_zeroed() else { return false };
-                if !map(self.pml4, v, f, flags | U) { pmm::free(f); return false; }
+                if !self.map_page(v, f, flags | U) { pmm::free(f); return false; }
                 crate::cgroup::page();
             } else if let Some(pte) = walk(self.pml4, v, false, true) {
                 // widen permissions if segments share a page
@@ -364,11 +552,11 @@ impl AddressSpace {
                 if *pte & (P | (1 << 10)) != 0 {
                     if *pte & NOFREE == 0 && *pte & ADDR != 0 { frames.push(*pte & ADDR); }
                     if *pte & DEV != 0 { super::devmap::forget(self.pml4, v, *pte & ADDR); dev = true; }
-                    pte.set(0);
+                    self.set_pte(pte, 0);
                     unsafe { cpu::invlpg(v); }
                 } else if *pte & SWP != 0 {
                     super::swap::free(pte.get());
-                    pte.set(0);
+                    self.set_pte(pte, 0);
                 }
             }
             v = next_page(self.pml4, v);
@@ -393,11 +581,11 @@ impl AddressSpace {
             if used(v) {
                 if let Some(e) = walk(self.pml4, v, false, false) {
                     let old = e.get();
-                    e.set(0);
+                    self.set_pte(e, 0);
                     unsafe { cpu::invlpg(v); }
                     // device pages: the pager enters them again at the new place
                     if old & DEV != 0 { super::devmap::forget(self.pml4, v, old & ADDR); }
-                    else if let Some(n) = walk(self.pml4, to + (v - from), false, false) { n.set(old); }
+                    else if let Some(n) = walk(self.pml4, to + (v - from), false, false) { self.set_pte(n, old); }
                 }
             }
             v = next_page(self.pml4, v);
@@ -432,17 +620,18 @@ impl AddressSpace {
                 if *pte & DEV != 0 {
                     // the pager enters it again, with the new protection
                     super::devmap::forget(self.pml4, a, *pte & ADDR);
-                    pte.set(0);
+                    self.set_pte(pte, 0);
                     unsafe { cpu::invlpg(a); }
                 } else if *pte & P != 0 {
                     let keep = *pte & (ADDR | NOFREE | PCD | PWT | (1 << 7) | COW | SHM);
-                    pte.set(if prot == 0 { keep & !P } else { keep | flags | P });
-                    if *pte & COW != 0 { *pte &= !W; } // write access still goes through the COW fault
-                    if prot == 0 { *pte |= 1 << 10; } // PROT_NONE but frame kept
+                    let mut nv = if prot == 0 { (keep & !P) | (1 << 10) } else { keep | flags | P };
+                    if nv & COW != 0 { nv &= !W; } // write access still goes through the COW fault
+                    self.set_pte(pte, nv);
                     unsafe { cpu::invlpg(a); }
                 } else if *pte & (1 << 10) != 0 && prot != 0 {
-                    pte.set((*pte & (ADDR | NOFREE | PCD | PWT | (1 << 7) | COW | SHM)) | flags | P);
-                    if *pte & COW != 0 { *pte &= !W; }
+                    let mut nv = (*pte & (ADDR | NOFREE | PCD | PWT | (1 << 7) | COW | SHM)) | flags | P;
+                    if nv & COW != 0 { nv &= !W; }
+                    self.set_pte(pte, nv);
                     unsafe { cpu::invlpg(a); }
                 }
             }
@@ -518,7 +707,7 @@ impl AddressSpace {
                 // (making room for it can have moved nothing here: it was away already)
                 let e = pte.get();
                 if !super::swap::read(e, f) { pmm::free(f); return false; }
-                pte.set(f | flags | P);
+                self.set_pte(pte, f | flags | P);
                 super::swap::free(e);
                 return true;
             }
@@ -529,11 +718,11 @@ impl AddressSpace {
                 // (whatever was done to the mapping: what lies behind belongs to others)
                 if phys >= *end { return false; }
                 // (the picture of a virtual display is ordinary memory)
-                map(self.pml4, page, phys, flags | NOFREE | if crate::drivers::virtio::gpu::owns(phys) { 0 } else { wc_bits() })
+                self.map_page(page, phys, flags | NOFREE | if crate::drivers::virtio::gpu::owns(phys) { 0 } else { wc_bits() })
             }
             Backing::Anon => {
                 let Some(f) = user_frame(true) else { return false };
-                map(self.pml4, page, f, flags) && { if write { self.ahead(&m, page, flags); } true }
+                self.map_page(page, f, flags) && { if write { self.ahead(&m, page, flags); } true }
             }
             Backing::File { node, offset } => {
                 let Some(f) = user_frame(true) else { return false };
@@ -556,23 +745,23 @@ impl AddressSpace {
                         _ => {}
                     }
                 }
-                map(self.pml4, page, f, flags)
+                self.map_page(page, f, flags)
             }
             Backing::Shm { obj, offset, shared } => {
                 let idx = ((offset + (page - m.start)) / PAGE_SIZE) as usize;
                 if *shared {
                     let Some(f) = obj.map_frame(idx, m.prot & 2 != 0) else { return false };
                     // (a page of a file that can be written counts as changed)
-                    map(self.pml4, page, f, flags | SHM) && { if m.prot & 2 == 0 || !obj.is_paged() { self.around(&m, page, idx, obj, flags | SHM); } true }
+                    self.map_page(page, f, flags | SHM) && { if m.prot & 2 == 0 || !obj.is_paged() { self.around(&m, page, idx, obj, flags | SHM); } true }
                 } else if let (false, Some(f)) = (write, obj.map_frame(idx, false)) {
                     // private, only read so far: the object's own page, so what
                     // others write to it is seen (Wine relies on it); the first
                     // write makes the copy
-                    map(self.pml4, page, f, (flags & !W) | COW) && { self.around(&m, page, idx, obj, (flags & !W) | COW); true }
+                    self.map_page(page, f, (flags & !W) | COW) && { self.around(&m, page, idx, obj, (flags & !W) | COW); true }
                 } else {
                     let Some(f) = user_frame(true) else { return false };
                     if !obj.copy_page(idx, f) { pmm::free(f); return false; }
-                    map(self.pml4, page, f, flags)
+                    self.map_page(page, f, flags)
                 }
             }
             Backing::Dev { .. } => false, // handled above
@@ -594,7 +783,7 @@ impl AddressSpace {
         obj.near(idx as u64 - (page - from) / PAGE_SIZE, &mut near[..n]);
         for (p, &f) in ptes.iter_mut().zip(&near[..n]) {
             if f == 0 { continue; }
-            if *p == 0 { p.set((f & ADDR) | flags | P); } else { pmm::free(f); }
+            if *p == 0 { self.set_pte(p, (f & ADDR) | flags | P); } else { pmm::free(f); }
         }
     }
 
@@ -611,7 +800,7 @@ impl AddressSpace {
             if *p != 0 { return; }
             let Some(f) = pmm::alloc_zeroed() else { return };
             crate::cgroup::page();
-            p.set(f | flags | P);
+            self.set_pte(p, f | flags | P);
             v += PAGE_SIZE;
         }
     }
@@ -687,6 +876,7 @@ impl AddressSpace {
         *new.vmas.lock() = self.vmas.lock().clone();
         *new.ldt.lock() = self.ldt.lock().clone();
         let l4 = table(self.pml4);
+        let (mut rss, mut swp) = (0u64, 0u64);
         for i in 0..256 {
             if l4[i] & P == 0 { continue; }
             let l3 = table(l4[i] & ADDR);
@@ -709,18 +899,21 @@ impl AddressSpace {
                             t
                         } };
                         let pte = unsafe { &mut *first.add(l) };
-                        if e & (P | SWP) == SWP { pte.set(e); super::swap::share(e); continue; }
+                        if e & (P | SWP) == SWP { pte.set(e); swp += 1; super::swap::share(e); continue; }
                         if e & NOFREE != 0 { pte.set(e); continue; }
-                        if e & SHM != 0 { pte.set(e); pmm::share(e & ADDR); continue; }
+                        if e & SHM != 0 { pte.set(e); if e & P != 0 { rss += 1; } pmm::share(e & ADDR); continue; }
                         // copy-on-write: both sides map the frame read-only
                         let shared = (e & !W) | COW;
                         l1[l].set(shared);
                         pte.set(shared);
+                        if shared & P != 0 { rss += 1; }
                         pmm::share(e & ADDR);
                     }
                 }
             }
         }
+        new.rss_pages.store(rss, Ordering::Relaxed);
+        new.swap_pages.store(swp, Ordering::Relaxed);
         // the parent's PTEs lost their write bit: flush its TLB
         if cpu::read_cr3() & ADDR == self.pml4 { unsafe { cpu::write_cr3(cpu::read_cr3()); } }
         crate::arch::smp::flush_tlb_others(self.pml4);
@@ -740,11 +933,9 @@ impl AddressSpace {
         }
         true
     }
-    /// Pages in memory and in swap.
+    /// Pages in memory and in swap (O(1) counters maintained on every PTE transition).
     pub fn pages(&self) -> (u64, u64) {
-        let (mut n, mut away) = (0, 0);
-        self.each(|e| { if *e & P != 0 { n += (*e & NOFREE == 0) as u64; } else if *e & SWP != 0 { away += 1; } true });
-        (n, away)
+        (self.rss_pages.load(Ordering::Relaxed), self.swap_pages.load(Ordering::Relaxed))
     }
     /// Bytes in memory, a page with several users in parts, and in swap.
     pub fn charged(&self) -> (u64, u64) {
@@ -781,7 +972,7 @@ impl AddressSpace {
         u
     }
     /// Resident set size in pages.
-    pub fn rss(&self) -> u64 { self.pages().0 }
+    pub fn rss(&self) -> u64 { self.rss_pages.load(Ordering::Relaxed) }
 
     /// Must the page at `va` stay in memory?
     pub fn is_locked(&self, va: u64) -> bool { self.locked.lock().iter().any(|r| va >= r.0 && va < r.1) }
@@ -807,7 +998,7 @@ impl AddressSpace {
                 // as the program may use it now: a page that is there gets no
                 // more than write access from a fault
                 let prot = self.find_vma(a).map_or(0, |m| m.prot);
-                e.set(if prot == 0 { f | U | nx() | 1 << 10 } else { f | prot_flags(prot) | P });
+                self.set_pte(e, if prot == 0 { f | U | nx() | 1 << 10 } else { f | prot_flags(prot) | P });
                 n += 1;
             }
             a = next_page(self.pml4, a);

@@ -104,7 +104,13 @@ def main():
     shaders = shader_object(work)
     os.makedirs(out, exist_ok=True)
     mk = [sys.executable, os.path.join(d.REPO, "tools", "mkkmod.py"), "--kernel", kernel]
-    for part, exports, more in (("nvidia", "nvidia_get_rm_ops", []), ("nvidia-modeset", "nvKmsKapiGetFunctionsTable", [shaders, "--needs", f"{out}/nvidia.kmod"])):
+    nvkms_exports = ",".join([
+        "nvKmsKapiGetFunctionsTable",
+        "nvKmsKapiF16ToF32", "nvKmsKapiF32ToF16", "nvKmsKapiF32Mul",
+        "nvKmsKapiF32Div", "nvKmsKapiF32Add", "nvKmsKapiF32ToUI32RMinMag",
+        "nvKmsKapiUI32ToF32",
+    ])
+    for part, exports, more in (("nvidia", "nvidia_get_rm_ops", []), ("nvidia-modeset", nvkms_exports, [shaders, "--needs", f"{out}/nvidia.kmod"])):
         lst = f"{work}/{part}.objects"
         with open(lst, "w") as f: f.write("\n".join(o for o in objs if os.path.basename(o).startswith(part + "_")))
         r = subprocess.run(mk + ["-o", f"{out}/{part}.kmod", "--exports", exports, "@" + lst] + more)

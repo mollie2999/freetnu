@@ -100,14 +100,14 @@ pub fn enter(sp: &AddressSpace, m: &Vma, va: u64, pa: u64, prot: u32, cache: Cac
         if *pte & DEV != 0 {
             if *pte & ADDR == pa && *pte & P != 0 {
                 // the same frame again: only the protection can differ
-                return if paging::map(sp.pml4, va, pa, flags) { Entered::Yes } else { Entered::No };
+                return if sp.map_page(va, pa, flags) { Entered::Yes } else { Entered::No };
             }
             forget(sp.pml4, va, *pte & ADDR);
         } else if *pte & (P | (1 << 10)) != 0 {
             return Entered::No;
         }
     }
-    if !paging::map(sp.pml4, va, pa, flags) { return Entered::No; }
+    if !sp.map_page(va, pa, flags) { return Entered::No; }
     RMAP.lock().entry(pa).or_default().push((sp.pml4, va));
     Entered::Yes
 }
