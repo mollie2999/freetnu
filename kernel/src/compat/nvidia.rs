@@ -175,6 +175,8 @@ extern "C" fn register(kind: c_int, o: *mut Ops) {
     if kind == 1 { return; }
     let _ = vfs::mkdir_p("/proc/driver/nvidia", 0o555, 0, 0);
     let _ = vfs::write_file("/proc/driver/nvidia/version", format!("NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  {}  Release Build  (FreeTNU)\nGCC version:  clang\n", VERSION).as_bytes(), 0o444);
+    let _ = vfs::mkdir_p("/sys/module/nvidia", 0o555, 0, 0);
+    let _ = vfs::write_file("/sys/module/nvidia/version", format!("{}\n", VERSION).as_bytes(), 0o444);
     if vfs::lookup("/proc/devices", true).is_err() { let _ = vfs::write_file("/proc/devices", b"Character devices:\n195 nvidia\n195 nvidiactl\n195 nvidia-modeset\n226 drm\n\nBlock devices:\n", 0o444); }
 }
 /// The release of the sources in kernel/compat/nvidia (version.mk), which
