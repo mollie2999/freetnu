@@ -190,6 +190,7 @@ impl At {
     pub fn mnt(&self) -> Option<&Arc<Mnt>> { self.pos.as_ref().map(|p| &p.0.last().mnt).or(self.mnt.as_ref()) }
     /// In the tree made at boot, not on a mount of somebody's namespace?
     pub fn pos_none(&self) -> bool { self.pos.is_none() }
+    pub fn mount_id(&self) -> u64 { self.mnt().map_or(mount::ROOT_ID, |m| m.id) }
     /// Flags of the mount it is on.
     pub fn flags(&self) -> u32 { self.mnt().map_or(0, |m| m.flags()) }
     /// On a mount of the caller's own namespace?

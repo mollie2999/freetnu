@@ -47,7 +47,6 @@ pub fn init() {
     let _ = vfs::write_file("/proc/sys/fs/file-max", b"9223372036854775807\n", 0o444);
     let _ = vfs::write_file("/proc/sys/kernel/unprivileged_userns_clone", b"1\n", 0o444);
     let _ = vfs::mkdir_p("/proc/sys/user", 0o555, 0, 0);
-    let _ = vfs::write_file("/proc/sys/user/max_user_namespaces", b"15000\n", 0o444);
     let _ = vfs::write_file("/proc/sys/user/max_mnt_namespaces", b"15000\n", 0o444);
     let _ = vfs::mkdir_p("/proc/sys/vm", 0o555, 0, 0);
     let _ = vfs::write_file("/proc/sys/vm/overcommit_memory", b"0\n", 0o444);
@@ -178,7 +177,10 @@ fn load_fds(dir: &Node, info: bool) {
     let made: Vec<(String, alloc::sync::Arc<Node>)> = fds.into_iter().map(|(i, f)| {
         let n = if info { Node::new(Kind::Proc(ProcFile::PidFdInfo(pid, i as u32)), 0o400, uid, gid) } else {
             let (d, at) = (crate::fs::file::describe(&f), f.lock().at.clone());
-            Node::new(Kind::Symlink(if at.is_some() || d.starts_with('/') { super::mount::show_path(&d, at.as_deref(), view.as_deref()) } else { d }), 0o700, uid, gid)
+            let d = if at.is_some() || d.starts_with('/') { super::mount::show_path(&d, at.as_deref(), view.as_deref()) } else { d };
+            // (only getcwd says that a place cannot be reached: bwrap looks for
+            // what these links name from its own mount namespace)
+            Node::new(Kind::Symlink(d.strip_prefix("(unreachable)").map(String::from).unwrap_or(d)), 0o700, uid, gid)
         };
         (format!("{}", i), n)
     }).collect();
@@ -428,9 +430,9 @@ pub fn generate(p: ProcFile, space: u64) -> Vec<u8> {
         ProcFile::PidFdInfo(pid, fd) => {
             let files = crate::proc::PROCS.lock().get(&pid).map(|p| p.files.clone());
             let Some(f) = files.and_then(|f| f.lock().fds.get(fd as usize).cloned().flatten()) else { return Vec::new() };
-            let (pos, flags) = { let g = f.lock(); (g.offset, g.flags) };
+            let (pos, flags, mount) = { let g = f.lock(); (g.offset, g.flags, g.mount_id()) };
             let ino = super::file::node_of(&f).map_or(0, |n| n.number(&n.inner.lock()));
-            let _ = write!(s, "pos:\t{}\nflags:\t0{:o}\nmnt_id:\t1\nino:\t{}\n", pos, flags, ino);
+            let _ = write!(s, "pos:\t{}\nflags:\t0{:o}\nmnt_id:\t{}\nino:\t{}\n", pos, flags, mount, ino);
             if let Ok((p, _)) = crate::syscall::pidfd::of(&f) {
                 let n = crate::proc::ns::show(p);
                 let n = if crate::proc::PROCS.lock().contains_key(&p) { n as i64 } else { -1 };

@@ -237,17 +237,22 @@ fn sys_fstat(fd: u64, out: u64) -> i64 {
     match put(out, stat_file(&f)) { Ok(()) => 0, Err(e) => e }
 }
 
-fn stat_at(dirfd: i64, p: u64, flags: u64) -> Result<Stat, i64> {
+fn stat_at(dirfd: i64, p: u64, flags: u64) -> Result<Stat, i64> { stat_mount_at(dirfd, p, flags).map(|r| r.0) }
+
+/// And the id of the mount it is on, as in mountinfo.
+fn stat_mount_at(dirfd: i64, p: u64, flags: u64) -> Result<(Stat, u64), i64> {
+    let of = |f: &FileRef| (stat_file(f), f.lock().mount_id());
     // statx takes no name at all with AT_EMPTY_PATH
     let s = if p == 0 && flags & AT_EMPTY_PATH != 0 { String::new() } else { ustr(p)? };
     if s.is_empty() {
         if flags & AT_EMPTY_PATH == 0 { return Err(ENOENT); }
-        if dirfd != AT_FDCWD { return Ok(stat_file(&get_fd_path(dirfd as u64)?)); }
-        return Ok(stat_node(&*resolve_at(AT_FDCWD, ".", true)?.node()?));
+        if dirfd != AT_FDCWD { return Ok(of(&get_fd_path(dirfd as u64)?)); }
+        let at = resolve_at(AT_FDCWD, ".", true)?;
+        return Ok((stat_node(&*at.node()?), at.mount_id()));
     }
     let at = vfs::patient(|| resolve_at(dirfd, &s, flags & AT_SYMLINK_NOFOLLOW == 0))?;
-    if let Some(f) = &at.file { return Ok(stat_file(f)); }
-    Ok(stat_node(&*at.node()?))
+    if let Some(f) = &at.file { return Ok(of(f)); }
+    Ok((stat_node(&*at.node()?), at.mount_id()))
 }
 
 fn sys_fstatat(dirfd: i64, p: u64, out: u64, flags: u64) -> i64 {
@@ -259,13 +264,15 @@ fn sys_fstatat(dirfd: i64, p: u64, out: u64, flags: u64) -> i64 {
 fn sys_statx(dirfd: i64, p: u64, flags: u32, mask: u32, out: u64) -> i64 {
     // NOFOLLOW, NO_AUTOMOUNT, EMPTY_PATH, and how fresh the answer must be
     if flags & !0x7900 != 0 || flags & 0x6000 == 0x6000 || mask & 1 << 31 != 0 { return EINVAL; }
-    let s = match stat_at(dirfd, p, flags as u64) { Ok(s) => s, Err(e) => return e };
+    let (s, mount) = match stat_mount_at(dirfd, p, flags as u64) { Ok(s) => s, Err(e) => return e };
     let two = |d: u64| [(d >> 8 & 0xfff) as u32 | (d >> 32) as u32 & !0xfff, (d & 0xff) as u32 | (d >> 12) as u32 & !0xff];
     let mut x = [0u32; 64];
     let mut long = |at: usize, v: u64| { x[at] = v as u32; x[at + 1] = (v >> 32) as u32; };
     long(8, s.ino); long(10, s.size as u64); long(12, s.blocks as u64);
     for (at, t, ns) in [(16, s.atime, s.atime_ns), (24, s.ctime, s.ctime_ns), (28, s.mtime, s.mtime_ns)] { long(at, t as u64); long(at + 2, ns as u64); }
-    x[0] = 0x7ff; x[1] = s.blksize as u32; x[4] = s.nlink as u32; x[5] = s.uid; x[6] = s.gid; x[7] = s.mode;
+    long(36, mount);
+    // the basic ones and STATX_MNT_ID, which Flatpak cannot do without
+    x[0] = 0x17ff; x[1] = s.blksize as u32; x[4] = s.nlink as u32; x[5] = s.uid; x[6] = s.gid; x[7] = s.mode;
     x[32..34].copy_from_slice(&two(s.rdev)); x[34..36].copy_from_slice(&two(s.dev));
     match put(out, x) { Ok(()) => 0, Err(e) => e }
 }
