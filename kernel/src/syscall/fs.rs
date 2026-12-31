@@ -1296,9 +1296,31 @@ fn bg(tf: &mut TrapFrame, sid: u32, fg: u32) -> Result<(), i64> {
     }
 }
 
+/// TCGETS2: a termios and its speeds, in and out. glibc's tcgetattr and isatty
+/// ask with this since 2.42, and take ENOTTY for "not a terminal".
+fn put_termios2(arg: u64, t: crate::tty::Termios) -> Result<i64, i64> {
+    put(arg, t)?;
+    put(arg + 36, [t.speed(); 2]).map(|_| 0)
+}
+
+/// TCSETS2, TCSETSW2, TCSETSF2 as TCSETS, TCSETSW, TCSETSF: the same but for
+/// the speeds at the end, which c_cflag names too.
+fn old_tcsets(req: u32) -> u32 { if matches!(req, 0x402C_542B..=0x402C_542D) { req - 0x402C_542B + 0x5402 } else { req } }
+
+/// TIOCGPTPEER: the slave of this master, without its name in /dev/pts.
+fn pty_peer(i: u16, flags: u32) -> i64 {
+    let path = alloc::format!("/dev/pts/{}", i);
+    let node = match vfs::lookup(&path, true) { Ok(n) => n, Err(e) => return e };
+    if !matches!(node.inner.lock().kind, Kind::Dev(Device::Pts(n)) if n == i) { return -5; }
+    if !crate::pty::slave_open(i, flags & 0o400 != 0) { return -5; } // EIO: locked
+    alloc_fd(file::open_node(node, path, flags & (O_ACCMODE | O_NONBLOCK)), flags & O_CLOEXEC != 0)
+}
+
 fn tty_ioctl(tf: &mut TrapFrame, n: usize, req: u32, arg: u64) -> i64 {
     use crate::tty;
+    let req = old_tcsets(req);
     let r = match req {
+        0x802C_542A => put_termios2(arg, tty::termios(n)),
         0x5401 => { let t = tty::termios(n); put(arg, t).map(|_| 0) }
         0x5402 | 0x5403 | 0x5404 => bg(tf, tty::sid_of(n), tty::fg(n)).and_then(|_| get::<tty::Termios>(arg)).map(|t| { tty::set_termios(n, t, req == 0x5404); 0 }),
         0x540F => put(arg, proc::ns::show(tty::fg(n)) as i32).map(|_| 0),
@@ -1335,7 +1357,10 @@ fn tty_ioctl(tf: &mut TrapFrame, n: usize, req: u32, arg: u64) -> i64 {
 
 fn pty_ioctl(tf: &mut TrapFrame, i: u16, master: bool, req: u32, arg: u64) -> i64 {
     use crate::pty;
+    let req = old_tcsets(req);
     let r = match req {
+        0x802C_542A => put_termios2(arg, pty::termios(i)),
+        0x5441 if master => Ok(pty_peer(i, arg as u32)),
         0x5401 => put(arg, pty::termios(i)).map(|_| 0),
         0x5402 | 0x5403 | 0x5404 => (if master { Ok(()) } else { bg(tf, pty::sid(i), pty::fg(i)) }).and_then(|_| get::<crate::tty::Termios>(arg)).map(|t| { pty::set_termios(i, t, req == 0x5404); 0 }),
         0x540F => put(arg, proc::ns::show(pty::fg(i)) as i32).map(|_| 0),                        // TIOCGPGRP

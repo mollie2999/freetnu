@@ -50,6 +50,16 @@ impl Termios {
     }
 }
 
+impl Termios {
+    /// The speed c_cflag names, for termios2. Nothing here runs at a speed: one
+    /// that is not in the table (BOTHER) reads as the default.
+    pub fn speed(&self) -> u32 {
+        const LOW: [u32; 16] = [0, 50, 75, 110, 134, 150, 200, 300, 600, 1200, 1800, 2400, 4800, 9600, 19200, 38400];
+        const HIGH: [u32; 16] = [38400, 57600, 115200, 230400, 460800, 500000, 576000, 921600, 1000000, 1152000, 1500000, 2000000, 2500000, 3000000, 3500000, 4000000];
+        (if self.cflag & 0o10000 != 0 { HIGH } else { LOW })[self.cflag as usize & 0o17]
+    }
+}
+
 /// A termios line discipline: canonical line editing, echo, signal keys.
 /// Used by the system console and by every pseudo-terminal slave.
 pub struct Ldisc {
